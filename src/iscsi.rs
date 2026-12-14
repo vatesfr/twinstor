@@ -176,30 +176,21 @@ impl IscsiControl for IscsiController {
         // A daemon restart forgets a release in place: recognise this host's
         // own LUN-less target (portal kept, no backstore) and rebuild it in
         // place too, rather than clearconfig deleting the portal (the delete
-        // LIO can hang on). While the portal is cut, an unreadable listing is
-        // never read as "configured" (that would lift the cut over a target
-        // with no LUN): retried instead.
-        let cut = !cfg!(test) && portal_cut_present(port).await;
-        match self.cli.ls("/iscsi").await {
-            None if cut => {
-                bail!("iSCSI target listing unreadable while this host's portal is cut; retrying")
-            }
-            Some(out)
-                if released_leftover(&out, iqn, chap_expected)
-                    && !self.target_left_over().await =>
-            {
-                info!(
-                    "found this host's target released in place by an earlier daemon run; rebuilding its LUN"
-                );
-                self.portal_spec = Some((iqn.clone(), port));
-                self.released_in_place = true;
-                return self.rebuild_lun_in_place(device, serial).await;
-            }
-            _ => {}
+        // LIO can hang on). One snapshot governs both decisions. Unknown
+        // must neither clear a live target nor cache a missing one as active.
+        let listing = self
+            .cli
+            .ls("/iscsi")
+            .await
+            .filter(|listing| !listing.trim().is_empty())
+            .context("cannot confirm the iSCSI target configuration; retrying")?;
+        if released_leftover(&listing, iqn, chap_expected) && !self.target_left_over().await {
+            info!("found a released target from an earlier daemon run; rebuilding its LUN");
+            self.portal_spec = Some((iqn.clone(), port));
+            self.released_in_place = true;
+            return self.rebuild_lun_in_place(device, serial).await;
         }
-
-        // Check if iSCSI is already configured and serving
-        if self.is_configured(iqn, chap_expected).await {
+        if target_is_configured(&listing, iqn, chap_expected) {
             info!("iSCSI target already configured, skipping setup");
             lift_leftover_cut(port).await;
             self.active = true;
@@ -461,17 +452,6 @@ impl IscsiController {
         self.adoption_checked = true;
         info!("iSCSI target started (LUN rebuilt in place)");
         Ok(())
-    }
-
-    async fn is_configured(&self, iqn: &str, chap_expected: bool) -> bool {
-        // Check that our own target exists with a LUN mapped. Return false
-        // only when it is certainly not configured; on any error (targetcli
-        // crash, timeout) assume configured to avoid a destructive
-        // clearconfig.
-        match self.cli.ls("/iscsi").await {
-            Some(out) => target_is_configured(&out, iqn, chap_expected),
-            None => true,
-        }
     }
 
     /// Whether LIO still exports anything this daemon owns: the `twinstor`
@@ -751,16 +731,6 @@ pub async fn ensure_stray_reset_rule(port: u16) {
     }
 }
 
-/// Whether a loser's cut of this host's portal is in place (either form).
-async fn portal_cut_present(port: u16) -> bool {
-    for legacy in [false, true] {
-        if iptables_portal_block("-C", "INPUT", port, legacy).await == Some(true) {
-            return true;
-        }
-    }
-    false
-}
-
 /// Cut this host's target off from every initiator; `spare_loopback` leaves
 /// this host's own session over `lo` (see `portal_block_rule`). `false` on
 /// failure.
@@ -1035,6 +1005,41 @@ mod tests {
             })),
             log,
         )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn target_probe_failure_preserves_lio_and_retries() {
+        for listing in [None, Some("  \n")] {
+            let (mut c, log) = fresh(listing);
+            assert!(c.start(&cfg()).await.is_err());
+            assert!(!c.is_active());
+            assert_eq!(*log.lock().unwrap(), ["ls /iscsi"]);
+
+            // A second attempt can adopt the existing target without touching LIO.
+            c.cli = Box::new(FakeCli {
+                listing: Some(
+                    "o- iscsi [Targets: 1]\n  o- iqn.2026-01.com.xcp-ng:twinstor-data [LUNs: 1]",
+                ),
+                log: log.clone(),
+                fail_on: None,
+                hang_on: None,
+            });
+            c.start(&cfg()).await.unwrap();
+            assert!(c.is_active());
+            assert_eq!(*log.lock().unwrap(), ["ls /iscsi", "ls /iscsi"]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn target_probe_empty_uses_one_snapshot_and_attempts_to_build() {
+        let (mut c, log) = fresh(Some("o- iscsi [1-way disc auth, Targets: 0]"));
+        // The nonexistent DRBD device must prevent publication.
+        assert!(c.start(&cfg()).await.is_err());
+        assert!(!c.is_active());
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["ls /iscsi", "clearconfig confirm=True"]
+        );
     }
 
     fn cfg() -> Config {
