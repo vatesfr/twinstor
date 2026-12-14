@@ -18622,6 +18622,9 @@ impl StateMachine {
                       fs_hold_since = ?self.fs_serve_hold_since.map(|t| t.elapsed().as_secs()),
                       "try_go_online: promoting to Primary");
             }
+            if !self.promotion_scan_clear(&status).await {
+                return Ok(false);
+            }
             self.drbd.primary().await?;
             // Served outside a split-brain resolution: any fork record left
             // from an earlier episode no longer describes this copy.
@@ -19455,6 +19458,18 @@ impl StateMachine {
                 SkipCheck::Skipped(scan, s)
             }
             _ => SkipCheck::Unsure,
+        }
+    }
+
+    /// Reconnect can finish during a pass. Check the snapshot used for
+    /// promotion, even when bring-up scanned an earlier one. Recovery
+    /// paths hand a suspected skip to Init for recording and repair.
+    async fn promotion_scan_clear(&mut self, st: &DrbdStatus) -> bool {
+        match self.skip_record() {
+            SkipRecord::Active { .. } => false,
+            SkipRecord::Forced { this_boot: true } => true,
+            _ if st.disk != DiskState::UpToDate => true,
+            _ => matches!(self.check_resync_skip(st).await, SkipCheck::Clean),
         }
     }
 
@@ -34421,7 +34436,7 @@ impl StateMachine {
     /// the cluster-wide state change to a racing peer drops the connection
     /// and forces a half-synced copy UpToDate. `false` = still not Primary
     /// (the regular bring-up path retries).
-    async fn promote_after_reconnect(&self) -> bool {
+    async fn promote_after_reconnect(&mut self) -> bool {
         let deadline =
             tokio::time::Instant::now() + Duration::from_secs(PROMOTE_AFTER_RECONNECT_SECS);
         while tokio::time::Instant::now() < deadline {
@@ -34436,6 +34451,9 @@ impl StateMachine {
                         && s.replication != Some(crate::drbd::Replication::WFBitMap)
                         && !resync_pending(&s) =>
                 {
+                    if !self.promotion_scan_clear(&s).await {
+                        return false;
+                    }
                     let left = deadline.saturating_duration_since(tokio::time::Instant::now());
                     if matches!(
                         tokio::time::timeout(left, self.drbd.primary()).await,
@@ -57792,6 +57810,43 @@ poll_interval_ms = 10
         cleanup(&sm);
     }
 
+    #[tokio::test]
+    async fn skip_during_bringup() {
+        let before = sample(SAMPLE_DROPPED_SECONDARY);
+        let drbd = std::sync::Arc::new(MockDrbd::new(before.clone()));
+        let (mut sm, started) = skip_sm(&drbd);
+        sm.arbitrated = true;
+        sm.connect_wait = Some(tokio::spawn(async {}));
+        tokio::task::yield_now().await;
+        assert!(sm.connect_wait.as_ref().unwrap().is_finished());
+        let scan = crate::drbd::scan_resync_skip(
+            crate::drbd::resync_skip_fixtures::RESET_RETURNER,
+            "twinstor-data",
+        );
+        assert!(scan.skipped(DiskState::UpToDate));
+        *drbd.skip_scan.lock().unwrap() = Ok(scan);
+        drbd.status_script
+            .lock()
+            .unwrap()
+            .extend([before, sample(SAMPLE_SKIPPED_SECONDARY)]);
+        assert!(!sm.try_go_online().await.unwrap());
+        assert!(!drbd.calls().contains(&"primary") && !started.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn skip_during_stuck_recovery() {
+        let drbd = std::sync::Arc::new(MockDrbd::new(sample(SAMPLE_SKIPPED_SECONDARY)));
+        let (mut sm, started) = skip_sm(&drbd);
+        sm.arbitrated = true;
+        sm.set_state(NodeState::Online);
+        sm.demote_target_down = true;
+        *drbd.skip_scan.lock().unwrap() = Ok(capture_scan(
+            crate::drbd::resync_skip_fixtures::RESET_RETURNER,
+        ));
+        sm.finish_stuck_primary_recovery(Role::Secondary).await;
+        assert!(!drbd.calls().contains(&"primary") && !started.load(Ordering::Relaxed));
+    }
+
     /// The returner as DRBD leaves it after the skip: Secondary, Connected
     /// and Established to an UpToDate Primary peer, its own copy UpToDate.
     fn skipped_returner() -> DrbdStatus {
@@ -58664,7 +58719,7 @@ poll_interval_ms = 10
         let started_resync = resyncing(&pending);
         // promote_after_reconnect.
         let drbd = std::sync::Arc::new(MockDrbd::new(started_resync.clone()));
-        let (sm, _) = skip_sm(&drbd);
+        let (mut sm, _) = skip_sm(&drbd);
         write_skip_record(&sm);
         assert!(!sm.promote_after_reconnect().await);
         let _ = std::fs::remove_file(&sm.resync_skip_path);
