@@ -777,44 +777,96 @@ pub fn portal_ss_args(port: u16, kill: bool) -> Vec<String> {
     args
 }
 
-/// Count the sockets of `ss -tn state connected` output: neither the header
-/// nor TIME-WAIT (no socket, no data; `ss -K` cannot destroy one) counts.
-pub fn count_portal_sockets(out: &str) -> usize {
-    out.lines()
-        .filter(|l| {
-            let first = l.split_whitespace().next().unwrap_or("");
-            !first.is_empty() && !matches!(first, "State" | "Recv-Q" | "Netid" | "TIME-WAIT")
-        })
-        .count()
+/// The portal sockets an `ss -tn state connected` read found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PortalSockets {
+    /// Sockets the target may still own and queue a response on (ESTAB,
+    /// CLOSE-WAIT, SYN-RECV, and any state not known here): `ss -K` destroys
+    /// those it owns.
+    pub live: usize,
+    /// Sockets the target side has closed (FIN-WAIT-1, FIN-WAIT-2, CLOSING,
+    /// LAST-ACK): nothing new can be queued on them, and what they still hold
+    /// reaches only an initiator whose connection is still alive. `ss -K`
+    /// cannot destroy an orphaned one (a 4.19 kernel skips them); a test pair
+    /// kept one in FIN-WAIT-1 for many minutes after a loser step-down.
+    pub closing: usize,
+    /// The counted lines, whitespace trimmed, for the log.
+    pub lines: Vec<String>,
+}
+
+impl PortalSockets {
+    pub fn total(&self) -> usize {
+        self.live + self.closing
+    }
+}
+
+/// Classify the sockets of `ss -tn state connected` output. Neither the
+/// header nor TIME-WAIT (no socket, no data; `ss -K` cannot destroy one)
+/// counts.
+pub fn classify_portal_sockets(out: &str) -> PortalSockets {
+    let mut found = PortalSockets::default();
+    for line in out.lines() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let Some(&first) = words.first() else {
+            continue;
+        };
+        match first {
+            "State" | "Recv-Q" | "Netid" | "TIME-WAIT" => continue,
+            "FIN-WAIT-1" | "FIN-WAIT-2" | "CLOSING" | "LAST-ACK" => found.closing += 1,
+            _ => found.live += 1,
+        }
+        found.lines.push(words.join(" "));
+    }
+    found
 }
 
 /// Destroy this host's server-side portal sockets (`ss -K`; the kernel
-/// discards their queued data) and count what remains. `None` when `ss`
+/// discards their queued data) and read what remains. `None` when `ss`
 /// cannot tell (missing or failed; on a kernel without socket destroy the
-/// count stays above zero).
-pub async fn kill_portal_sockets(port: u16) -> Option<usize> {
+/// live count stays above zero).
+pub async fn kill_portal_sockets(port: u16) -> Option<PortalSockets> {
     let kill = portal_ss_args(port, true);
     let kill: Vec<&str> = kill.iter().map(String::as_str).collect();
     let _ = crate::cmd::cmd_output_for("ss", &kill, 5).await;
     let count = portal_ss_args(port, false);
     let count: Vec<&str> = count.iter().map(String::as_str).collect();
     let out = crate::cmd::cmd_output_for("ss", &count, 5).await.ok()?;
-    Some(count_portal_sockets(&out))
+    Some(classify_portal_sockets(&out))
 }
 
 /// How long `drain_portal_sockets` destroys and recounts.
 const PORTAL_KILL_WAIT: Duration = Duration::from_secs(5);
 
-/// `kill_portal_sockets` once a second until none is left, `ss` cannot tell,
-/// or `PORTAL_KILL_WAIT` has passed; the last count.
-pub async fn drain_portal_sockets(port: u16) -> Option<usize> {
+/// `kill_portal_sockets` once a second until no live socket is left (closing
+/// ones cannot be destroyed, and behind the cut they do not move), `ss`
+/// cannot tell, or `PORTAL_KILL_WAIT` has passed; the last read.
+pub async fn drain_portal_sockets(port: u16) -> Option<PortalSockets> {
     let until = tokio::time::Instant::now() + PORTAL_KILL_WAIT;
     loop {
         let remaining = kill_portal_sockets(port).await;
-        if remaining.is_none_or(|n| n == 0) || tokio::time::Instant::now() >= until {
+        if remaining.as_ref().is_none_or(|s| s.live == 0) || tokio::time::Instant::now() >= until {
             return remaining;
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// How `lift_portal_cut` reports what its drain left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CutLiftNote {
+    /// No socket left.
+    Clean,
+    /// Only sockets the target side has closed: logged at INFO.
+    ClosingOnly,
+    /// Live sockets left, or `ss` could not tell: a warning.
+    Live,
+}
+
+fn cut_lift_note(remaining: Option<&PortalSockets>) -> CutLiftNote {
+    match remaining {
+        Some(s) if s.total() == 0 => CutLiftNote::Clean,
+        Some(s) if s.live == 0 => CutLiftNote::ClosingOnly,
+        _ => CutLiftNote::Live,
     }
 }
 
@@ -822,7 +874,7 @@ pub async fn drain_portal_sockets(port: u16) -> Option<usize> {
 #[async_trait::async_trait]
 trait PortalCutOps: Send + Sync {
     async fn cut_present(&self) -> Option<bool>;
-    async fn drain(&self) -> Option<usize>;
+    async fn drain(&self) -> Option<PortalSockets>;
     async fn unblock(&self) -> bool;
 }
 
@@ -833,7 +885,7 @@ impl PortalCutOps for RealPortalCut {
     async fn cut_present(&self) -> Option<bool> {
         portal_cut_present(self.0).await
     }
-    async fn drain(&self) -> Option<usize> {
+    async fn drain(&self) -> Option<PortalSockets> {
         drain_portal_sockets(self.0).await
     }
     async fn unblock(&self) -> bool {
@@ -858,11 +910,26 @@ pub async fn lift_portal_cut(port: u16) -> bool {
 async fn lift_portal_cut_with(ops: &dyn PortalCutOps) -> bool {
     if ops.cut_present().await == Some(true) {
         let remaining = ops.drain().await;
-        if remaining != Some(0) {
-            warn!(heal_event = "portal_cut_lift_with_sockets", remaining = ?remaining,
-                  "lifting the cut of this host's iSCSI portal while portal sockets remain (or ss \
-                   cannot tell): a response one still queues could reach an initiator whose \
-                   connection is still alive");
+        let live = remaining.as_ref().map(|s| s.live);
+        let closing = remaining.as_ref().map(|s| s.closing);
+        match cut_lift_note(remaining.as_ref()) {
+            CutLiftNote::Clean => {}
+            CutLiftNote::ClosingOnly => {
+                info!(heal_event = "portal_cut_lift_closing_sockets", live = ?live, closing = ?closing,
+                      "lifting the cut of this host's iSCSI portal with only sockets the target \
+                       side has closed left: nothing new can be queued on them, and an \
+                       initiator cut off long enough has dropped its connection");
+            }
+            CutLiftNote::Live => {
+                warn!(heal_event = "portal_cut_lift_with_sockets", live = ?live, closing = ?closing,
+                      "lifting the cut of this host's iSCSI portal while portal sockets remain (or \
+                       ss cannot tell): a response one still queues could reach an initiator \
+                       whose connection is still alive");
+            }
+        }
+        if let Some(s) = remaining.as_ref().filter(|s| s.total() > 0) {
+            info!(heal_event = "portal_sockets_left", sockets = %s.lines.join(" | "),
+                  "portal sockets left when the cut was lifted");
         }
     }
     ops.unblock().await
@@ -1055,7 +1122,7 @@ async fn run_targetcli(cmd: &str) -> Result<()> {
 mod tests {
     struct MockCut {
         present: Option<bool>,
-        remaining: Option<usize>,
+        remaining: Option<super::PortalSockets>,
         calls: std::sync::Mutex<Vec<&'static str>>,
     }
 
@@ -1065,9 +1132,9 @@ mod tests {
             self.calls.lock().unwrap().push("present");
             self.present
         }
-        async fn drain(&self) -> Option<usize> {
+        async fn drain(&self) -> Option<super::PortalSockets> {
             self.calls.lock().unwrap().push("drain");
-            self.remaining
+            self.remaining.clone()
         }
         async fn unblock(&self) -> bool {
             self.calls.lock().unwrap().push("unblock");
@@ -1080,6 +1147,13 @@ mod tests {
     // so a normal target start never resets healthy sessions.
     #[tokio::test]
     async fn a_portal_cut_is_lifted_after_its_sockets_and_none_are_killed_without_one() {
+        let socks = |live, closing| {
+            Some(super::PortalSockets {
+                live,
+                closing,
+                lines: Vec::new(),
+            })
+        };
         let lift = |present, remaining| async move {
             let ops = MockCut {
                 present,
@@ -1089,26 +1163,41 @@ mod tests {
             assert!(super::lift_portal_cut_with(&ops).await);
             ops.calls.into_inner().unwrap()
         };
-        assert_eq!(lift(Some(false), Some(4)).await, ["present", "unblock"]);
-        assert_eq!(lift(None, Some(4)).await, ["present", "unblock"]);
+        assert_eq!(lift(Some(false), socks(4, 0)).await, ["present", "unblock"]);
+        assert_eq!(lift(None, socks(4, 0)).await, ["present", "unblock"]);
         assert_eq!(
-            lift(Some(true), Some(0)).await,
+            lift(Some(true), socks(0, 0)).await,
             ["present", "drain", "unblock"]
         );
         // Sockets left, or ss cannot tell: lifted anyway on these paths.
-        assert_eq!(
-            lift(Some(true), Some(2)).await,
-            ["present", "drain", "unblock"]
-        );
-        assert_eq!(
-            lift(Some(true), None).await,
-            ["present", "drain", "unblock"]
-        );
+        for left in [socks(2, 0), socks(0, 1), None] {
+            assert_eq!(
+                lift(Some(true), left).await,
+                ["present", "drain", "unblock"]
+            );
+        }
+    }
+
+    // Only live sockets (or no answer from ss) make the lift a warning;
+    // sockets the target side has closed are logged at INFO.
+    #[test]
+    fn a_cut_lift_warns_only_on_live_sockets() {
+        use super::{CutLiftNote, PortalSockets, cut_lift_note};
+        let socks = |live, closing| PortalSockets {
+            live,
+            closing,
+            lines: Vec::new(),
+        };
+        assert_eq!(cut_lift_note(Some(&socks(0, 0))), CutLiftNote::Clean);
+        assert_eq!(cut_lift_note(Some(&socks(0, 2))), CutLiftNote::ClosingOnly);
+        assert_eq!(cut_lift_note(Some(&socks(1, 0))), CutLiftNote::Live);
+        assert_eq!(cut_lift_note(Some(&socks(1, 3))), CutLiftNote::Live);
+        assert_eq!(cut_lift_note(None), CutLiftNote::Live);
     }
 
     #[test]
     fn portal_sockets_are_the_server_side_ones_never_the_listener() {
-        use super::{count_portal_sockets, portal_ss_args};
+        use super::{classify_portal_sockets, portal_ss_args};
         assert_eq!(
             portal_ss_args(3260, true),
             ["-K", "-tn", "state", "connected", "( sport = :3260 )"]
@@ -1120,15 +1209,39 @@ mod tests {
         for args in [portal_ss_args(3260, true), portal_ss_args(3260, false)] {
             assert!(!args.iter().any(|a| a == "-a" || a == "-l"));
         }
-        // The header and TIME-WAIT do not count; a half-closed socket does.
+        // Each state: closed by the target side, live, or not counted.
+        for (state, live, closing) in [
+            ("ESTAB", 1, 0),
+            ("CLOSE-WAIT", 1, 0),
+            ("SYN-RECV", 1, 0),
+            ("UNKNOWN-STATE", 1, 0),
+            ("FIN-WAIT-1", 0, 1),
+            ("FIN-WAIT-2", 0, 1),
+            ("CLOSING", 0, 1),
+            ("LAST-ACK", 0, 1),
+            ("TIME-WAIT", 0, 0),
+        ] {
+            let found = classify_portal_sockets(&format!(
+                "{state} 0 49 192.168.1.133:3260 192.168.1.133:44442\n"
+            ));
+            assert_eq!((found.live, found.closing), (live, closing), "{state}");
+        }
+        // Mixed output: the header and TIME-WAIT do not count; the counted
+        // lines are kept, trimmed.
         let out = "State      Recv-Q Send-Q Local Address:Port Peer Address:Port\n\
                    ESTAB      0      48     10.0.0.1:3260      10.0.0.2:51234\n\
-                   FIN-WAIT-1 0      48     10.0.0.1:3260      10.0.0.3:40000\n\
+                   FIN-WAIT-1 0      49     10.0.0.1:3260      10.0.0.3:40000\n\
+                   CLOSE-WAIT 1      0      10.0.0.1:3260      10.0.0.5:40002\n\
                    TIME-WAIT  0      0      10.0.0.1:3260      10.0.0.4:40001\n";
-        assert_eq!(count_portal_sockets(out), 2);
+        let found = classify_portal_sockets(out);
+        assert_eq!((found.live, found.closing, found.total()), (2, 1, 3));
         assert_eq!(
-            count_portal_sockets("State Recv-Q Send-Q Local Address:Port Peer Address:Port\n"),
-            0
+            found.lines[1],
+            "FIN-WAIT-1 0 49 10.0.0.1:3260 10.0.0.3:40000"
+        );
+        assert_eq!(
+            classify_portal_sockets("State Recv-Q Send-Q Local Address:Port Peer Address:Port\n"),
+            super::PortalSockets::default()
         );
     }
 

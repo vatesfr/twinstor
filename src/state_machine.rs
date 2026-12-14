@@ -10121,30 +10121,43 @@ const GUARDED_LIFT_SETTLE: Duration = Duration::from_secs(1);
 /// test pair the target closed at 32 to 44 s, the initiator at 6 to 8 s with
 /// a 5 s NOP interval and timeout).
 const GUARDED_CUT_LAST_RESORT: Duration = Duration::from_secs(90);
+/// The cut's age past which sockets the target side has closed no longer
+/// hold the lift: what they still queue reaches only an initiator whose
+/// connection is still alive, and an initiator cut off drops its connection
+/// at its NOP timeout (6 to 8 s on a test pair with a 5 s interval and
+/// timeout).
+const GUARDED_CUT_CLOSING_AGE: Duration = Duration::from_secs(20);
 
 /// What a guarded lift does with its cut once the released writes completed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GuardedCut {
-    /// No portal socket left: lift it.
+    /// No live portal socket left, and no closing one or the cut old enough:
+    /// lift it.
     Lift,
-    /// Sockets remain, or `ss` cannot tell: keep it for the next pass.
-    Keep,
+    /// Keep it for the next pass, for the reason given (`guarded_lift_retry`).
+    Keep(&'static str),
     /// Kept past `GUARDED_CUT_LAST_RESORT`: lift it anyway.
     LiftLastResort,
 }
 
-/// The cut's fate from the portal's remaining connected sockets (`None`:
-/// `ss` could not tell) and how long the cut has been in place. The cut's
-/// reset rules reset nothing (each reset is dropped by the opposite rule), so
-/// it is a blackhole: the target's socket stays established with the stale
-/// response queued, and TCP delivers it once the cut goes if the initiator's
-/// connection is still alive (seen on a test pair 62 ms after the lift). Only
-/// a count of zero, after the sockets were destroyed, makes the lift safe.
-fn guarded_cut_decision(remaining: Option<usize>, cut_age: Duration) -> GuardedCut {
-    match remaining {
-        Some(0) => GuardedCut::Lift,
+/// The cut's fate from the portal's remaining connected sockets, live and
+/// closing (`None`: `ss` could not tell), and how long the cut has been in
+/// place. The cut's reset rules reset nothing (each reset is dropped by the
+/// opposite rule), so it is a blackhole: the target's socket stays
+/// established with the stale response queued, and TCP delivers it once the
+/// cut goes if the initiator's connection is still alive (seen on a test pair
+/// 62 ms after the lift). A live socket left, after the sockets were
+/// destroyed, keeps the cut. A socket the target side has closed (FIN-WAIT,
+/// CLOSING, LAST-ACK) cannot be destroyed when orphaned and can stay for
+/// minutes; it keeps the cut only until `GUARDED_CUT_CLOSING_AGE`.
+fn guarded_cut_decision(sockets: Option<(usize, usize)>, cut_age: Duration) -> GuardedCut {
+    match sockets {
+        Some((0, 0)) => GuardedCut::Lift,
+        Some((0, _)) if cut_age >= GUARDED_CUT_CLOSING_AGE => GuardedCut::Lift,
         _ if cut_age >= GUARDED_CUT_LAST_RESORT => GuardedCut::LiftLastResort,
-        _ => GuardedCut::Keep,
+        None => GuardedCut::Keep("ss_unavailable"),
+        Some((0, _)) => GuardedCut::Keep("closing_sockets"),
+        Some(_) => GuardedCut::Keep("connections_open"),
     }
 }
 
@@ -30846,25 +30859,29 @@ impl StateMachine {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
         // Not in tests: no `ss` there, the cut counts as emptied.
-        let mut remaining = Some(0);
+        let mut remaining = Some(crate::iscsi::PortalSockets::default());
         if !cfg!(test) {
             tokio::time::sleep(GUARDED_LIFT_SETTLE).await;
             remaining = crate::iscsi::drain_portal_sockets(port).await;
         }
-        let decision = guarded_cut_decision(remaining, cut_at.elapsed());
-        if decision == GuardedCut::Keep {
+        let live = remaining.as_ref().map(|s| s.live);
+        let closing = remaining.as_ref().map(|s| s.closing);
+        let decision = guarded_cut_decision(
+            remaining.as_ref().map(|s| (s.live, s.closing)),
+            cut_at.elapsed(),
+        );
+        if let GuardedCut::Keep(reason) = decision {
             if wait > Duration::ZERO
                 || self
                     .log_pace
                     .due("guarded_lift_retry", Duration::from_secs(30))
             {
-                let reason = if remaining.is_none() {
-                    "ss_unavailable"
-                } else {
-                    "connections_open"
-                };
-                warn!(heal_event = "guarded_lift_retry", reason, connected = ?remaining,
-                      cut_secs = cut_at.elapsed().as_secs(),
+                let sockets = remaining
+                    .as_ref()
+                    .map(|s| s.lines.join(" | "))
+                    .unwrap_or_default();
+                warn!(heal_event = "guarded_lift_retry", reason, live = ?live, closing = ?closing,
+                      sockets = %sockets, cut_secs = cut_at.elapsed().as_secs(),
                       "arbitrated: the released writes completed, but sockets of this host's \
                        iSCSI portal that may hold their responses remain (or ss cannot tell): \
                        the portal stays cut; trying again next pass");
@@ -30872,7 +30889,7 @@ impl StateMachine {
             return;
         }
         if decision == GuardedCut::LiftLastResort {
-            warn!(heal_event = "guarded_lift_last_resort", connected = ?remaining,
+            warn!(heal_event = "guarded_lift_last_resort", live = ?live, closing = ?closing,
                   cut_secs = cut_at.elapsed().as_secs(),
                   "arbitrated: sockets of this host's iSCSI portal remain (or ss cannot tell) \
                    after the cut was in place for 90 s: lifting it anyway; by now the target \
@@ -30885,7 +30902,7 @@ impl StateMachine {
         if self.own_target_cut_at.is_some() {
             self.guarded_cut_at = None;
             info!(heal_event = "guarded_lift_done", elapsed_ms = cut_at.elapsed().as_millis() as u64,
-                  connected = ?remaining, cut_lifted = false,
+                  live = ?live, closing = ?closing, cut_lifted = false,
                   "arbitrated: guarded lift done: the released writes completed behind the cut, \
                    which stays as this host's split-brain loser cut");
             return;
@@ -30901,10 +30918,10 @@ impl StateMachine {
         }
         self.guarded_cut_at = None;
         info!(heal_event = "guarded_lift_done", elapsed_ms = cut_at.elapsed().as_millis() as u64,
-              connected = ?remaining, cut_lifted = true,
+              live = ?live, closing = ?closing, cut_lifted = true,
               "arbitrated: guarded lift done: the released writes completed behind the cut and \
                the portal sockets holding their responses were destroyed; the cut is lifted \
-               (connected: portal sockets left when it was lifted, None if ss could not tell)");
+               (live, closing: portal sockets left when it was lifted, None if ss could not tell)");
     }
 
     /// Split-brain loser: cut this host's target off from every initiator
@@ -43461,21 +43478,36 @@ poll_interval_ms = 10
     }
 
     // The cut is a blackhole: the stale response waits in the target's socket
-    // and is delivered once the cut goes. Lift only when no portal socket is
-    // left, or past the last-resort age.
+    // and is delivered once the cut goes. Lift only when no live portal socket
+    // is left (closing ones hold it until the cut is 20 s old), or past the
+    // last-resort age.
     #[test]
     fn guarded_cut_is_lifted_only_when_no_portal_socket_is_left() {
-        let young = Duration::from_secs(10);
-        assert_eq!(guarded_cut_decision(Some(0), young), GuardedCut::Lift);
-        assert_eq!(guarded_cut_decision(Some(2), young), GuardedCut::Keep);
-        assert_eq!(guarded_cut_decision(None, young), GuardedCut::Keep);
-        let old = GUARDED_CUT_LAST_RESORT;
-        assert_eq!(guarded_cut_decision(Some(0), old), GuardedCut::Lift);
+        use GuardedCut::{Keep, Lift, LiftLastResort};
+        let secs = Duration::from_secs;
+        // No socket left: lift at once.
+        assert_eq!(guarded_cut_decision(Some((0, 0)), secs(1)), Lift);
+        // Only closing sockets: kept until the cut is 20 s old, then lifted.
         assert_eq!(
-            guarded_cut_decision(Some(2), old),
-            GuardedCut::LiftLastResort
+            guarded_cut_decision(Some((0, 1)), secs(5)),
+            Keep("closing_sockets")
         );
-        assert_eq!(guarded_cut_decision(None, old), GuardedCut::LiftLastResort);
+        assert_eq!(guarded_cut_decision(Some((0, 1)), secs(20)), Lift);
+        // A live socket, or ss cannot tell: kept until the last resort.
+        assert_eq!(
+            guarded_cut_decision(Some((1, 0)), secs(20)),
+            Keep("connections_open")
+        );
+        assert_eq!(
+            guarded_cut_decision(Some((1, 1)), secs(30)),
+            Keep("connections_open")
+        );
+        assert_eq!(guarded_cut_decision(None, secs(20)), Keep("ss_unavailable"));
+        let old = GUARDED_CUT_LAST_RESORT;
+        assert_eq!(guarded_cut_decision(Some((1, 0)), old), LiftLastResort);
+        assert_eq!(guarded_cut_decision(None, old), LiftLastResort);
+        assert_eq!(guarded_cut_decision(Some((0, 0)), old), Lift);
+        assert_eq!(guarded_cut_decision(Some((0, 3)), old), Lift);
     }
 
     // Arbitrated: the leftover suspend is lifted behind a cut of this host's
