@@ -464,6 +464,32 @@ peer_drbd_listening() {
     return 1
 }
 
+# The alternate path may be up before its DRBD listener. An answering
+# storage portal also warrants waiting for the reconnect. Only the
+# arbitrated keeper needs this extra probe (its peer already retries).
+keeper_sees_portal() {
+    [ -n "$DIRECT_PEER" ] && [ "$IS_KEEPER" = 1 ] && [ -n "$PEER_ADDR" ] || return 1
+    timeout 1 bash -c "exec 3<>/dev/tcp/$PEER_ADDR/3260" 2>/dev/null
+}
+
+# In arbitrated mode the keeper must give the live fallback a chance
+# to replay writes. The default connect-int is ten seconds. Keep the
+# window within 25..45 s: an unreadable or shorter interval must not
+# make us declare a live peer outdated earlier. A longer interval than
+# the budget allows is visible in the log. This is a timing mitigation.
+keeper_grace() {
+    local interval
+    interval=$(timeout 2 drbdsetup show "$RESOURCE" --show-defaults 2>/dev/null |
+        awk '$1 == "connect-int" {sub(/;$/, "", $2); print $2; exit}')
+    case "$interval" in
+        ""|0*|*[!0-9]*|??????*) interval=10 ;;
+    esac
+    GRACE=$((2 * interval + 5))
+    if [ "$GRACE" -lt 25 ]; then GRACE=25; fi
+    if [ "$GRACE" -gt 45 ]; then GRACE=45; fi
+    log "arbitrated keeper: waiting up to ${GRACE}s for replication (connect-int ${interval}s)"
+}
+
 # One verdict at a time. DRBD can start a second fence-peer for the resource
 # while the first is still deciding: a direct-link loss reconnects over the
 # switched path, the handshake is refused (this Primary would have to become
@@ -769,9 +795,17 @@ for target in $TARGETS; do
         # nothing diverges, nothing is discarded, no VMs restart. The
         # true-partition path (peer not listening) is unchanged and instant.
         [ "$LOCAL_ROLE" != "Secondary" ] && read_keeper
-        if [ "$LOCAL_ROLE" != "Secondary" ] && { peer_drbd_listening || freeze_peer_reconnecting \
+        if [ "$LOCAL_ROLE" != "Secondary" ] && { peer_drbd_listening || keeper_sees_portal || freeze_peer_reconnecting \
             || { [ "$FROZEN_IO" = 1 ] && { [ "$IS_KEEPER" = 0 ] || [ "$FREEZE" = 1 ]; } && peer_listening_within_window; }; }; then
-            for _ in 1 2 3 4; do
+            # A four-second keeper decision beats DRBD's default ten-second
+            # retry. Outdating the other Primary turns its pending write
+            # replay into a resync that can acknowledge then overwrite it.
+            # Allow two retry intervals on a live arbitrated pair. Stop at
+            # the first reconnect. Keep the wait bounded even on slow calls.
+            GRACE=4
+            [ -n "$DIRECT_PEER" ] && [ "$IS_KEEPER" = 1 ] && keeper_grace
+            DEADLINE=$((SECONDS + GRACE))
+            while [ "$SECONDS" -lt "$DEADLINE" ]; do
                 sleep 1
                 CSTATE=$(timeout 5 drbdadm cstate "$RESOURCE" 2>/dev/null | head -1)
                 case "$CSTATE" in
@@ -781,7 +815,7 @@ for target in $TARGETS; do
                         ;;
                 esac
             done
-            # Not reconnected in 4s. Both sides exiting 4 here is the
+            # No reconnect within the grace period. Both sides exiting 4 here is the
             # both-survive race: two writers, guaranteed split-brain on
             # every direct-link loss (latent since the first cable-active
             # release; confirmed in testing). Deterministic tiebreak
@@ -801,7 +835,7 @@ for target in $TARGETS; do
             # (on a live peer portal, below) hands the decision to where the
             # guests ran, and nothing acknowledged here can be lost.
             if [ "$FREEZE" = 0 ] && [ "$IS_KEEPER" = 1 ]; then
-                log "peer listening, not reconnected after 4s; tiebreak KEEPER ($MY_NAME < ${PEER_NAME:-unknown}) -> exit 4 (survive, serve clients)"
+                log "peer listening, not reconnected after ${GRACE}s; tiebreak KEEPER ($MY_NAME < ${PEER_NAME:-unknown}) -> exit 4 (survive, serve clients)"
                 verdict keeper 4
             fi
             # Yield candidate: consumers must have the keeper's portal. In
@@ -837,10 +871,8 @@ for target in $TARGETS; do
                 log "tiebreak yield candidate but the peer answers NOWHERE on port $PROBE_PORT (probed for ${PROBE_SECS}s: ${PROBE_ADDRS:-none}; gray peer) -> exit 4 (survive; legacy behavior)"
                 verdict gray_peer_survive 4
             fi
-            # Extended defusal while frozen: with the keeper's callout done
-            # (it exits within its own 4s), the reconnect over the fallback
-            # path can now land — observed live to complete during a
-            # callout ("flap defused" fires in production logs).
+            # Reconnect can land while both handlers are waiting.
+            # The keeper can still be frozen when this side yields.
             for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
                 sleep 1
                 CSTATE=$(timeout 5 drbdadm cstate "$RESOURCE" 2>/dev/null | head -1)

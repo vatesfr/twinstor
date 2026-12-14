@@ -3812,6 +3812,38 @@ mod tests {
     }
 
     #[test]
+    fn arbitrated_keeper_waits_for_the_fallback_before_outdating_a_live_peer() {
+        if !fence_rig_usable() {
+            return;
+        }
+        let listener = bind_or_wait("127.0.0.8", 0);
+        let rig = lossy_rig(
+            "keeper-retry",
+            "127.0.0.8",
+            listener.local_addr().unwrap().port(),
+        );
+        std::fs::write(rig.root.join("etc/direct-peer"), "127.0.0.253\n").unwrap();
+        rig.set("hostname", "twinstor-1");
+        rig.set("cstate", "Connecting");
+        let setup = rig.root.join("bin/drbdsetup");
+        let body = std::fs::read_to_string(&setup).unwrap();
+        std::fs::write(&setup,body.replacen("#!/bin/sh", "#!/bin/sh\nif [ \"$1\" = show ]; then echo '    connect-int  14; # seconds'; exit; fi",1)).unwrap();
+        // Later than the old four-second verdict, within a DRBD retry.
+        let mut handler = rig.command(5).spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(6));
+        rig.set("cstate", "Connected");
+        assert_eq!(handler.wait().unwrap().code(), Some(1), "{}", rig.log());
+        assert!(
+            rig.log().contains("flap_defused_connected"),
+            "{}",
+            rig.log()
+        );
+        assert!(rig.log().contains("waiting up to 33s"), "{}", rig.log());
+        assert!(drbdadm_calls(&rig).contains("resume-io"));
+        assert!(!rig.marker().exists());
+    }
+
+    #[test]
     fn fence_peer_non_keeper_rides_out_a_lossy_probe() {
         // Heavy loss on both hosts: the first probe of the live peer's DRBD
         // port is lost. Both runs reading the peer as gone and surviving made
