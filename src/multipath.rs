@@ -17,7 +17,7 @@ use tracing::{info, warn};
 /// Snapshot of the initiator-side path stack for the twinstor LUN.
 ///
 /// `None` fields mean the signal could not be read; callers must fail open
-/// on those (same rule as `host_enabled` in `readiness::assess`).
+/// on those during bring-up. Elective failback requires positive path proof.
 #[derive(Debug, Clone, Default)]
 pub struct PathHealth {
     /// Multipath-format WWID (`3` + NAA id) of the twinstor LUN, when at
@@ -26,6 +26,10 @@ pub struct PathHealth {
     /// SCSI disks backed by the twinstor LIO LUN currently visible,
     /// whether or not multipath has claimed them.
     pub session_paths: usize,
+    /// The map has a usable path through the peer's portal. Required
+    /// before deliberately removing the local path.
+    pub peer_ready: bool,
+    pub local_ready: bool,
     /// Whether a multipath map exists for the WWID.
     pub map_present: bool,
     /// Whether the map's active path group rides the local portal. `None`
@@ -150,10 +154,19 @@ pub async fn probe(local_ip: &str, peer_ip: &str) -> PathHealth {
             .output(),
     )
     .await;
-    if let Ok(Ok(out)) = ll {
+    if let Ok(Ok(out)) = ll
+        && out.status.success()
+    {
         let text = String::from_utf8_lossy(&out.stdout).to_string();
         if let Some(topo) = parse_map_topology(&text, &wwid) {
             h.map_present = true;
+            let ready = |address: &str| {
+                hosts
+                    .iter()
+                    .any(|(host, ip)| ip == address && topo.ready_hosts.contains(host))
+            };
+            h.peer_ready = ready(peer_ip);
+            h.local_ready = ready(local_ip);
             h.local_path_active = local_path_in_active_group(&hosts, local_ip, &topo.active_hosts);
         }
     }
@@ -580,6 +593,7 @@ fn find_session_target_ip(device_dir: &str) -> Option<String> {
 struct MapTopology {
     /// SCSI host numbers of the paths in the `status=active` path group.
     active_hosts: Vec<String>,
+    ready_hosts: Vec<String>,
 }
 
 /// Parse `multipath -ll` output for the map named `wwid`. Returns `None`
@@ -591,13 +605,19 @@ fn parse_map_topology(text: &str, wwid: &str) -> Option<MapTopology> {
     let mut group_active = false;
     let mut topo = MapTopology {
         active_hosts: Vec::new(),
+        ready_hosts: Vec::new(),
     };
 
     for line in text.lines() {
         let is_subline = line.starts_with([' ', '\t', '|', '`']) || line.starts_with("size=");
         if !is_subline {
             // A map header line: enter/leave our map's section.
-            in_map = line.starts_with(wwid);
+            let mut fields = line.split_whitespace();
+            in_map = fields.next() == Some(wwid)
+                || fields.next().is_some_and(|id| {
+                    id.strip_prefix('(').and_then(|s| s.strip_suffix(')')) == Some(wwid)
+                });
+            group_active = false;
             if in_map {
                 found = true;
             }
@@ -614,11 +634,21 @@ fn parse_map_topology(text: &str, wwid: &str) -> Option<MapTopology> {
         let hctl = line.split_whitespace().find(|w| {
             w.split(':').count() == 4 && w.chars().next().is_some_and(|c| c.is_ascii_digit())
         });
-        if let Some(hctl) = hctl
-            && group_active
-        {
-            topo.active_hosts
-                .push(hctl.split(':').next().unwrap_or("").to_string());
+        if let Some(hctl) = hctl {
+            let host = hctl.split(':').next().unwrap_or("");
+            if group_active {
+                topo.active_hosts.push(host.to_string());
+            }
+            // A ready standby group can carry I/O after failover. A failed
+            // path in the current group cannot.
+            if line
+                .split_whitespace()
+                .rev()
+                .take(3)
+                .eq(["running", "ready", "active"])
+            {
+                topo.ready_hosts.push(host.to_string());
+            }
         }
     }
     found.then_some(topo)
@@ -703,6 +733,8 @@ mod tests {
     fn healthy() -> PathHealth {
         PathHealth {
             wwid: Some(WWID.to_string()),
+            peer_ready: true,
+            local_ready: true,
             session_paths: 2,
             map_present: true,
             local_path_active: Some(true),
@@ -717,6 +749,26 @@ mod tests {
         assert_eq!(topo.active_hosts, vec!["7"]);
         let topo = parse_map_topology(ll_remote_active(), WWID).unwrap();
         assert_eq!(topo.active_hosts, vec!["6"]);
+    }
+
+    #[test]
+    fn failed_paths_do_not_qualify_for_failback() {
+        let good = ll_local_active();
+        assert_eq!(
+            parse_map_topology(good, WWID).unwrap().ready_hosts,
+            ["7", "6"]
+        );
+        let alias = good.replace(WWID, &format!("mpatha ({WWID})"));
+        assert_eq!(
+            parse_map_topology(&alias, WWID).unwrap().ready_hosts,
+            ["7", "6"]
+        );
+        assert!(parse_map_topology(&good.replace(WWID, &format!("{WWID}1")), WWID).is_none());
+        let failed = good.replace("8:0  active ready running", "8:0  failed faulty running");
+        assert_eq!(
+            parse_map_topology(&failed, WWID).unwrap().ready_hosts,
+            ["7"]
+        );
     }
 
     #[test]
