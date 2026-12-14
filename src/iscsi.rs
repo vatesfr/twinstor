@@ -558,7 +558,8 @@ fn session_line_present(iscsiadm_output: &str, portal: &str) -> bool {
 /// XCP-ng values land past the budget (replacement_timeout 120 in
 /// iscsid.conf, 25 set live on the sessions at PBD plug), which is why the
 /// node records are overridden at discovery and the live value is enforced
-/// by the daemon's path watchdog.
+/// by the daemon's path watchdog for peer paths. Arbitrated loopback
+/// uses a separate live budget when HA allows it (multipath::recovery_secs).
 pub const REPLACEMENT_TIMEOUT_SECS: u32 = 5;
 
 /// The OUTPUT rule that fences this node off the peer's iSCSI portal during

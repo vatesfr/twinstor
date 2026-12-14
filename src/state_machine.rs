@@ -12619,8 +12619,9 @@ impl StateMachine {
         }
         self.plug_rerun = false;
         let config_path = "/etc/twinstor/twinstor.toml".to_string();
+        let arbitrated = self.arbitrated;
         self.plug_task = Some(tokio::spawn(async move {
-            plug_and_multipath(&config_path).await;
+            plug_and_multipath(&config_path, arbitrated).await;
         }));
     }
 
@@ -14557,7 +14558,8 @@ impl StateMachine {
         multipath::enforce_recovery_tmo(
             &local_ip,
             &peer_ip,
-            crate::iscsi::REPLACEMENT_TIMEOUT_SECS,
+            &self.config.iscsi.target_iqn,
+            self.arbitrated,
         );
         // Arm the throttled path watchdog to re-probe on its next call (this same
         // tick) instead of after its 60-tick cadence.
@@ -14626,7 +14628,8 @@ impl StateMachine {
         multipath::enforce_recovery_tmo(
             &local_ip,
             &peer_ip,
-            crate::iscsi::REPLACEMENT_TIMEOUT_SECS,
+            &self.config.iscsi.target_iqn,
+            self.arbitrated,
         );
 
         let health = multipath::probe(&local_ip, &peer_ip).await;
@@ -35892,7 +35895,7 @@ async fn survivor_ha_reset_with(
     }
 }
 
-async fn plug_and_multipath(config_path: &str) {
+async fn plug_and_multipath(config_path: &str, arbitrated: bool) {
     info!("plug_and_multipath: starting iSCSI discovery and PBD setup");
     let config = match crate::config::Config::load(std::path::Path::new(config_path)) {
         Ok(c) => c,
@@ -35981,7 +35984,7 @@ async fn plug_and_multipath(config_path: &str) {
         multipath::configure_local_prio(local_ip.as_deref(), &peer_ip).await;
     }
     if let Some(local) = local_ip.as_deref() {
-        multipath::enforce_recovery_tmo(local, &peer_ip, crate::iscsi::REPLACEMENT_TIMEOUT_SECS);
+        multipath::enforce_recovery_tmo(local, &peer_ip, &config.iscsi.target_iqn, arbitrated);
     }
 
     info!("plug_and_multipath: checking for unplugged PBDs");

@@ -488,13 +488,23 @@ pub fn set_device_state(dev: &str, state: &str) -> bool {
     std::fs::write(format!("/sys/block/{dev}/device/state"), state).is_ok()
 }
 
-/// Enforce the session recovery timeout on the twinstor sessions, live via
-/// sysfs. The node records (set at discovery) cover future logins; this
-/// covers sessions already established and later overrides (the XCP-ng
-/// stack resets `recovery_tmo` on PBD plug). Only sessions to the two
-/// twinstor portals are touched. See `iscsi::REPLACEMENT_TIMEOUT_SECS` for
-/// the budget math.
-pub fn enforce_recovery_tmo(local_ip: &str, peer_ip: &str, secs: u32) {
+// A stalled loopback target can lose its iSCSI session while DRBD holds
+// an unacknowledged write. Retrying through the other Primary before the
+// reconnect can put the same sector in both request queues. DRBD then
+// rejects the replay as a concurrent write on every handshake. Give only
+// the local session time for the normal 25 s keeper wait, with headroom
+// under a confirmed 90 s (or longer) HA timeout. Never delay a dead peer.
+fn recovery_secs(local: bool, arbitrated: bool, ha: Option<u32>) -> u32 {
+    if local && arbitrated && ha.is_some_and(|s| s >= 90) {
+        30
+    } else {
+        crate::iscsi::REPLACEMENT_TIMEOUT_SECS
+    }
+}
+
+/// Reapply the live policy after login or a PBD plug changes the timers.
+pub fn enforce_recovery_tmo(local_ip: &str, peer_ip: &str, iqn: &str, arbitrated: bool) {
+    let ha = crate::setup::effective_xha_timeout();
     let Ok(entries) = std::fs::read_dir("/sys/class/iscsi_host") else {
         return;
     };
@@ -515,7 +525,15 @@ pub fn enforce_recovery_tmo(local_ip: &str, peer_ip: &str, secs: u32) {
             if !name.starts_with("session") {
                 continue;
             }
-            let path = format!("/sys/class/iscsi_session/{name}/recovery_tmo");
+            let dir = format!("/sys/class/iscsi_session/{name}");
+            let Ok(target) = std::fs::read_to_string(format!("{dir}/targetname")) else {
+                continue;
+            };
+            if target.trim() != iqn {
+                continue;
+            }
+            let secs = recovery_secs(ip == local_ip, arbitrated, ha);
+            let path = format!("{dir}/recovery_tmo");
             let current = std::fs::read_to_string(&path)
                 .ok()
                 .and_then(|s| s.trim().parse::<u32>().ok());
@@ -685,6 +703,18 @@ mod queueing_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_arbitrated_loopback_with_ha_headroom_waits_for_replay() {
+        for ha in [Some(90), Some(120)] {
+            assert_eq!(recovery_secs(true, true, ha), 30);
+            assert_eq!(recovery_secs(false, true, ha), 5);
+            assert_eq!(recovery_secs(true, false, ha), 5);
+        }
+        for ha in [None, Some(30), Some(89)] {
+            assert_eq!(recovery_secs(true, true, ha), 5);
+        }
+    }
 
     #[test]
     fn any_local_session_in_the_active_group_is_the_local_path() {
