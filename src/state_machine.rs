@@ -22998,9 +22998,7 @@ impl StateMachine {
         }
         info!(
             heal_event = "isolated_rejoin",
-            "client network stably returned and the peer is reachable on replication; \
-               restoring storage bottom-up and rejoining (still UpToDate: stayed Connected \
-               as Secondary)"
+            "client network returned and peer answers ping; checking storage before rejoining"
         );
         // Restore storage bottom-up, without depending on XAPI, before
         // clearing the marker. The stand-down tore client access down (target
@@ -23066,27 +23064,33 @@ impl StateMachine {
         }
     }
 
-    /// Whether the stand-down rejoin may force this copy Primary and start
-    /// its target: not over an active resync-skip record, nor into a resync
-    /// that has not started (`resync_pending`).
-    async fn standdown_promote_allowed(&self) -> bool {
-        !self.skip_record_blocks() && !self.drbd.status().await.is_ok_and(|st| resync_pending(&st))
-    }
-
-    /// The stand-down rejoin's promote and target start, or, when
-    /// `standdown_promote_allowed` refuses them, the hand-back to bring-up:
-    /// a stand-down without a reboot never left `Online`, and nothing else
-    /// sends an Online Secondary back to `Init`.
+    /// Ping only proves the host is back. An Outdated, disconnected
+    /// Secondary can still be forced Primary, exposing its previous data.
+    /// Leave uncertain cases to Init. The peer login below still runs.
     async fn standdown_promote_or_hand_back(&mut self) {
-        if self.standdown_promote_allowed().await {
-            let _ = self.drbd.force_primary().await;
-            let _ = tokio::time::timeout(ISCSI_STOP_TIMEOUT, self.iscsi.start(&self.config)).await;
+        let ready = |s: &DrbdStatus| {
+            s.connection == ConnectionState::Connected
+                && s.disk == DiskState::UpToDate
+                && !s.suspended_any
+        };
+        if let Ok(st) = self.drbd.status().await
+            && ready(&st)
+            && self.promotion_scan_clear(&st).await
+            && (st.role == Role::Primary
+                || (st.role == Role::Secondary && self.drbd.primary().await.is_ok()))
+            && self
+                .drbd
+                .status()
+                .await
+                .is_ok_and(|s| ready(&s) && s.role == Role::Primary)
+            && matches!(
+                tokio::time::timeout(ISCSI_START_TIMEOUT, self.iscsi.start(&self.config)).await,
+                Ok(Ok(()))
+            )
+        {
             return;
         }
-        warn!(
-            "stand-down rejoin: not promoting this copy or starting its target (resync-skip \
-             record, or a resync toward it pending); handing back to bring-up"
-        );
+        warn!("stand-down rejoin: local storage not restored; retrying through bring-up");
         self.set_state(NodeState::Init);
     }
 
@@ -57847,6 +57851,22 @@ poll_interval_ms = 10
         assert!(!drbd.calls().contains(&"primary") && !started.load(Ordering::Relaxed));
     }
 
+    #[tokio::test]
+    async fn parked_rejoin() {
+        let disconnected = DrbdStatus {
+            disk: DiskState::Outdated,
+            connection: ConnectionState::StandAlone,
+            peer_disk: None,
+            peer_role: None,
+            ..skipped_returner()
+        };
+        let drbd = std::sync::Arc::new(MockDrbd::new(disconnected));
+        let (mut sm, started) = skip_sm(&drbd);
+        sm.arbitrated = true;
+        sm.standdown_promote_or_hand_back().await;
+        assert!(!drbd.calls().contains(&"force_primary") && !started.load(Ordering::Relaxed));
+    }
+
     /// The returner as DRBD leaves it after the skip: Secondary, Connected
     /// and Established to an UpToDate Primary peer, its own copy UpToDate.
     fn skipped_returner() -> DrbdStatus {
@@ -58731,34 +58751,25 @@ poll_interval_ms = 10
             sm.promote_after_reconnect().await,
             "control: a started resync promotes"
         );
-        // The stand-down rejoin's promote.
-        let drbd = std::sync::Arc::new(MockDrbd::new(started_resync.clone()));
-        let (sm, _) = skip_sm(&drbd);
-        assert!(sm.standdown_promote_allowed().await);
-        write_skip_record(&sm);
-        assert!(!sm.standdown_promote_allowed().await);
-        let _ = std::fs::remove_file(&sm.resync_skip_path);
-        drbd.set_status(pending.clone());
-        assert!(!sm.standdown_promote_allowed().await);
-        // The stand-down rejoin without a reboot, still Online: refused, it
-        // hands back to bring-up instead of staying an Online Secondary.
-        let drbd = std::sync::Arc::new(MockDrbd::new(started_resync.clone()));
+        // Stand-down only restores a current connected copy, using plain promotion.
+        let drbd = std::sync::Arc::new(MockDrbd::new(skipped_returner()));
         let (mut sm, started) = skip_sm(&drbd);
+        for blocked in [pending, started_resync, skipped_returner()] {
+            drbd.set_status(blocked);
+            if drbd.status().await.unwrap().disk == DiskState::UpToDate {
+                write_skip_record(&sm);
+            }
+            sm.set_state(NodeState::Online);
+            sm.standdown_promote_or_hand_back().await;
+            assert_eq!(sm.state(), NodeState::Init);
+            assert!(!started.load(Ordering::Relaxed));
+            assert!(drbd.calls().is_empty());
+        }
+        std::fs::remove_file(&sm.resync_skip_path).unwrap();
         sm.set_state(NodeState::Online);
-        write_skip_record(&sm);
         sm.standdown_promote_or_hand_back().await;
-        assert_eq!(sm.state(), NodeState::Init);
-        assert!(
-            !drbd.calls().contains(&"force_primary"),
-            "{:?}",
-            drbd.calls()
-        );
-        assert!(!started.load(Ordering::Relaxed));
-        let _ = std::fs::remove_file(&sm.resync_skip_path);
-        sm.set_state(NodeState::Online);
-        sm.standdown_promote_or_hand_back().await;
-        assert_eq!(sm.state(), NodeState::Online, "control");
-        assert!(drbd.calls().contains(&"force_primary"));
+        assert_eq!(sm.state(), NodeState::Online);
+        assert_eq!(drbd.calls(), vec!["primary"]);
         assert!(started.load(Ordering::Relaxed));
     }
 
