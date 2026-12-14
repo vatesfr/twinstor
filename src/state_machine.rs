@@ -10114,11 +10114,8 @@ fn guarded_lift_drained(suspended: Option<bool>, upper_pending: Option<Option<u6
 /// it keeps the cut and checks again at the next pass.
 const GUARDED_LIFT_DRAIN_WAIT: Duration = Duration::from_secs(30);
 /// After they completed: time for the target to queue every response before
-/// its sockets are destroyed.
+/// its sockets are destroyed (`crate::iscsi::drain_portal_sockets`).
 const GUARDED_LIFT_SETTLE: Duration = Duration::from_secs(1);
-/// How long a pass destroys and recounts the portal's sockets before it keeps
-/// the cut for the next pass.
-const GUARDED_LIFT_KILL_WAIT: Duration = Duration::from_secs(5);
 /// The cut's age past which it is lifted whatever sockets remain: by then the
 /// target has closed its side and every initiator's NOP has timed out (on a
 /// test pair the target closed at 32 to 44 s, the initiator at 6 to 8 s with
@@ -10149,45 +10146,6 @@ fn guarded_cut_decision(remaining: Option<usize>, cut_age: Duration) -> GuardedC
         _ if cut_age >= GUARDED_CUT_LAST_RESORT => GuardedCut::LiftLastResort,
         _ => GuardedCut::Keep,
     }
-}
-
-/// The `ss` filter of this host's portal sockets: the accepted, server-side
-/// ones (source port = the portal), in every connected state, so a
-/// half-closed socket that still queues data counts. Never with `-a` or `-l`:
-/// with `-K` that would destroy the listener.
-fn portal_ss_args(port: u16, kill: bool) -> Vec<String> {
-    let mut args: Vec<String> = Vec::new();
-    if kill {
-        args.push("-K".into());
-    }
-    args.extend(["-tn".into(), "state".into(), "connected".into()]);
-    args.push(format!("( sport = :{port} )"));
-    args
-}
-
-/// Count the sockets of `ss -tn state connected` output: neither the header
-/// nor TIME-WAIT (no socket, no data; `ss -K` cannot destroy one) counts.
-fn count_portal_sockets(out: &str) -> usize {
-    out.lines()
-        .filter(|l| {
-            let first = l.split_whitespace().next().unwrap_or("");
-            !first.is_empty() && !matches!(first, "State" | "Recv-Q" | "Netid" | "TIME-WAIT")
-        })
-        .count()
-}
-
-/// Destroy this host's server-side portal sockets (`ss -K`; the kernel
-/// discards their queued data) and count what remains. `None` when `ss`
-/// cannot tell (missing, failed, or a kernel without socket destroy, in
-/// which case the count stays above zero).
-async fn kill_portal_sockets(port: u16) -> Option<usize> {
-    let kill = portal_ss_args(port, true);
-    let kill: Vec<&str> = kill.iter().map(String::as_str).collect();
-    let _ = crate::cmd::cmd_output_for("ss", &kill, 5).await;
-    let count = portal_ss_args(port, false);
-    let count: Vec<&str> = count.iter().map(String::as_str).collect();
-    let out = crate::cmd::cmd_output_for("ss", &count, 5).await.ok()?;
-    Some(count_portal_sockets(&out))
 }
 
 /// Per-sample signature of the dual-reboot mutual-SyncSource limbo as seen from
@@ -30779,7 +30737,7 @@ impl StateMachine {
         if !converged || cfg!(test) {
             return;
         }
-        if crate::iscsi::unblock_portal_logins(self.config.iscsi.portal_port).await {
+        if crate::iscsi::lift_portal_cut(self.config.iscsi.portal_port).await {
             self.own_target_cut_at = None;
             warn!(
                 heal_event = "loser_target_cut_lifted",
@@ -30854,8 +30812,8 @@ impl StateMachine {
 
     /// The end of a guarded lift: waits up to `wait` for the released writes
     /// to complete (`guarded_lift_drained`), settles, destroys the portal's
-    /// server-side sockets and recounts them for up to
-    /// `GUARDED_LIFT_KILL_WAIT`, then lifts the cut when none is left (or
+    /// server-side sockets and recounts them for up to 5 s
+    /// (`crate::iscsi::drain_portal_sockets`), then lifts the cut when none is left (or
     /// past `GUARDED_CUT_LAST_RESORT`). Otherwise the cut stays for the next
     /// pass (`Duration::ZERO` = one drain check).
     async fn guarded_lift_finish(&mut self, wait: Duration) {
@@ -30891,17 +30849,7 @@ impl StateMachine {
         let mut remaining = Some(0);
         if !cfg!(test) {
             tokio::time::sleep(GUARDED_LIFT_SETTLE).await;
-            let until = tokio::time::Instant::now() + GUARDED_LIFT_KILL_WAIT;
-            loop {
-                remaining = kill_portal_sockets(port).await;
-                if remaining.is_none_or(|n| n == 0)
-                    || tokio::time::Instant::now() >= until
-                    || self.stop_requested()
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
+            remaining = crate::iscsi::drain_portal_sockets(port).await;
         }
         let decision = guarded_cut_decision(remaining, cut_at.elapsed());
         if decision == GuardedCut::Keep {
@@ -43528,28 +43476,6 @@ poll_interval_ms = 10
             GuardedCut::LiftLastResort
         );
         assert_eq!(guarded_cut_decision(None, old), GuardedCut::LiftLastResort);
-        // Server-side sockets in every connected state, never the listener.
-        assert_eq!(
-            portal_ss_args(3260, true),
-            ["-K", "-tn", "state", "connected", "( sport = :3260 )"]
-        );
-        assert_eq!(
-            portal_ss_args(3260, false),
-            ["-tn", "state", "connected", "( sport = :3260 )"]
-        );
-        for args in [portal_ss_args(3260, true), portal_ss_args(3260, false)] {
-            assert!(!args.iter().any(|a| a == "-a" || a == "-l"));
-        }
-        // The header and TIME-WAIT do not count; a half-closed socket does.
-        let out = "State      Recv-Q Send-Q Local Address:Port Peer Address:Port\n\
-                   ESTAB      0      48     10.0.0.1:3260      10.0.0.2:51234\n\
-                   FIN-WAIT-1 0      48     10.0.0.1:3260      10.0.0.3:40000\n\
-                   TIME-WAIT  0      0      10.0.0.1:3260      10.0.0.4:40001\n";
-        assert_eq!(count_portal_sockets(out), 2);
-        assert_eq!(
-            count_portal_sockets("State Recv-Q Send-Q Local Address:Port Peer Address:Port\n"),
-            0
-        );
     }
 
     // Arbitrated: the leftover suspend is lifted behind a cut of this host's

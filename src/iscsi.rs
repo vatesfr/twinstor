@@ -60,10 +60,11 @@ async fn device_presents_real_size(device: &Path) -> bool {
     false
 }
 
-/// Lift a cut of this host's portal left by a loser's teardown, once the
-/// target exports nothing or a complete LUN.
+/// Lift a cut of this host's portal left by a loser's teardown (or an
+/// operator's discard), once the target exports nothing or a complete LUN.
+/// The portal's sockets go first (`lift_portal_cut`).
 async fn lift_leftover_cut(port: u16) {
-    if !cfg!(test) && !unblock_portal_logins(port).await {
+    if !cfg!(test) && !lift_portal_cut(port).await {
         warn!("could not remove a leftover block on this host's iSCSI portal");
     }
 }
@@ -745,6 +746,128 @@ pub async fn block_portal_logins(port: u16, spare_loopback: bool) -> bool {
     ok
 }
 
+/// Whether a cut of this host's portal is in place: `Some(true)` when any of
+/// its rules is (either form, either chain), `Some(false)` when none is,
+/// `None` when iptables cannot tell.
+pub async fn portal_cut_present(port: u16) -> Option<bool> {
+    let mut unknown = false;
+    for chain in ["INPUT", "OUTPUT"] {
+        for legacy in [false, true] {
+            match iptables_portal_block("-C", chain, port, legacy).await {
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => unknown = true,
+            }
+        }
+    }
+    if unknown { None } else { Some(false) }
+}
+
+/// The `ss` filter of this host's portal sockets: the accepted, server-side
+/// ones (source port = the portal), in every connected state, so a
+/// half-closed socket that still queues data counts. Never with `-a` or `-l`:
+/// with `-K` that would destroy the listener.
+pub fn portal_ss_args(port: u16, kill: bool) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    if kill {
+        args.push("-K".into());
+    }
+    args.extend(["-tn".into(), "state".into(), "connected".into()]);
+    args.push(format!("( sport = :{port} )"));
+    args
+}
+
+/// Count the sockets of `ss -tn state connected` output: neither the header
+/// nor TIME-WAIT (no socket, no data; `ss -K` cannot destroy one) counts.
+pub fn count_portal_sockets(out: &str) -> usize {
+    out.lines()
+        .filter(|l| {
+            let first = l.split_whitespace().next().unwrap_or("");
+            !first.is_empty() && !matches!(first, "State" | "Recv-Q" | "Netid" | "TIME-WAIT")
+        })
+        .count()
+}
+
+/// Destroy this host's server-side portal sockets (`ss -K`; the kernel
+/// discards their queued data) and count what remains. `None` when `ss`
+/// cannot tell (missing or failed; on a kernel without socket destroy the
+/// count stays above zero).
+pub async fn kill_portal_sockets(port: u16) -> Option<usize> {
+    let kill = portal_ss_args(port, true);
+    let kill: Vec<&str> = kill.iter().map(String::as_str).collect();
+    let _ = crate::cmd::cmd_output_for("ss", &kill, 5).await;
+    let count = portal_ss_args(port, false);
+    let count: Vec<&str> = count.iter().map(String::as_str).collect();
+    let out = crate::cmd::cmd_output_for("ss", &count, 5).await.ok()?;
+    Some(count_portal_sockets(&out))
+}
+
+/// How long `drain_portal_sockets` destroys and recounts.
+const PORTAL_KILL_WAIT: Duration = Duration::from_secs(5);
+
+/// `kill_portal_sockets` once a second until none is left, `ss` cannot tell,
+/// or `PORTAL_KILL_WAIT` has passed; the last count.
+pub async fn drain_portal_sockets(port: u16) -> Option<usize> {
+    let until = tokio::time::Instant::now() + PORTAL_KILL_WAIT;
+    loop {
+        let remaining = kill_portal_sockets(port).await;
+        if remaining.is_none_or(|n| n == 0) || tokio::time::Instant::now() >= until {
+            return remaining;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// The steps of `lift_portal_cut`, behind a seam for its tests.
+#[async_trait::async_trait]
+trait PortalCutOps: Send + Sync {
+    async fn cut_present(&self) -> Option<bool>;
+    async fn drain(&self) -> Option<usize>;
+    async fn unblock(&self) -> bool;
+}
+
+struct RealPortalCut(u16);
+
+#[async_trait::async_trait]
+impl PortalCutOps for RealPortalCut {
+    async fn cut_present(&self) -> Option<bool> {
+        portal_cut_present(self.0).await
+    }
+    async fn drain(&self) -> Option<usize> {
+        drain_portal_sockets(self.0).await
+    }
+    async fn unblock(&self) -> bool {
+        unblock_portal_logins(self.0).await
+    }
+}
+
+/// Lift the cut of this host's portal, destroying its server-side sockets
+/// first. The cut's reset rules reset nothing (each reset is dropped by the
+/// opposite rule), so behind it the target's sockets stay established with
+/// their queued responses, and TCP delivered such a stale response 62 ms
+/// after a cut was lifted on a test pair. Here the cut is lifted even when
+/// sockets remain or `ss` cannot tell, with a warning: these callers lift
+/// long after the responses were sent and must not hold a target down (the
+/// guarded lift keeps its own stricter rule). No cut in place (or iptables
+/// cannot tell): no socket is destroyed, so a normal target start never
+/// resets healthy sessions. `false` if a rule stays.
+pub async fn lift_portal_cut(port: u16) -> bool {
+    lift_portal_cut_with(&RealPortalCut(port)).await
+}
+
+async fn lift_portal_cut_with(ops: &dyn PortalCutOps) -> bool {
+    if ops.cut_present().await == Some(true) {
+        let remaining = ops.drain().await;
+        if remaining != Some(0) {
+            warn!(heal_event = "portal_cut_lift_with_sockets", remaining = ?remaining,
+                  "lifting the cut of this host's iSCSI portal while portal sockets remain (or ss \
+                   cannot tell): a response one still queues could reach an initiator whose \
+                   connection is still alive");
+        }
+    }
+    ops.unblock().await
+}
+
 /// Lift the cut. `false` if a rule stays.
 pub async fn unblock_portal_logins(port: u16) -> bool {
     let mut ok = true;
@@ -930,6 +1053,85 @@ async fn run_targetcli(cmd: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    struct MockCut {
+        present: Option<bool>,
+        remaining: Option<usize>,
+        calls: std::sync::Mutex<Vec<&'static str>>,
+    }
+
+    #[async_trait::async_trait]
+    impl super::PortalCutOps for MockCut {
+        async fn cut_present(&self) -> Option<bool> {
+            self.calls.lock().unwrap().push("present");
+            self.present
+        }
+        async fn drain(&self) -> Option<usize> {
+            self.calls.lock().unwrap().push("drain");
+            self.remaining
+        }
+        async fn unblock(&self) -> bool {
+            self.calls.lock().unwrap().push("unblock");
+            true
+        }
+    }
+
+    // Behind a cut the target's sockets keep their queued responses: they
+    // are destroyed before the cut goes. Without a cut nothing is destroyed,
+    // so a normal target start never resets healthy sessions.
+    #[tokio::test]
+    async fn a_portal_cut_is_lifted_after_its_sockets_and_none_are_killed_without_one() {
+        let lift = |present, remaining| async move {
+            let ops = MockCut {
+                present,
+                remaining,
+                calls: std::sync::Mutex::new(Vec::new()),
+            };
+            assert!(super::lift_portal_cut_with(&ops).await);
+            ops.calls.into_inner().unwrap()
+        };
+        assert_eq!(lift(Some(false), Some(4)).await, ["present", "unblock"]);
+        assert_eq!(lift(None, Some(4)).await, ["present", "unblock"]);
+        assert_eq!(
+            lift(Some(true), Some(0)).await,
+            ["present", "drain", "unblock"]
+        );
+        // Sockets left, or ss cannot tell: lifted anyway on these paths.
+        assert_eq!(
+            lift(Some(true), Some(2)).await,
+            ["present", "drain", "unblock"]
+        );
+        assert_eq!(
+            lift(Some(true), None).await,
+            ["present", "drain", "unblock"]
+        );
+    }
+
+    #[test]
+    fn portal_sockets_are_the_server_side_ones_never_the_listener() {
+        use super::{count_portal_sockets, portal_ss_args};
+        assert_eq!(
+            portal_ss_args(3260, true),
+            ["-K", "-tn", "state", "connected", "( sport = :3260 )"]
+        );
+        assert_eq!(
+            portal_ss_args(3260, false),
+            ["-tn", "state", "connected", "( sport = :3260 )"]
+        );
+        for args in [portal_ss_args(3260, true), portal_ss_args(3260, false)] {
+            assert!(!args.iter().any(|a| a == "-a" || a == "-l"));
+        }
+        // The header and TIME-WAIT do not count; a half-closed socket does.
+        let out = "State      Recv-Q Send-Q Local Address:Port Peer Address:Port\n\
+                   ESTAB      0      48     10.0.0.1:3260      10.0.0.2:51234\n\
+                   FIN-WAIT-1 0      48     10.0.0.1:3260      10.0.0.3:40000\n\
+                   TIME-WAIT  0      0      10.0.0.1:3260      10.0.0.4:40001\n";
+        assert_eq!(count_portal_sockets(out), 2);
+        assert_eq!(
+            count_portal_sockets("State Recv-Q Send-Q Local Address:Port Peer Address:Port\n"),
+            0
+        );
+    }
+
     use super::*;
 
     #[test]
