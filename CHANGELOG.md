@@ -7,6 +7,179 @@ TwinStor is in the 0.x tech-preview series: treat every release as
 potentially behaviour-changing and read the notes before upgrading a live
 pool.
 
+## [0.7.7] - 2026-12-14
+
+In arbitrated mode, a write held on the host that is not the keeper while
+replication is lost is no longer acknowledged from a copy the keeper then
+overwrites. The fence-peer handler holds that host's I/O from the start of
+the episode. TwinStor lifts the hold only once DRBD has replayed the held
+writes, or behind a cut of the host's iSCSI portal so that no initiator
+receives a stale acknowledgement. The keeper now waits for a live fallback
+link before declaring its peer outdated, failback to the direct link checks
+fresh paths on both hosts, and iSCSI target starts and bring-up retry more
+safely. `twinstor discard-and-resync` now cuts this host's portal before it
+changes anything on the copy. The DRBD configuration version is unchanged
+(8).
+
+### Storage
+- **Arbitrated mode: a held write is no longer acknowledged from a copy
+  that is then overwritten.** When replication is lost, DRBD freezes I/O on
+  both hosts and the keeper (the lower hostname) goes on serving alone.
+  A write held on the other host could be written locally while its copy
+  to the peer was still pending. If the pair then reconnected with that
+  host as the resync target and nothing to refuse the handshake (the keeper
+  had no unreplicated writes), DRBD 9.2.16 dropped the pending copy and
+  completed the write with success from the local result. The initiator
+  held an acknowledgement for a write the keeper never had: the resync
+  overwrote it, or the two copies silently differed. TwinStor now closes
+  this as follows:
+  - The fence-peer handler on the host that is not the keeper takes its own
+    I/O suspend at the start of every run and records it in the kernel log.
+    The hold is released in one of four ways: a survive verdict while the
+    pair is still disconnected (that copy is the one that continues), a
+    lift by the handler while connected again once DRBD has resent the
+    held writes, the daemon's guarded lift behind a portal cut, or an
+    administrative replication bounce, which reconnects without a resync.
+  - A lift by the handler while connected again requires the kernel log to
+    show that every DRBD handshake since the hold began was a reconnect
+    without a resync (`uuid_compare()=no-sync`). DRBD resends the pending
+    writes in that case. A resync handshake, a missing log line or an
+    unreadable log keeps the hold, and the daemon lifts it instead. The
+    keeper holds no such suspend: its own lifts while connected again check
+    the handshakes since the last link loss in the same way.
+  - The daemon lifts a leftover suspend on an arbitrated host behind a cut
+    of that host's iSCSI portal. It cuts the portal, resumes I/O, waits up
+    to 30 s for the released writes to complete, then destroys the portal's
+    connections (`ss -K`, which discards the stale responses they queue)
+    and lifts the cut only once none is left. Initiators replay the
+    commands that got no answer on the keeper's path. The cut stays, and is
+    checked again at each pass, while writes are still pending or while
+    connections remain or cannot be counted. Connections the target side
+    has already closed hold the cut for at most 20 s. After 90 s the cut is
+    lifted anyway, with a warning. A host frozen by its own yield and found
+    in sync with both copies UpToDate is now lifted the same way, since
+    that state does not prove it was the resync source.
+- **Arbitrated mode: the keeper's freeze is bounded, and its decision
+  stands.** When reconnects keep failing (a flapping link, or the same write
+  pending on both hosts), the keeper's fence-peer runs no longer stand aside
+  one after another until the HA watchdog reboots both hosts. Once the
+  freeze episode is 40 s old, a keeper run that finds the connection dropped
+  again makes the keeper's ordinary survive decision and lifts its freeze
+  itself. Once the keeper has decided to survive, later fence-peer runs of
+  the same episode lift any freeze and confirm the decision within seconds,
+  without waiting again for the fallback path, as long as a gateway answers
+  and the peer claims neither the split-brain win nor an administrative
+  bounce. DRBD then marks the peer outdated, and the keeper does not stay
+  frozen again for that disturbance. The decision is tied to the data
+  generation both copies shared, so it ends with the resync that follows,
+  and an episode also ends after 120 s without a fence-peer run.
+- **Every removal of a portal cut destroys the portal's connections
+  first.** The cut drops traffic in both directions without resetting any
+  connection, so the target kept the responses it had queued and sent them
+  once the cut was removed. The target start, the split-brain loser's cut
+  and the guarded lift now destroy the portal's server-side connections
+  before removing the cut. A normal target start with no cut in place
+  touches no connection.
+- **Arbitrated mode: the keeper waits for a live fallback before declaring
+  its peer outdated.** When the peer still answers, the keeper now waits
+  two DRBD connection intervals plus 5 s (between 25 and 45 s) for the
+  switched fallback path to reconnect, and stops waiting as soon as it
+  does. Declaring the peer outdated earlier turned its pending write replay
+  into a resync.
+- **Arbitrated mode with pool HA: the local iSCSI session gets time for the
+  replay.** When the effective XHA timeout is 90 s or more, the session to
+  this host's own portal now waits up to 30 s before failing its commands
+  over, so a write DRBD is about to replay is not retried through the other
+  host at the same time. Sessions to the peer's portal keep the 5 s
+  timeout, so a dead peer is never waited for. Without HA, or with a
+  shorter timeout, every session keeps 5 s.
+- **Failback to the direct link checks fresh paths on both hosts.** The
+  host with the higher hostname is now always the one that moves, whatever
+  the VM placement; 0.7.6 picked the side with fewer VMs. The lower
+  hostname keeps serving, and the higher one withdraws its export only once
+  both hosts report a working path through the lower one: the TwinStor
+  version, the LUN's WWID, a ready local multipath path and the portal,
+  then a fresh replication check right before the logout. A refusal leaves
+  replication on the switched path and does not count against the failback
+  attempts. Run `twinstor failback-replication` on the higher hostname; on
+  the lower one it now explains this and stops.
+- **Multipath readiness is read per path.** Active, ready and running paths
+  are mapped back to their portal, so a local path and a peer path to the
+  same LUN are told apart, and an unhealthy path in the active group no
+  longer counts as ready. Maps with an alias are matched by their exact
+  WWID.
+- **A skipped resync is rechecked against the promotion's own status.** A
+  reconnect can complete during one bring-up pass; promotion is now held
+  when the later status shows a skipped resync or the check is uncertain,
+  also on recovery after a stuck Primary.
+- **Arbitrated mode: a parked host rejoins only with a current, connected
+  copy.** A ping answer alone no longer counts. The host promotes normally,
+  rechecks its status before starting its iSCSI target, and returns to
+  bring-up if the attempt fails.
+- **iSCSI target starts are more robust.** A target start that fails or
+  times out is retried through bring-up instead of being treated as done.
+  The target's configuration is read once per start, so an empty or failed
+  listing can no longer mark a host without a LUN as serving. On failback,
+  the target reopens only after a successful promotion, its restart is
+  bounded, and a new attempt waits after a timeout.
+
+### Commands
+- `twinstor discard-and-resync` now always cuts this host's iSCSI portal
+  off from the other hosts' initiators before it changes anything on the
+  copy. This host's own loopback session stays, because releasing the disk
+  handles needs it. Before, a write held for an initiator on the peer host
+  could be acknowledged and then discarded with the copy. If the cut cannot
+  be confirmed, the command refuses. The cut stays when the command
+  returns, whatever the outcome, until the daemon next starts the target
+  (it destroys the portal's connections first); a reboot also clears it.
+
+### Known limitations
+- After a split-brain loser steps down, its host can show a duplicate local
+  iSCSI session (three paths shown instead of two). It is harmless.
+- `twinstor discard-and-resync` disables the host in XAPI before its last
+  checks and the portal cut. When it refuses at that point, the host stays
+  disabled; the refusal for the portal cut says "nothing was changed",
+  which is misleading on that point. Re-enable the host with
+  `xe host-enable uuid=<host>`. When an armed discard is cancelled by
+  deleting `/var/lib/twinstor/discard-requested`, the host can also stay
+  disabled, and the DRBD resource can be left StandAlone, since the
+  command disconnects it before reconnecting with the discard. Reconnect
+  it with `drbdadm connect twinstor-<resource>`.
+- The lifts behind a portal cut rely on dom0's default iscsid NOP settings
+  (5 s interval, 5 s timeout), which TwinStor does not set: an initiator
+  cut off drops its connection within about 8 s. With NOP-Out disabled or
+  much longer timers, an initiator could keep a connection open across the
+  cut.
+- In arbitrated mode, a lift behind the portal cut makes the guests on that
+  host use the peer's path for a few seconds (up to about 90 s in the worst
+  case) while the cut is in place.
+- If the fallback path reconnects before the fence-peer handler has taken
+  its hold (within about a second of the disconnect), or the reconnect
+  makes the keeper the resync source, the handler cannot prove the replay
+  and leaves the lift to the daemon's guarded lift, which costs a short
+  portal cut.
+- A fence-peer run that ends undecided on the host that is not the keeper
+  (it timed out waiting for another run, or its verdict was overtaken by a
+  newer disconnect) now leaves that host frozen until the daemon lifts it,
+  once the connection has held 5 s.
+- With failing reconnects, the keeper can still stay frozen for up to about
+  70 s with the default DRBD connection interval of 10 s (a run that stands
+  aside before the episode is 40 s old, then one full run), and up to about
+  90 s with an interval of 20 s or more, which can reach the HA timeout.
+- During a rolling upgrade, failback waits until both hosts run 0.7.7 (see
+  Upgrading).
+- The other limitations of 0.7.6 are unchanged.
+
+### Upgrading
+- Upgrade one host with `twinstor upgrade-apply`, then upgrade the second
+  host as soon as the first is back Connected and UpToDate. No change to
+  the TwinStor configuration file is needed, and it is not rewritten. The
+  DRBD configuration version stays 8, so the resource file is not
+  migrated.
+- Replication may stay on the switched (fallback) path until both hosts run
+  0.7.7; failback to the direct link resumes after the second upgrade.
+- A 0.7.6 peer keeps its own behaviour until it is upgraded.
+
 ## [0.7.6] - 2026-11-21
 
 A returning host whose resync DRBD skipped is no longer served: TwinStor
