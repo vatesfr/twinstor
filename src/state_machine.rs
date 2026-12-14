@@ -8256,6 +8256,12 @@ const LOOPBACK_RELOGIN_GAP: Duration = Duration::from_secs(2);
 /// stop path has the same guard).
 const ISCSI_START_TIMEOUT: Duration = Duration::from_secs(60);
 
+enum TargetRestart {
+    Started,
+    Retry,
+    TimedOut,
+}
+
 /// How long to hold off further target-start attempts after one timed out.
 /// The wedged targetcli is usually stuck in uninterruptible kernel sleep, so
 /// an immediate retry just piles a second stuck process on top of it.
@@ -16375,8 +16381,11 @@ impl StateMachine {
         // 4. Plain disconnect (kernel-guarded); a refusal aborts the dance.
         if self.drbd.disconnect().await.is_err() {
             warn!("failback: plain disconnect refused; restoring and aborting");
-            let _ = self.drbd.primary().await;
-            self.restore_serving().await;
+            if self.drbd.primary().await.is_ok() {
+                self.restore_serving().await;
+            } else {
+                self.set_state(NodeState::Init);
+            }
             return DanceOutcome::Failed;
         }
         // 5. Steer and reconnect.
@@ -16405,12 +16414,16 @@ impl StateMachine {
             write_fork_record(&self.steer_pending_path, None);
         }
         // 7. Promote and bring the target back.
-        let promoted = self.drbd.primary().await.is_ok();
-        self.restore_serving().await;
-        if !connected || !promoted {
+        if let Err(e) = self.drbd.primary().await {
+            warn!(error = %e, "failback promotion failed, retrying through bring-up");
+            self.set_state(NodeState::Init);
+            return DanceOutcome::Failed;
+        }
+        let serving = self.restore_serving().await;
+        if !connected || !serving {
             warn!(
                 connected,
-                promoted, "failback: dance did not complete cleanly"
+                serving, "failback: dance did not complete cleanly"
             );
             return DanceOutcome::Failed;
         }
@@ -17566,21 +17579,40 @@ impl StateMachine {
         }
     }
 
-    /// Best-effort re-serve after a failback abort: target back up if the
-    /// resource is promotable/promoted. try_go_online-level recovery owns
-    /// anything deeper.
-    async fn restore_serving(&mut self) {
-        let cfg = self.config.clone();
-        if let Err(e) = self.iscsi.start(&cfg).await {
-            warn!(error = %e, "failback: could not restart the local iSCSI target; this node \
-                   serves through the peer's path until it is restarted (restart the daemon, or \
-                   reboot this node if targetcli is wedged)");
-            return;
+    // A prompt error needs bring-up to rebuild the target. A timeout can
+    // mean a wedged configfs write and keeps each caller's fencing policy.
+    async fn restart_local_target(&mut self) -> TargetRestart {
+        match tokio::time::timeout(ISCSI_START_TIMEOUT, self.iscsi.start(&self.config)).await {
+            Ok(Ok(())) => TargetRestart::Started,
+            Ok(Err(e)) => {
+                warn!(error = %e, "iSCSI restart failed, retrying through bring-up");
+                TargetRestart::Retry
+            }
+            Err(_) => TargetRestart::TimedOut,
+        }
+    }
+
+    /// Restore the local export after failback, including aborted attempts.
+    async fn restore_serving(&mut self) -> bool {
+        match self.restart_local_target().await {
+            TargetRestart::Started => {}
+            TargetRestart::Retry => {
+                self.set_state(NodeState::Init);
+                return false;
+            }
+            TargetRestart::TimedOut => {
+                warn!("failback target restart timed out, delaying the next attempt");
+                self.iscsi_start_hold_until =
+                    Some(std::time::Instant::now() + ISCSI_START_RETRY_HOLD);
+                self.set_state(NodeState::Init);
+                return false;
+            }
         }
         // The dance logged this node's own initiator out, and restarting the
         // target does not log it back in. Relying on the periodic path
         // self-heal alone can leave the node single-path until a manual login.
         self.replug_local_loopback().await;
+        true
     }
 
     /// Log this node's own initiator back into its local target and re-pin
@@ -18723,6 +18755,7 @@ impl StateMachine {
             }
         }
         self.iscsi_start_hold_until = None;
+        self.demote_target_down = false;
         self.init_attempts = 0;
         self.last_not_ready_reason = None;
         self.degraded_ticks = 0;
@@ -31450,18 +31483,17 @@ impl StateMachine {
             self.set_state(NodeState::Init);
             return;
         }
-        if tokio::time::timeout(ISCSI_START_TIMEOUT, self.iscsi.start(&self.config))
-            .await
-            .is_err()
-        {
-            error!(
-                timeout_secs = ISCSI_START_TIMEOUT.as_secs(),
-                "stuck-Primary demote: iSCSI target start did not return (wedged)"
-            );
-            self.fence_stuck_primary().await;
-            return;
+        match self.restart_local_target().await {
+            TargetRestart::Started => self.demote_target_down = false,
+            TargetRestart::Retry => self.set_state(NodeState::Init),
+            TargetRestart::TimedOut => {
+                error!(
+                    timeout_secs = ISCSI_START_TIMEOUT.as_secs(),
+                    "stuck-Primary demote: iSCSI target start did not return (wedged)"
+                );
+                self.fence_stuck_primary().await;
+            }
         }
-        self.demote_target_down = false;
     }
 
     /// Forced-reboot fallback for the stuck-Primary demote, disarmed for
@@ -34048,19 +34080,12 @@ impl StateMachine {
             warn!(
                 "split-brain: reconnect timed out, re-promoting and restarting iSCSI; will retry"
             );
-            let _ = self.drbd.force_primary().await;
-            if tokio::time::timeout(ISCSI_START_TIMEOUT, self.iscsi.start(&self.config))
-                .await
-                .is_err()
-            {
-                error!(
-                    timeout_secs = ISCSI_START_TIMEOUT.as_secs(),
-                    "split-brain: iSCSI target start did not return (wedged); self-fencing to recover"
-                );
-                self.self_fence("split-brain iSCSI start wedged").await;
+            if let Err(e) = self.drbd.force_primary().await {
+                warn!(error = %e, "split-brain promotion failed, retrying through bring-up");
+                self.set_state(NodeState::Init);
                 return;
             }
-            self.demote_target_down = false;
+            self.restart_split_brain_target().await;
             // Leave the marker so we retry resolution on the next tick.
             return;
         }
@@ -34415,22 +34440,28 @@ impl StateMachine {
             return true;
         }
         if let Err(e) = self.drbd.force_primary().await {
-            warn!(error = %e, "split-brain: could not promote after taking the win; bring-up retries");
+            warn!(error = %e, "split-brain: could not promote after taking the win, bring-up retries");
+            self.set_state(NodeState::Init);
             return true;
         }
-        if tokio::time::timeout(ISCSI_START_TIMEOUT, self.iscsi.start(&self.config))
-            .await
-            .is_err()
-        {
-            error!(
-                timeout_secs = ISCSI_START_TIMEOUT.as_secs(),
-                "split-brain: iSCSI target start did not return (wedged); self-fencing to recover"
-            );
-            self.self_fence("split-brain iSCSI start wedged").await;
-            return true;
-        }
-        self.demote_target_down = false;
+        self.restart_split_brain_target().await;
         true
+    }
+
+    async fn restart_split_brain_target(&mut self) {
+        match self.restart_local_target().await {
+            TargetRestart::Started => self.demote_target_down = false,
+            TargetRestart::Retry => self.set_state(NodeState::Init),
+            TargetRestart::TimedOut => self.fence_wedged_split_brain_target().await,
+        }
+    }
+
+    async fn fence_wedged_split_brain_target(&mut self) {
+        error!(
+            timeout_secs = ISCSI_START_TIMEOUT.as_secs(),
+            "split-brain: iSCSI target start did not return (wedged); self-fencing to recover"
+        );
+        self.self_fence("split-brain iSCSI start wedged").await;
     }
 
     /// Take the Primary role back after a reconnect that just landed. Waits
@@ -34495,17 +34526,17 @@ impl StateMachine {
             if !promoted && !self.promote_after_reconnect().await {
                 // Bring-up promotes and starts the target once it can.
                 rebring = true;
-            } else if tokio::time::timeout(ISCSI_START_TIMEOUT, self.iscsi.start(&self.config))
-                .await
-                .is_err()
-            {
-                error!(
-                    timeout_secs = ISCSI_START_TIMEOUT.as_secs(),
-                    "split-brain: iSCSI target start did not return (wedged); \
-                     self-fencing to recover"
-                );
-                self.self_fence("split-brain iSCSI start wedged").await;
-                return;
+            } else {
+                match self.restart_local_target().await {
+                    TargetRestart::Started => {}
+                    // The discard already converged. Finish clearing its
+                    // markers before retrying only local bring-up.
+                    TargetRestart::Retry => rebring = true,
+                    TargetRestart::TimedOut => {
+                        self.fence_wedged_split_brain_target().await;
+                        return;
+                    }
+                }
             }
         }
         let _ = std::fs::remove_file(marker);
@@ -41964,9 +41995,9 @@ poll_interval_ms = 10
             )))),
             Box::new(MockIscsi::new()),
         );
-        sm.restore_serving().await;
+        assert!(sm.restore_serving().await);
         assert_eq!(sm.loopback_relogin_requests, 1);
-        // Target restart failed: nothing to log in to; the Online tick retries.
+        // Target restart failed: bring-up must retry before any login.
         let (mut sm, _) = StateMachine::new(
             test_config(),
             Box::new(ArcDrbd(std::sync::Arc::new(MockDrbd::new(
@@ -41974,7 +42005,9 @@ poll_interval_ms = 10
             )))),
             Box::new(FailingIscsi),
         );
-        sm.restore_serving().await;
+        sm.set_state(NodeState::Online);
+        assert!(!sm.restore_serving().await);
+        assert_eq!(sm.state(), NodeState::Init);
         assert_eq!(sm.loopback_relogin_requests, 0);
     }
 
@@ -57849,6 +57882,69 @@ poll_interval_ms = 10
         ));
         sm.finish_stuck_primary_recovery(Role::Secondary).await;
         assert!(!drbd.calls().contains(&"primary") && !started.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failback_restore_timeout_delays_the_next_attempt() {
+        struct HungStart;
+        #[async_trait::async_trait]
+        impl IscsiControl for HungStart {
+            async fn start(&mut self, _: &Config) -> Result<()> {
+                std::future::pending().await
+            }
+            async fn stop(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+        let drbd = Arc::new(MockDrbd::new(online_with_peer()));
+        let (mut sm, _) = skip_sm(&drbd);
+        sm.iscsi = Box::new(HungStart);
+        sm.set_state(NodeState::Online);
+        assert!(!sm.restore_serving().await);
+        assert_eq!(sm.state(), NodeState::Init);
+        assert!(sm.iscsi_start_hold_until.unwrap() > std::time::Instant::now());
+        assert_eq!(sm.loopback_relogin_requests, 0);
+    }
+
+    #[tokio::test]
+    async fn target_restart_error_on_winner_returns_to_bringup() {
+        let drbd = Arc::new(MockDrbd::new(online_with_peer()));
+        let (mut sm, _) = skip_sm(&drbd);
+        sm.iscsi = Box::new(FailingIscsi);
+        sm.set_state(NodeState::Online);
+        sm.restart_split_brain_target().await;
+        assert_eq!(sm.state(), NodeState::Init);
+        assert!(sm.iscsi_start_hold_until.is_none());
+    }
+
+    #[tokio::test]
+    async fn target_restart_error_after_stuck_primary_returns_to_bringup() {
+        let drbd = Arc::new(MockDrbd::new(skipped_returner()));
+        let (mut sm, _) = skip_sm(&drbd);
+        sm.arbitrated = true;
+        sm.iscsi = Box::new(FailingIscsi);
+        sm.set_state(NodeState::Online);
+        sm.demote_target_down = true;
+        sm.finish_stuck_primary_recovery(Role::Secondary).await;
+        assert!(drbd.calls().contains(&"primary"));
+        assert_eq!(sm.state(), NodeState::Init);
+    }
+
+    #[tokio::test]
+    async fn target_restart_error_after_resync_retries_without_another_discard() {
+        let drbd = Arc::new(MockDrbd::new(DrbdStatus {
+            role: Role::Primary,
+            ..skipped_returner()
+        }));
+        let (mut sm, _) = skip_sm(&drbd);
+        sm.arbitrated = true;
+        sm.iscsi = Box::new(FailingIscsi);
+        sm.set_state(NodeState::Online);
+        let marker = sm.marker_path.clone();
+        std::fs::write(&marker, "loser").unwrap();
+        sm.finish_loser_convergence(&marker, true).await;
+        assert!(!std::path::Path::new(&marker).exists());
+        assert_eq!(sm.state(), NodeState::Init);
     }
 
     #[tokio::test]
