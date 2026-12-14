@@ -29,10 +29,9 @@ initiator_iqns = ["iqn.1993-08.org.debian:01:node-a", "iqn.1993-08.org.debian:01
 [failback]
 # Arbitrated mode only. Whether the daemon may move replication back to the
 # direct link BY ITSELF once the link has been stable past the (escalating)
-# hold: a brief guarded dance on the side with fewer VMs (seconds; consumers
-# ride multipath through it). `false` still steers natural reconnects and
-# still honors `twinstor failback-replication`; it only disables the
-# daemon-initiated dance.
+# hold. Only the higher hostname moves. Both hosts must confirm a path
+# through the lower hostname. Run manual failback on the higher hostname.
+# Setting auto to false still allows natural reconnects and manual failback.
 # auto = true
 
 [ha]

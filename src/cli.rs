@@ -242,7 +242,8 @@ enum Command {
     ///
     /// Asks the daemon to run the guarded failback dance immediately,
     /// skipping the automatic stability hold and clearing a flap latch;
-    /// safety gates (both UpToDate, no resync, side selection) still apply.
+    /// both hosts must have a working path through the lower hostname.
+    /// Run this command on the higher hostname.
     /// Use after fixing the direct cable, and before any switch maintenance.
     #[command(display_order = 5)]
     FailbackReplication {
@@ -1109,6 +1110,13 @@ async fn run_failback_replication(config: Arc<Config>, timeout: u64) -> Result<(
         return Ok(());
     }
 
+    if config.node.name <= config.node.peer {
+        return Err(crate::render::CliError::new(
+            "this host keeps serving during failback",
+            format!("run twinstor failback-replication on {}", config.node.peer),
+        )
+        .into());
+    }
     crate::failback_state::place_request()
         .map_err(|e| anyhow::anyhow!("cannot place the failback request: {e}"))?;
     println!("failback requested; waiting for the daemon (up to {timeout}s)...");

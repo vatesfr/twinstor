@@ -1427,7 +1427,7 @@ pub async fn send_peer_daemon_down_alert(peer: &str, minutes: u64) -> bool {
 
 /// Count of guest VMs resident on the host named `hostname`. `None` when
 /// XAPI cannot answer (callers must treat that as "cannot decide safely",
-/// not as zero). Used by the replication-failback dance to pick the cheaper side.
+/// not as zero). Failback checks that XAPI can still report placement.
 pub async fn resident_vm_count(hostname: &str) -> Option<usize> {
     let host_uuid = host_uuid(hostname).await?;
     let vms = xe_minimal(&[

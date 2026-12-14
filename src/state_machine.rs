@@ -7560,6 +7560,33 @@ const FAILBACK_MAX_STRIKES: u32 = 3;
 /// Direct-link ping cadence while on the fallback path (carrier is checked
 /// every tick; the ping is the expensive part).
 const FAILBACK_PROBE_EVERY: Duration = Duration::from_secs(15);
+
+// Only the lower hostname publishes this observation, while on fallback.
+// It expires even if the keeper shuts down or XAPI stops updating.
+const FAILBACK_READY: &str = "twinstor-failback-ready";
+const FAILBACK_PROOF_SECS: u64 = 5;
+
+fn keeper_path(map: &str, after: u64, now: u64) -> Option<(u64, String)> {
+    let report = xapi::other_config_value(map, FAILBACK_READY)?;
+    let (stamp, wwid) = report.split_once('/')?;
+    let stamp = stamp.parse::<u64>().ok()?;
+    (stamp > after
+        && now.checked_sub(stamp)? <= FAILBACK_PROOF_SECS
+        && xapi::other_config_value(map, "twinstor-version")?.as_str() == env!("CARGO_PKG_VERSION"))
+    .then(|| (stamp, wwid.to_string()))
+}
+
+fn failback_healthy(s: &DrbdStatus) -> bool {
+    s.role == Role::Primary
+        && s.peer_role == Some(Role::Primary)
+        && s.connection == ConnectionState::Connected
+        && s.disk == DiskState::UpToDate
+        && s.peer_disk == Some(DiskState::UpToDate)
+        && s.replication.is_none_or(|r| r == Replication::Established)
+        && !s.suspended_any
+        && !s.suspended_user
+}
+
 /// After reconnect-time steering, re-add the standby path once Connected is
 /// observed, or after this timeout regardless, so a failed connect never
 /// leaves the connection without its fallback path.
@@ -11755,6 +11782,9 @@ pub struct StateMachine {
     direct_stable_since: Option<std::time::Instant>,
     direct_last_probe: Option<std::time::Instant>,
     direct_last_probe_ok: bool,
+    // Wait across ticks for a keeper sample taken after the decision.
+    failback_after: Option<u64>,
+    manual_failback: Option<std::time::Instant>,
     failback_strikes: u32,
     failback_latched: bool,
     last_failback_at: Option<std::time::Instant>,
@@ -12164,6 +12194,8 @@ impl StateMachine {
             direct_stable_since: None,
             direct_last_probe: None,
             direct_last_probe_ok: false,
+            failback_after: None,
+            manual_failback: None,
             failback_strikes: 0,
             failback_latched: false,
             last_failback_at: None,
@@ -16023,6 +16055,10 @@ impl StateMachine {
             // watchdog owns that). Don't let a stale fallback timer alert
             // across a disconnection.
             self.fallback_since = None;
+            self.failback_after = None;
+            self.manual_failback = None;
+            self.direct_stable_since = None;
+            self.direct_last_probe = None;
             return;
         }
         let established = match self.drbd.paths().await {
@@ -16141,12 +16177,24 @@ impl StateMachine {
             // is only meaningful while on the fallback.)
             self.direct_stable_since = None;
             self.direct_last_probe = None;
+            self.failback_after = None;
+            self.manual_failback = None;
             return false;
         }
         self.update_direct_stability(direct_ips, now).await;
         let request = crate::failback_state::consume_request();
+        if self.config.node.name <= self.config.node.peer {
+            self.export_failback_state(
+                "waiting",
+                "keeper stays up, failback runs on the higher hostname",
+                0,
+            );
+            return false;
+        }
         if request {
-            info!("failback-replication requested by operator; running the guarded dance");
+            self.manual_failback = Some(now);
+            self.failback_after = None;
+            info!("operator requested guarded failback");
             // An explicit request is also the manual unlatch.
             self.failback_latched = false;
             self.failback_strikes = 0;
@@ -16155,7 +16203,8 @@ impl StateMachine {
             true,
             true,
             self.config.failback.auto,
-            request,
+            self.manual_failback
+                .is_some_and(|t| t.elapsed() < 2 * FAILBACK_PROBE_EVERY),
             self.failback_latched,
             self.failback_strikes,
             self.direct_stable_since,
@@ -16163,7 +16212,6 @@ impl StateMachine {
         );
         match action {
             FailbackAction::Dance => {
-                self.export_failback_state("dancing", "failback in progress", 0);
                 match self.run_failback_dance(direct_ips).await {
                     DanceOutcome::Complete => {
                         self.episode_close("failback-complete");
@@ -16191,6 +16239,8 @@ impl StateMachine {
                 }
             }
             FailbackAction::Blocked(block) => {
+                self.failback_after = None;
+                self.manual_failback = None;
                 let (mode, reason, eta) = match block {
                     FailbackBlock::Holding(secs) => (
                         "holding",
@@ -16279,6 +16329,24 @@ impl StateMachine {
                 }
             }
             self.direct_last_probe_ok = ok;
+            if ok && self.config.node.name < self.config.node.peer && self.iscsi.is_active() {
+                // Sample before publishing. Failed or slow probes cannot extend the previous proof.
+                let _ = tokio::time::timeout(Duration::from_secs(4), async {
+                    let stamp = unix_now_secs();
+                    let peer = self.config.network.peer_address.to_string();
+                    let local = multipath::local_ip_toward(&peer).await?;
+                    let health = multipath::probe(&local, &peer).await;
+                    let path = if health.local_ready {
+                        health.wwid?
+                    } else {
+                        "down".to_string()
+                    };
+                    xapi::set_host_other_config(&[(FAILBACK_READY, format!("{stamp}/{path}"))])
+                        .await;
+                    Some(())
+                })
+                .await;
+            }
         }
         if self.direct_last_probe_ok {
             if self.direct_stable_since.is_none() {
@@ -16290,60 +16358,61 @@ impl StateMachine {
         }
     }
 
-    /// The guarded failback dance: move replication back to the direct link by
-    /// briefly demoting the cheaper side. Every live teardown alternative is
-    /// unsafe on a dual-Primary (plain disconnect is kernel-refused; --force
-    /// manufactures a split-brain), so the sequence is: pick the side with
-    /// fewer resident VMs, log out its loopback and stop its target (multipath
-    /// rides the other node), demote, plain disconnect (now allowed), steer
-    /// paths, connect (lands on the cable), restore standby, promote, target
-    /// back. Aborts restore everything best-effort. Only one node runs it: both
-    /// daemons evaluate the same deterministic rule.
+    /// Only the higher hostname may move. Independent VM counts can elect
+    /// both nodes during a migration. Check both initiators against the
+    /// keeper's export before the first disruptive step (loopback logout).
     async fn run_failback_dance(&mut self, direct_ips: &[String]) -> DanceOutcome {
         if self.not_starting("replication failback") {
             return DanceOutcome::NotAttempted("the daemon is stopping");
         }
-        // Safety gates against live state. Gate refusals are NotAttempted:
-        // cost-free, reason surfaced in status.
-        let status = match self.drbd.status().await {
-            Ok(s) => s,
-            Err(_) => return DanceOutcome::NotAttempted("DRBD status unreadable"),
-        };
-        if status.connection != ConnectionState::Connected
-            || status.disk != DiskState::UpToDate
-            || status.peer_disk != Some(DiskState::UpToDate)
-            || status
-                .replication
-                .is_some_and(|r| r != Replication::Established)
-            || status.suspended_user
-        {
-            info!(
-                "failback: safety gates not met (need Connected, both UpToDate, idle); retrying later"
-            );
-            return DanceOutcome::NotAttempted(
-                "storage not settled (need Connected, both UpToDate, idle)",
-            );
+        if !self.drbd.status().await.is_ok_and(|s| failback_healthy(&s)) {
+            return DanceOutcome::NotAttempted("need two connected, current Primaries");
         }
-        // Side selection: fewer resident VMs dances; on a tie, the
-        // lexicographically later hostname (deterministic on both nodes, and
-        // biased away from the keeper, which is the lower hostname). No XAPI
-        // answer means no safe decision, so no dance.
-        let (Some(mine), Some(peers)) = (
-            xapi::resident_vm_count(&self.config.node.name).await,
-            xapi::resident_vm_count(&self.config.node.peer).await,
-        ) else {
-            info!("failback: XAPI cannot report VM placement; not dancing");
+        if self.config.node.name <= self.config.node.peer {
+            return DanceOutcome::NotAttempted("the keeper stays up");
+        }
+        let after = *self.failback_after.get_or_insert_with(unix_now_secs);
+        let Some((stamp, wwid)) = xapi::host_param(&self.config.node.peer, "other-config")
+            .await
+            .and_then(|m| keeper_path(&m, after, unix_now_secs()))
+        else {
+            return DanceOutcome::NotAttempted(
+                "waiting for a fresh path check from a matching keeper",
+            );
+        };
+        self.failback_after = None;
+        self.manual_failback = None;
+        if wwid == "down" {
+            return DanceOutcome::NotAttempted("keeper has no ready local path");
+        }
+        let Some(mine) = xapi::resident_vm_count(&self.config.node.name).await else {
             return DanceOutcome::NotAttempted("XAPI cannot report VM placement");
         };
-        let i_dance =
-            mine < peers || (mine == peers && self.config.node.name > self.config.node.peer);
-        if !i_dance {
-            debug!(
-                mine,
-                peers, "failback: the peer is the cheaper side; leaving the dance to it"
-            );
-            return DanceOutcome::NotAttempted("the peer is the cheaper side; it dances");
+        let peer = self.config.network.peer_address.to_string();
+        let Some(local) = multipath::local_ip_toward(&peer).await else {
+            return DanceOutcome::NotAttempted("unknown storage address");
+        };
+        let health = multipath::probe(&local, &peer).await;
+        if !health.peer_ready
+            || health.wwid.as_ref() != Some(&wwid)
+            || !self.peer_portal_reachable().await
+        {
+            return DanceOutcome::NotAttempted("no confirmed multipath path through the keeper");
         }
+        if !self.drbd.status().await.is_ok_and(|s| failback_healthy(&s))
+            || !self.drbd.paths().await.is_ok_and(|paths| {
+                paths
+                    .iter()
+                    .any(|p| p.established && !direct_ips.contains(&p.peer))
+            })
+            || unix_now_secs()
+                .checked_sub(stamp)
+                .is_none_or(|age| age > FAILBACK_PROOF_SECS)
+            || self.stop_requested()
+        {
+            return DanceOutcome::NotAttempted("storage changed, proof expired or daemon stopping");
+        }
+        self.export_failback_state("dancing", "failback in progress", 0);
         self.episode_open("failback");
         warn!(
             heal_event = "failback_dance",
@@ -41952,6 +42021,56 @@ poll_interval_ms = 10
             None,
             "human stamps (-T) are not used"
         );
+    }
+
+    #[test]
+    fn failback_checks_a_new_report_and_matching_version() {
+        let map = format!(
+            "twinstor-version: {}; {FAILBACK_READY}: 1000/3600",
+            env!("CARGO_PKG_VERSION")
+        );
+        assert_eq!(keeper_path(&map, 999, 1002), Some((1000, "3600".into())));
+        assert!(keeper_path(&map, 1000, 1001).is_none());
+        assert!(keeper_path(&map, 999, 1006).is_none());
+        assert!(keeper_path(&map, 990, 999).is_none());
+        assert!(keeper_path(&map.replace(env!("CARGO_PKG_VERSION"), "0.7.6"), 999, 1000).is_none());
+        assert!(keeper_path("", 999, 1000).is_none());
+    }
+
+    #[test]
+    fn failback_requires_idle_unsuspended_primaries() {
+        let mut st = online_with_peer();
+        assert!(failback_healthy(&st));
+        st.replication = Some(Replication::SyncTarget);
+        assert!(!failback_healthy(&st));
+        st.replication = None;
+        st.suspended_any = true;
+        assert!(!failback_healthy(&st));
+    }
+
+    #[tokio::test]
+    async fn failback_no_serving_peer() {
+        let local = DrbdStatus {
+            role: Role::Primary,
+            peer_role: Some(Role::Secondary),
+            replication: Some(Replication::Established),
+            ..skipped_returner()
+        };
+        let drbd = std::sync::Arc::new(MockDrbd::new(local));
+        let (mut sm, _) = skip_sm(&drbd);
+        sm.arbitrated = true;
+        sm.set_state(NodeState::Online);
+        let stopped = std::sync::Arc::new(AtomicBool::new(false));
+        sm.iscsi = Box::new(SharedIscsi {
+            start_called: std::sync::Arc::new(AtomicBool::new(true)),
+            stop_called: stopped.clone(),
+        });
+        let result = sm.run_failback_dance(&["192.0.2.2".to_string()]).await;
+        assert!(matches!(
+            result,
+            DanceOutcome::NotAttempted("need two connected, current Primaries")
+        ));
+        assert!(!stopped.load(Ordering::Relaxed));
     }
 
     #[tokio::test]
