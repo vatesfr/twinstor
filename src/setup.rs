@@ -4487,6 +4487,323 @@ mod tests {
         assert_eq!(rig.run(5), 4, "{}", rig.log());
     }
 
+    const KEEPER_DROP: &str = "[99999999.000001] drbd twinstor-data twinstor-2: conn( Connected -> NetworkFailure ) peer( Primary -> Unknown )\n";
+    const KEEPER_GI: &str =
+        "711F99C562B81B53:0000000000000000:264E6B831F610398:0:1:1:1:1:0:0:0:1:0:1:0:1";
+
+    /// The arbitrated keeper (`twinstor-1` against `twinstor-2` at `ip`),
+    /// with a readable generation.
+    fn keeper_rig(tag: &str, ip: &str) -> FenceRig {
+        let rig = lossy_rig(tag, ip, 1);
+        std::fs::write(rig.root.join("etc/direct-peer"), "127.0.0.253\n").unwrap();
+        rig.set("hostname", "twinstor-1");
+        rig.set("gi", KEEPER_GI);
+        rig
+    }
+
+    /// Date the keeper's freeze episode `age` seconds back (last run now).
+    fn keeper_episode_aged(rig: &FenceRig, age: u64) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        std::fs::write(
+            rig.root.join("run/fence-keeper-episode"),
+            format!("{}\n", now - age),
+        )
+        .unwrap();
+    }
+
+    fn keeper_run(rig: &FenceRig, susp: &str) -> i32 {
+        let _ = std::fs::remove_file(rig.root.join("state/drbdadm.calls"));
+        rig.set("susp", susp);
+        run_window(rig, 1)
+    }
+
+    #[test]
+    fn fence_peer_arbitrated_keeper_bound_is_time_based() {
+        // Every keeper run found a newer disconnect and stood aside, run
+        // after run, until the HA watchdog rebooted both hosts. A stale
+        // keeper run lifts its own freeze once the episode is 40 s old,
+        // however many runs stood aside or lifted while Connected before.
+        if !fence_rig_usable() {
+            return;
+        }
+        let rig = keeper_rig("arbbound", "127.0.0.2");
+        let episode = rig.root.join("run/fence-keeper-episode");
+        let decided = rig.root.join("run/fence-keeper-decided");
+        // The first run opens the episode; stale and young: stands aside.
+        rig.set("dmesg_after", KEEPER_DROP);
+        assert_eq!(keeper_run(&rig, "fencing"), 1, "{}", rig.log());
+        assert!(rig.log().contains("verdict=superseded_survive exit=1"));
+        assert!(episode.exists());
+        assert!(!decided.exists());
+        assert!(!drbdadm_calls(&rig).contains("resume-io"));
+        // A run lifted while Connected again (a replayed reconnect) leaves
+        // the episode open.
+        rig.set("cstate", "Connected");
+        rig.set("dmesg_after", &reconnect_kmsg("no-sync"));
+        assert_eq!(keeper_run(&rig, "fencing"), 1, "{}", rig.log());
+        assert!(rig.log().contains("verdict=survive_connected exit=1"));
+        assert!(episode.exists());
+        // Stale and under 40 s old: stands aside.
+        rig.set("cstate", "StandAlone");
+        rig.set("dmesg_after", KEEPER_DROP);
+        keeper_episode_aged(&rig, 30);
+        assert_eq!(keeper_run(&rig, "fencing"), 1, "{}", rig.log());
+        assert!(
+            rig.log()
+                .lines()
+                .last()
+                .unwrap()
+                .contains("superseded_survive")
+        );
+        // Stale at 40 s or more: the bound lifts the freeze and decides.
+        keeper_episode_aged(&rig, 50);
+        assert_eq!(keeper_run(&rig, "fencing"), 4, "{}", rig.log());
+        assert!(
+            rig.log()
+                .contains("superseded_bound: the connection came back"),
+            "{}",
+            rig.log()
+        );
+        assert!(drbdadm_calls(&rig).contains("resume-io"));
+        assert!(decided.exists(), "the decision is recorded");
+        assert_eq!(
+            std::fs::read_to_string(&decided).unwrap().trim(),
+            "711F99C562B81B53"
+        );
+        // Gateway down: the keeper never survives; it yields frozen.
+        let _ = std::fs::remove_file(&decided);
+        keeper_episode_aged(&rig, 50);
+        rig.set("ping_rc", "1");
+        assert_eq!(keeper_run(&rig, "fencing"), 1, "{}", rig.log());
+        assert!(!rig.log().lines().last().unwrap().contains("superseded"));
+        assert!(!drbdadm_calls(&rig).contains("resume-io"));
+        assert!(!decided.exists());
+        rig.set("ping_rc", "0");
+        let _ = std::fs::remove_file(rig.marker());
+        // The non-keeper is never bounded and records nothing.
+        let rig = lossy_rig("arbboundnk", "127.0.0.2", 1);
+        std::fs::write(rig.root.join("etc/direct-peer"), "127.0.0.253\n").unwrap();
+        rig.set("hostname", "twinstor-3");
+        rig.set("gi", KEEPER_GI);
+        rig.set("dmesg_after", KEEPER_DROP);
+        keeper_episode_aged(&rig, 50);
+        assert_eq!(keeper_run(&rig, "fencing"), 1, "{}", rig.log());
+        assert!(
+            rig.log()
+                .lines()
+                .last()
+                .unwrap()
+                .contains("superseded_survive")
+        );
+        assert!(!rig.root.join("run/fence-keeper-decided").exists());
+        // Fate-shared freeze mode: unchanged, no record.
+        let rig = FenceRig::new("fsbound");
+        let daemon = rig.fake_process("daemon");
+        rig.flag(daemon.pid());
+        rig.set("dmesg_after", KEEPER_DROP);
+        for _ in 0..2 {
+            assert_eq!(rig.run(5), 1, "{}", rig.log());
+            assert!(rig.log().contains("verdict is stale"));
+        }
+        assert!(!rig.root.join("run/fence-keeper-episode").exists());
+        assert!(!rig.log().contains("superseded_bound"));
+    }
+
+    #[test]
+    fn fence_peer_arbitrated_keeper_decision_sticks_for_the_episode() {
+        // After the keeper decided to survive, a later run of the episode
+        // took the full path again: a 20 s wait for the lock, a fresh 25 s
+        // wait for the fallback, or a freeze of its own on a handshake DRBD
+        // refused, until the HA watchdog rebooted the host. The decision now
+        // stands: a later keeper run whose gateway answers lifts and exits 4
+        // at once, before any freeze of its own and before the lock.
+        if !fence_rig_usable() {
+            return;
+        }
+        let rig = keeper_rig("arbsticky", "127.0.0.2");
+        let episode = rig.root.join("run/fence-keeper-episode");
+        let decided = rig.root.join("run/fence-keeper-decided");
+        // An ordinary keeper exit 4 records the decision.
+        assert_eq!(keeper_run(&rig, "fencing"), 4, "{}", rig.log());
+        assert!(decided.exists());
+        // A later run of the episode, while another run holds the lock and
+        // with I/O running (DRBD froze nothing for a refused handshake): it
+        // decides at once and takes no freeze.
+        let st = rig.root.join("state");
+        let mut holder = std::process::Command::new("flock")
+            .arg(rig.lock())
+            .args([
+                "sh",
+                "-c",
+                &format!("touch {}; sleep 8", st.join("held").display()),
+            ])
+            .spawn()
+            .unwrap();
+        while !st.join("held").exists() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        rig.set("dmesg_after", KEEPER_DROP);
+        let t0 = std::time::Instant::now();
+        assert_eq!(keeper_run(&rig, "no"), 4, "{}", rig.log());
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(6),
+            "{:?}: {}",
+            t0.elapsed(),
+            rig.log()
+        );
+        holder.wait().unwrap();
+        assert!(
+            rig.log().contains("verdict=keeper_sticky exit=4"),
+            "{}",
+            rig.log()
+        );
+        let calls = drbdadm_calls(&rig);
+        assert!(!calls.contains("suspend-io"), "{calls}");
+        assert!(!rig.root.join("run/fence-entry-freeze").exists());
+        // Frozen by DRBD: the sticky run lifts it.
+        assert_eq!(keeper_run(&rig, "fencing"), 4, "{}", rig.log());
+        assert!(drbdadm_calls(&rig).contains("resume-io"));
+        // Gateway down: the full path, frozen as today.
+        rig.set("ping_rc", "1");
+        assert_eq!(keeper_run(&rig, "fencing"), 1, "{}", rig.log());
+        assert!(
+            rig.log()
+                .contains("no gateway or ping target answers: deciding in full")
+        );
+        assert!(!drbdadm_calls(&rig).contains("resume-io"));
+        rig.set("ping_rc", "0");
+        let _ = std::fs::remove_file(rig.marker());
+        // The generation moved on (the pair resynced): no longer standing.
+        rig.set(
+            "gi",
+            "38DD10FC3F5DEEFF:0000000000000000:06B424565A635FA6:711F99C562B81B52:1:1:1:1:0:0:0:1:0:1:0:1",
+        );
+        let stickies = rig.log().matches("verdict=keeper_sticky").count();
+        let _ = keeper_run(&rig, "fencing");
+        assert_eq!(rig.log().matches("verdict=keeper_sticky").count(), stickies);
+        rig.set("gi", KEEPER_GI);
+        // An episode idle for more than 120 s is over.
+        std::fs::write(&decided, "711F99C562B81B53\n").unwrap();
+        let old = std::process::Command::new("touch")
+            .args(["-d", "@1"])
+            .arg(&episode)
+            .status()
+            .unwrap();
+        assert!(old.success());
+        let stickies = rig.log().matches("verdict=keeper_sticky").count();
+        let _ = keeper_run(&rig, "fencing");
+        assert_eq!(rig.log().matches("verdict=keeper_sticky").count(), stickies);
+        // A run that starts with the pair Connected and I/O running ends the
+        // episode and its decision.
+        keeper_episode_aged(&rig, 10);
+        std::fs::write(&decided, "711F99C562B81B53\n").unwrap();
+        rig.set("cstate", "Connected");
+        rig.set("dmesg_after", &reconnect_kmsg("no-sync"));
+        let stickies = rig.log().matches("verdict=keeper_sticky").count();
+        let _ = keeper_run(&rig, "no");
+        assert_eq!(rig.log().matches("verdict=keeper_sticky").count(), stickies);
+        assert!(!decided.exists());
+        rig.set("cstate", "StandAlone");
+        // The non-keeper never takes the fast path.
+        let rig = lossy_rig("arbstickynk", "127.0.0.2", 1);
+        std::fs::write(rig.root.join("etc/direct-peer"), "127.0.0.253\n").unwrap();
+        rig.set("hostname", "twinstor-3");
+        rig.set("gi", KEEPER_GI);
+        keeper_episode_aged(&rig, 10);
+        std::fs::write(
+            rig.root.join("run/fence-keeper-decided"),
+            "711F99C562B81B53\n",
+        )
+        .unwrap();
+        let _ = keeper_run(&rig, "fencing");
+        assert!(!rig.log().contains("keeper_sticky"), "{}", rig.log());
+        assert!(
+            drbdadm_calls(&rig).contains("suspend-io"),
+            "its entry hold stays"
+        );
+    }
+
+    #[test]
+    fn fence_peer_arbitrated_keeper_decision_yields_to_a_peer_claiming_the_win() {
+        if !fence_rig_usable() {
+            return;
+        }
+        let beacon = bind_or_wait("127.0.0.12", 7900);
+        let server = std::thread::spawn(move || {
+            use std::io::Write;
+            for mut conn in beacon.incoming().take(6).flatten() {
+                let _ = conn.write_all(b"1 twinstor1 twinstor-2 data D W711F99C562B81B53\n");
+            }
+        });
+        let rig = keeper_rig("arbstickyw", "127.0.0.12");
+        keeper_episode_aged(&rig, 10);
+        std::fs::write(
+            rig.root.join("run/fence-keeper-decided"),
+            "711F99C562B81B53\n",
+        )
+        .unwrap();
+        let _ = keeper_run(&rig, "fencing");
+        assert!(
+            rig.log()
+                .contains("the peer's beacon claims the win or a bounce: deciding in full"),
+            "{}",
+            rig.log()
+        );
+        assert!(
+            !rig.log().contains("verdict=keeper_sticky"),
+            "{}",
+            rig.log()
+        );
+        for _ in 0..6 {
+            let _ = std::net::TcpStream::connect(("127.0.0.12", 7900));
+        }
+        let _ = server.join();
+    }
+
+    #[test]
+    fn fence_peer_arbitrated_keeper_exit_4_lifts_its_entry_freeze_despite_a_newer_run() {
+        // The keeper's applied exit 4 logged "a newer fence-peer run decides:
+        // the entry freeze stays" and the host stayed frozen behind it.
+        if !fence_rig_usable() {
+            return;
+        }
+        let rig = keeper_rig("arbnewer", "127.0.0.2");
+        rig.set("gi", "");
+        // A run started moments ago: the next run freezes at entry.
+        std::fs::write(rig.root.join("run/fence-peer.newest"), "1").unwrap();
+        rig.set("susp", "");
+        let st = rig.root.join("state");
+        let mut holder = std::process::Command::new("flock")
+            .arg(rig.lock())
+            .args([
+                "sh",
+                "-c",
+                &format!("touch {}; sleep 4", st.join("held").display()),
+            ])
+            .spawn()
+            .unwrap();
+        while !st.join("held").exists() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let first = rig.command(30).spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let second = rig.command(30).spawn().unwrap();
+        let out = first.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(4), "{}", rig.log());
+        let log = rig.log();
+        assert!(log.contains("frozen now, before deciding"), "{log}");
+        assert!(
+            log.contains("entry freeze lifted for the survive verdict"),
+            "{log}"
+        );
+        assert!(!log.contains("a newer fence-peer run decides"), "{log}");
+        let _ = second.wait_with_output();
+        holder.wait().unwrap();
+    }
+
     #[test]
     fn fence_peer_freeze_probes_a_silent_drbd_port_before_surviving() {
         // Freeze mode, gateway up, the peer's DRBD port missed at the first

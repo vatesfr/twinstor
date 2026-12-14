@@ -60,7 +60,11 @@ entry_freeze_release() {
     newest=$(cat "$RUN/fence-peer.newest" 2>/dev/null)
     # A newer run that has already exited lifts nothing any more: this run's
     # verdict is the last word, so it releases.
-    if [ "$newest" != "$$" ] && [ -n "$newest" ] && kill -0 "$newest" 2>/dev/null; then
+    # Not for the arbitrated keeper's survive verdict: a newer keeper run
+    # never stands aside for its own copy unless its gateway is gone, and a
+    # freeze kept here outlived the verdict DRBD applied (a test pair stayed
+    # frozen until the HA watchdog rebooted it).
+    if [ "$ARB_KEEPER" != 1 ] && [ "$newest" != "$$" ] && [ -n "$newest" ] && kill -0 "$newest" 2>/dev/null; then
         log "a newer fence-peer run decides this disconnect: the entry freeze stays for it"
         return 0
     fi
@@ -276,6 +280,162 @@ linger_while_connected() {
     return 0
 }
 
+# Arbitrated keeper: a freeze episode, and a survive decision that sticks.
+# On test pairs a write was pending in both Primaries (an initiator retried it
+# through the keeper after its local session failed over), so every reconnect
+# ended within about 30 ms in "Concurrent writes detected" and a disconnect;
+# with a flapping link the reconnects came and went every few seconds. Every
+# keeper run then found a newer disconnect and stood aside, the runs queued
+# behind each other 25 s at a time, and both hosts stayed frozen until the HA
+# watchdog rebooted them. DRBD ignores the exit code of a run during which a
+# handshake committed ("Ignoring fence-peer exit code"), so an exit 4 alone
+# lifts nothing in that case.
+#
+# The episode record holds the time of the episode's first keeper run (its
+# first freeze); its modification time is the last keeper run's, and after
+# KEEPER_EPISODE_IDLE without one the episode is over. A run that starts with
+# the pair Connected and I/O running ends it too. Within the episode:
+# - a stale keeper run lifts the keeper's freeze itself (`resume-io`, which
+#   also starts a new data generation) once the episode is KEEPER_BOUND_AGE
+#   old, after the same decision as any keeper survive verdict;
+# - once a keeper run decided to survive (that lift, or any keeper exit 4),
+#   the decision record holds the generation both copies shared, and a later
+#   keeper run whose gateway answers and whose peer neither claims the win
+#   nor bounces lifts its freeze and exits 4 at once (`keeper_sticky_try`),
+#   before taking any freeze of its own and before waiting for the lock. Such
+#   a run is short, so DRBD normally applies its exit 4 and marks the peer
+#   Outdated, which ends the handler runs of the episode. The record counts
+#   only while that generation is still this node's current or bitmap one, so
+#   it never outlives the resync that follows.
+# KEEPER_BOUND_AGE: XHA's timeout is 90 s here, and a keeper run takes up to
+# about 30 s (probes, then a 25 s wait for the fallback path at the default
+# connection interval); at 40 s one more run still ends well before the
+# timeout.
+KEEPER_EPISODE="$RUN/fence-keeper-episode"
+KEEPER_DECIDED="$RUN/fence-keeper-decided"
+KEEPER_BOUND_AGE=40
+KEEPER_EPISODE_IDLE=120
+ARB_KEEPER=0
+is_gen() { case "$1" in [0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]) return 0 ;; esac; return 1; }
+# Whether the generation in file $1 is still this node's current or bitmap
+# generation (bit 0 is DRBD's primary-at-the-time flag, not part of it).
+gen_bound_here() {
+    local u gi cur bm
+    u=$(head -1 "$1" 2>/dev/null | tr -d ' ')
+    is_gen "$u" || return 1
+    gi=$(timeout 10 drbdadm get-gi "$RESOURCE" 2>/dev/null | head -1)
+    cur=$(echo "$gi" | cut -d: -f1)
+    bm=$(echo "$gi" | cut -d: -f2)
+    { is_gen "$cur" && [ $(( 0x$cur & ~1 )) -ne 0 ] && [ $(( 0x$cur & ~1 )) -eq $(( 0x$u & ~1 )) ]; } \
+        || { is_gen "$bm" && [ $(( 0x$bm & ~1 )) -ne 0 ] && [ $(( 0x$bm & ~1 )) -eq $(( 0x$u & ~1 )) ]; }
+}
+keeper_episode_end() {
+    rm -f "$KEEPER_EPISODE" "$KEEPER_DECIDED" 2>/dev/null
+    return 0
+}
+keeper_episode_live() {
+    local at
+    at=$(stat -c %Y "$KEEPER_EPISODE" 2>/dev/null) || return 1
+    [ $(( $(date +%s) - at )) -lt "$KEEPER_EPISODE_IDLE" ]
+}
+keeper_episode_age() {
+    local first
+    first=$(head -1 "$KEEPER_EPISODE" 2>/dev/null | tr -dc '0-9')
+    echo $(( $(date +%s) - ${first:-$(date +%s)} ))
+}
+# At the start of every keeper run: open the episode (dated from this run)
+# unless one is live, else mark this run's activity.
+keeper_episode_begin() {
+    [ "$ARB_KEEPER" = 1 ] || return 0
+    if keeper_episode_live; then
+        touch "$KEEPER_EPISODE" 2>/dev/null
+    else
+        keeper_episode_end
+        echo "$START_EPOCH" > "$KEEPER_EPISODE" 2>/dev/null
+    fi
+    return 0
+}
+keeper_decided() {
+    [ "$ARB_KEEPER" = 1 ] && keeper_episode_live && gen_bound_here "$KEEPER_DECIDED"
+}
+# Record the keeper's survive decision with the generation both copies shared:
+# the bitmap generation once this node has moved past it, else the current
+# one. Called before the lift, which starts a new generation.
+keeper_record_decision() {
+    [ "$ARB_KEEPER" = 1 ] && keeper_episode_live || return 0
+    keeper_decided && return 0
+    local gi cur bm
+    gi=$(timeout 10 drbdadm get-gi "$RESOURCE" 2>/dev/null | head -1)
+    cur=$(echo "$gi" | cut -d: -f1)
+    bm=$(echo "$gi" | cut -d: -f2)
+    if is_gen "$bm" && [ $(( 0x$bm & ~1 )) -ne 0 ]; then
+        echo "$bm" > "$KEEPER_DECIDED" 2>/dev/null
+    elif is_gen "$cur" && [ $(( 0x$cur & ~1 )) -ne 0 ]; then
+        echo "$cur" > "$KEEPER_DECIDED" 2>/dev/null
+    fi
+    return 0
+}
+# Lift this host's freeze (DRBD's fencing suspend and any user suspend) with
+# `resume-io`, when suspended. $1 names the rule, for the log.
+keeper_lift() {
+    local pid
+    io_suspended || return 0
+    timeout 10 drbdadm resume-io "$RESOURCE" >/dev/null 2>&1 9>&- &
+    pid=$!
+    for _ in $(seq 1 20); do
+        sleep 0.5
+        io_suspended || { rm -f "$ENTRY_FREEZE" 2>/dev/null; log "$1: the keeper's freeze is lifted"; return 0; }
+        kill -0 "$pid" 2>/dev/null || break
+    done
+    io_suspended && log "WARNING: $1: the keeper's freeze could not be lifted (drbdadm resume-io)"
+    return 0
+}
+# The keeper's survive evidence: a gateway or ping target answers.
+keeper_gateway_up() {
+    local t
+    for t in $TARGETS; do
+        ping -c 1 -W 1 "$t" >/dev/null 2>&1 && return 0
+        ping -c 2 -W 1 "$t" >/dev/null 2>&1 && return 0
+    done
+    return 1
+}
+# Whether the peer's beacon claims the split-brain win (`W<gen>`) or an
+# administrative bounce (`B`): the decision then does not stick. The first
+# beacon line read is authoritative; none read claims nothing.
+keeper_peer_objects() {
+    local p line
+    for p in $DIRECT_PEER $PEER_ADDR; do
+        line=$(timeout 1 bash -c "exec 3<>/dev/tcp/$p/7900 && head -c 192 <&3" 2>/dev/null)
+        case "$line" in
+            *" twinstor1 "*" ${RESOURCE#twinstor-} "*)
+                echo "$line" | awk -v r="${RESOURCE#twinstor-}" '
+                    $2 == "twinstor1" && $4 == r { for (i = 6; i <= NF; i++) if ($i ~ /^W/ || $i == "B") { found = 1 } }
+                    END { exit !found }'
+                return
+                ;;
+        esac
+    done
+    return 1
+}
+# A keeper run in an episode whose survive decision stands: lift and exit 4
+# at once, or return to decide in full (no gateway, the peer objects, a yield
+# of this host in force, no decision).
+keeper_sticky_try() {
+    keeper_decided || return 0
+    [ -f "$YIELD_MARKER" ] && return 0
+    if ! keeper_gateway_up; then
+        log "keeper_sticky: this episode's survive decision stands, but no gateway or ping target answers: deciding in full"
+        return 0
+    fi
+    if keeper_peer_objects; then
+        log "keeper_sticky: the peer's beacon claims the win or a bounce: deciding in full"
+        return 0
+    fi
+    log "keeper_sticky: this freeze episode's survive decision stands (episode $(keeper_episode_age)s old, a gateway answers): lifting the freeze -> exit 4"
+    keeper_lift keeper_sticky
+    verdict keeper_sticky 4
+}
+
 verdict() {
     # Arbitrated, Connected again: a survive verdict lifts the freeze only
     # after a reconnect that replayed the held writes (`reconnect_replayed`).
@@ -293,11 +453,20 @@ verdict() {
         fi
     fi
     [ "$2" = 4 ] && [ "$LOCAL_ROLE" = "Primary" ] && resume_if_connected
-    if [ "$2" = 4 ] && [ "$1" != keep_win ] && superseded_survive; then
-        log "the connection came back and dropped again while this run decided: its $1 verdict is stale, the run for the newer disconnect decides -> stay frozen (exit 1, no yield marker)"
-        set -- superseded_survive 1
+    if [ "$2" = 4 ] && [ "$1" != keep_win ] && [ "$1" != keeper_sticky ] && superseded_survive; then
+        if [ "$ARB_KEEPER" = 1 ] && keeper_episode_live \
+            && [ "$(keeper_episode_age)" -ge "$KEEPER_BOUND_AGE" ]; then
+            log "superseded_bound: the connection came back and dropped again while this run decided, and this freeze episode is $(keeper_episode_age)s old: DRBD ignores this run's exit code, so the keeper lifts its own freeze -> $1 (exit 4)"
+            keeper_record_decision
+            keeper_lift superseded_bound
+        else
+            log "the connection came back and dropped again while this run decided: its $1 verdict is stale, the run for the newer disconnect decides -> stay frozen (exit 1, no yield marker)"
+            set -- superseded_survive 1
+        fi
     fi
+    [ "$2" = 4 ] && keeper_record_decision
     [ "$2" = 4 ] && entry_freeze_release
+    [ "$ARB_KEEPER" = 1 ] && [ -f "$KEEPER_EPISODE" ] && touch "$KEEPER_EPISODE" 2>/dev/null
     log "verdict=$1 exit=$2 role=${LOCAL_ROLE:-unread} freeze=$FREEZE elapsed=$(( $(date +%s) - ${START_EPOCH:-$(date +%s)} ))s"
     mkdir -p "$RUN" 2>/dev/null
     echo "$(date +%s) $$ $1 $2" >> "$RUN/fence-verdict" 2>/dev/null
@@ -452,6 +621,33 @@ io_suspended() {
 # An entry freeze is in force only while a user suspend is: otherwise the
 # record is left over from an earlier episode.
 [ -f "$ENTRY_FREEZE" ] && ! user_suspended && rm -f "$ENTRY_FREEZE" 2>/dev/null
+# A keeper freeze episode is over once the pair is Connected with I/O running
+# (the daemon's lift, for one).
+if [ -n "$DIRECT_PEER" ] && [ -f "$KEEPER_EPISODE" ] && connected_now; then
+    io_suspended
+    [ $? = 1 ] && keeper_episode_end
+fi
+# The arbitrated keeper is the lower host name (the tiebreak below).
+read_keeper() {
+    MY_NAME=$(hostname)
+    PEER_NAME=$(timeout 10 drbdsetup events2 "$RESOURCE" --now 2>/dev/null \
+        | grep -o 'conn-name:[^ ]*' | head -1 | cut -d: -f2)
+    # No name from DRBD (events2 failed): the configured peer name, the one
+    # the daemon's own keeper rule reads, rather than none (which makes this
+    # node the keeper, and the peer's run may read it the same way).
+    [ -n "$PEER_NAME" ] || PEER_NAME=$(sed -n 's/^peer *= *"\(.*\)".*/\1/p' "$ETC/twinstor.toml" 2>/dev/null | head -1)
+    IS_KEEPER=0
+    { [ -z "$PEER_NAME" ] || [ "$MY_NAME" \< "$PEER_NAME" ]; } && IS_KEEPER=1
+}
+# Arbitrated Primary: who the keeper is, read once at the start (an
+# unreadable peer name counts as not the keeper). The keeper's episode and
+# its standing decision come before any freeze this run would take.
+if [ -n "$DIRECT_PEER" ] && [ "$LOCAL_ROLE" = "Primary" ]; then
+    read_keeper
+    [ -n "$PEER_NAME" ] && [ "$IS_KEEPER" = 1 ] && ARB_KEEPER=1
+    keeper_episode_begin
+    keeper_sticky_try
+fi
 other_run_deciding() {
     command -v flock >/dev/null 2>&1 || return 1
     (exec 8>>"$RUN/fence-peer.lock" && ! flock -n 8) 2>/dev/null
@@ -470,19 +666,6 @@ if { [ "$FREEZE" = 1 ] || [ -n "$DIRECT_PEER" ]; } && [ "$LOCAL_ROLE" = "Primary
     fi
 fi
 
-# The arbitrated keeper is the lower host name (the tiebreak below).
-read_keeper() {
-    MY_NAME=$(hostname)
-    PEER_NAME=$(timeout 10 drbdsetup events2 "$RESOURCE" --now 2>/dev/null \
-        | grep -o 'conn-name:[^ ]*' | head -1 | cut -d: -f2)
-    # No name from DRBD (events2 failed): the configured peer name, the one
-    # the daemon's own keeper rule reads, rather than none (which makes this
-    # node the keeper, and the peer's run may read it the same way).
-    [ -n "$PEER_NAME" ] || PEER_NAME=$(sed -n 's/^peer *= *"\(.*\)".*/\1/p' "$ETC/twinstor.toml" 2>/dev/null | head -1)
-    IS_KEEPER=0
-    { [ -z "$PEER_NAME" ] || [ "$MY_NAME" \< "$PEER_NAME" ]; } && IS_KEEPER=1
-}
-
 # Arbitrated mode, the host that is not the keeper: from the start of every
 # run its I/O is held by a user suspend of its own, whatever DRBD's fencing
 # suspend says, and recorded as an entry freeze. Only an explicit lift
@@ -498,7 +681,6 @@ read_keeper() {
 # keeper here: holding is the safe side.
 if [ -n "$DIRECT_PEER" ] && [ "$LOCAL_ROLE" = "Primary" ] && ! user_suspended \
     && [ "$(timeout 10 drbdadm dstate "$RESOURCE" 2>/dev/null | head -1 | cut -d/ -f1)" != "Diskless" ]; then
-    read_keeper
     if [ -z "$PEER_NAME" ] || [ "$IS_KEEPER" = 0 ]; then
         if suspend_io_live; then
             ENTRY_FROZE=2
@@ -672,6 +854,9 @@ if command -v flock >/dev/null 2>&1 && exec 9>>"$RUN/fence-peer.lock"; then
 else
     log "fence-peer lock unavailable ($RUN/fence-peer.lock); deciding unserialized"
 fi
+# A keeper run that waited for the lock while another run decided: the
+# decision stands for it too.
+[ "$ARB_KEEPER" = 1 ] && keeper_sticky_try
 
 # An arbitrated mutual-freeze keep (the daemon's decision: both nodes froze
 # with guests, the link cannot settle, and this node, the keeper, takes the
@@ -683,17 +868,8 @@ fi
 # episode never matches once the pair resynced. The daemon removes it at every
 # episode end (tmpfs: gone at reboot).
 ARB_KEEP="${TWINSTOR_ARB_KEEP_MARKER:-$RUN/arb-mutual-keep}"
-is_gen() { case "$1" in [0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]) return 0 ;; esac; return 1; }
 keep_bound_here() {
-    local u gi cur bm
-    u=$(head -1 "$ARB_KEEP" 2>/dev/null | tr -d ' ')
-    is_gen "$u" || return 1
-    gi=$(timeout 10 drbdadm get-gi "$RESOURCE" 2>/dev/null | head -1)
-    cur=$(echo "$gi" | cut -d: -f1)
-    bm=$(echo "$gi" | cut -d: -f2)
-    # Bit 0 is DRBD's primary-at-the-time flag, not part of the generation.
-    { is_gen "$cur" && [ $(( 0x$cur & ~1 )) -ne 0 ] && [ $(( 0x$cur & ~1 )) -eq $(( 0x$u & ~1 )) ]; } \
-        || { is_gen "$bm" && [ $(( 0x$bm & ~1 )) -ne 0 ] && [ $(( 0x$bm & ~1 )) -eq $(( 0x$u & ~1 )) ]; }
+    gen_bound_here "$ARB_KEEP"
 }
 if [ -n "$DIRECT_PEER" ] && [ -f "$ARB_KEEP" ] && [ "$LOCAL_ROLE" = "Primary" ] && keep_bound_here; then
     log "arbitrated mutual-freeze keep in force ($(head -1 "$ARB_KEEP" 2>/dev/null)): this node takes the split -> keep serving (exit 4)"
@@ -875,6 +1051,7 @@ if peer_bounce_flagged; then
     # here (DRBD's fencing suspend holds the writes until the reconnect
     # replays them), so a bounce does not wait for the daemon's lift.
     [ "$ENTRY_FROZE" = 2 ] && entry_freeze_release
+    [ "$ARB_KEEPER" = 1 ] && keeper_episode_end
     log "peer advertises an administrative bounce (beacon B flag) -> standing down: exit 1, no outdate, no yield marker"
     verdict bounce_standdown 1
 fi
