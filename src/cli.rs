@@ -793,6 +793,31 @@ async fn run_discard_and_resync(
         }
     }
     check().await?;
+    // The other hosts' initiators lose this host's portal before anything here
+    // can complete a write: the resume below completes the writes the suspend
+    // held, and with this copy not Connected every write it completes is
+    // discarded with it, though an initiator on the peer host would hold its
+    // acknowledgement. This host's own loopback session is spared: the disk
+    // handle sweep below must close through this node's own path. The cut
+    // stays when this command returns, whatever the outcome: the daemon's
+    // next target start lifts it after destroying the portal's sockets
+    // (`crate::iscsi::lift_portal_cut`), and a reboot clears it. Without the
+    // cut nothing is changed.
+    if !crate::iscsi::block_portal_logins(config.iscsi.portal_port, true).await {
+        // Nothing was released yet: a partial cut goes without touching the
+        // portal's sessions.
+        let _ = crate::iscsi::unblock_portal_logins(config.iscsi.portal_port).await;
+        return Err(crate::render::CliError::new(
+            "could not cut this host's iSCSI portal off from the other hosts' initiators; \
+             nothing was changed",
+            "check iptables on this host (iptables -S INPUT; iptables -S OUTPUT), then retry",
+        )
+        .into());
+    }
+    println!(
+        "this host's iSCSI portal is cut off from the other hosts' initiators (its own loopback \
+         session is kept); the daemon lifts the cut at its next target start"
+    );
     // This copy is given up: a split-brain win this node recorded (and
     // announces on the beacon) must not make the peer discard too, and a
     // yield latch has nothing left to decide.
