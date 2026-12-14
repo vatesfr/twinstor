@@ -70,6 +70,12 @@ entry_freeze_release() {
         log "a newer fence-peer run yielded: the freeze stays as its yield"
         return 0
     fi
+    # Arbitrated, Connected again: only after a reconnect that replayed the
+    # held writes (`reconnect_replayed`).
+    if arb_lift_refused; then
+        log "arbitrated: connected again but DRBD did not replay the held writes ($REPLAY_SEEN): the entry freeze stays; the daemon lifts it behind a cut of this host's portal"
+        return 0
+    fi
     local pid
     timeout 10 drbdadm resume-io "$RESOURCE" >/dev/null 2>&1 9>&- &
     pid=$!
@@ -129,6 +135,10 @@ resume_if_connected() {
         *) return 0 ;;
     esac
     io_suspended || return 0
+    if [ -n "$DIRECT_PEER" ] && ! reconnect_replayed; then
+        log "arbitrated: connected again but DRBD did not replay the held writes ($REPLAY_SEEN): the freeze is not lifted here"
+        return 0
+    fi
     timeout 10 drbdadm resume-io "$RESOURCE" >/dev/null 2>&1 9>&- &
     pid=$!
     for _ in $(seq 1 20); do
@@ -157,6 +167,93 @@ connected_now() {
     return 1
 }
 
+# Arbitrated mode: a write held across the replication loss can be written
+# locally with its network leg still pending. When the pair reconnects
+# without a resync (`uuid_compare()=no-sync`), DRBD sends that write to the
+# peer again, and completing it is truthful. When the reconnect makes this
+# copy the sync target, DRBD 9.2.16 cancels the network leg and, as soon as
+# nothing suspends the resource, completes the write with success from the
+# local result alone: the initiator holds an acknowledgement for a write the
+# peer never had, which the resync then overwrites (or, with both bitmaps
+# empty at the handshake, the copies silently differ). So a lift while
+# Connected again first needs proof that every handshake since the writes
+# were held was a no-sync one: at least one `uuid_compare()=` line for this
+# resource in that window of the kernel log, and every one of them
+# `no-sync`. While this host holds a user suspend the window starts at the
+# last hold mark (`suspend_io_live`): a later link loss is not enough, since
+# a reconnect that made this copy the target, then a brief second loss (DRBD
+# drops the connection itself after a lift, "peer request with dagtag N not
+# found") and a no-sync reconnect would read as proof while the held writes
+# had lost their network leg at the first. No hold mark in the log (the ring
+# wrapped, the mark could not be written) is no proof, and neither is a
+# window whose last handshake came before the last link loss. Without a user
+# suspend (DRBD's fencing suspend alone, as on the keeper) the window starts
+# at the last `conn( Connected -> ` (the last loss of the link). No such line,
+# an unreadable log or a resync in progress is no proof. REPLAY_SEEN says
+# what was found, for the log.
+REPLAY_SEEN=""
+reconnect_replayed() {
+    local cs held=0
+    cs=$(timeout 5 drbdadm cstate "$RESOURCE" 2>/dev/null | head -1)
+    if [ "$cs" != "Connected" ]; then
+        REPLAY_SEEN="connection ${cs:-unreadable}"
+        return 1
+    fi
+    if timeout 3 drbdadm status "$RESOURCE" 2>/dev/null | grep -Eq 'replication:(WFBitMap|[A-Za-z]*Sync)'; then
+        REPLAY_SEEN="resync in progress"
+        return 1
+    fi
+    user_suspended && held=1
+    REPLAY_SEEN=$(timeout 5 dmesg 2>/dev/null | awk -v c="drbd $RESOURCE " -v v="drbd $RESOURCE/" \
+        -v h="twinstor-fence-peer hold $RESOURCE " -v held="$held" '
+        held && index($0, h) { n = 0; bad = ""; mark = 1; next }
+        index($0, c) && index($0, "conn( Connected -> ") {
+            if (!held) { n = 0; bad = "" }
+            m = 0
+            next
+        }
+        index($0, v) && (i = index($0, "uuid_compare()=")) {
+            s = substr($0, i + 15)
+            sub(/ .*/, "", s)
+            n++
+            m++
+            if (s != "no-sync") bad = s
+        }
+        END {
+            if (held && !mark) print "no hold mark in the kernel log"
+            else if (!n) print "no handshake in the kernel log since " (held ? "the hold" : "the last link loss")
+            else if (!m) print "no handshake in the kernel log since the last link loss"
+            else if (bad != "") print "handshake " bad
+            else print "no-sync"
+        }')
+    [ "$REPLAY_SEEN" = "no-sync" ]
+}
+
+# 0 (the lift is refused) on an arbitrated host whose pair is Connected again
+# without that proof.
+arb_lift_refused() {
+    [ -n "$DIRECT_PEER" ] && connected_now && ! reconnect_replayed
+}
+
+# A refused lift: the user suspend stays (taken now if absent, and then
+# recorded as an entry freeze, so that a later survive verdict lifts it),
+# nothing is lifted here and the run reports no fencing (exit 1). The daemon
+# lifts it once the pair has converged, behind a cut of this host's portal, so
+# that a completion released by the lift reaches no initiator, which replays
+# the command on the other path.
+hold_unproven() {
+    local how="in place"
+    if ! user_suspended; then
+        if suspend_io_live; then
+            how="taken now"
+            echo "$$" > "$ENTRY_FREEZE" 2>/dev/null
+        else
+            how="FAILED (suspend-io)"
+        fi
+    fi
+    log "arbitrated: connected again but DRBD did not replay the held writes ($REPLAY_SEEN): the freeze is not lifted here (user suspend $how); the daemon lifts it behind a cut of this host's portal"
+}
+
 # DRBD processes a returned fence-peer run at its next state change: when that
 # is the link dropping again moments after the return (a run that ended
 # because the pair reconnected), it lifts the fresh freeze at once ("susp-io(
@@ -180,6 +277,12 @@ linger_while_connected() {
 }
 
 verdict() {
+    # Arbitrated, Connected again: a survive verdict lifts the freeze only
+    # after a reconnect that replayed the held writes (`reconnect_replayed`).
+    if [ "$2" = 4 ] && [ -n "$DIRECT_PEER" ] && [ "$LOCAL_ROLE" = "Primary" ] && arb_lift_refused; then
+        hold_unproven
+        set -- "${1}_unproven" 1
+    fi
     if [ "$2" = 4 ] && [ "$1" != keep_win ] && { [ "$FREEZE" = 1 ] || [ -n "$DIRECT_PEER" ]; } \
         && [ "$LOCAL_ROLE" = "Primary" ] && connected_now; then
         resume_if_connected
@@ -285,8 +388,17 @@ user_suspended() {
     case ",${tok#suspended:}," in *,user,*) return 0;; esac
     return 1
 }
+# Arbitrated: a user suspend already in place is left as it is; one taken
+# here is first marked in the kernel log (`twinstor-fence-peer hold`), before
+# the suspend, so that `reconnect_replayed` judges every handshake since the
+# hold began. Every caller goes through here, so none can take a hold
+# without its mark.
 suspend_io_live() {
     local pid i
+    if [ -n "$DIRECT_PEER" ]; then
+        user_suspended && return 0
+        echo "twinstor-fence-peer hold $RESOURCE $$ $(date +%s%N)" >> "$KMSG" 2>/dev/null
+    fi
     # fd 9 (the handler lock) closed for the child: it can outlive this run
     # by up to its timeout, and must not hold the next run off meanwhile.
     timeout 10 drbdadm suspend-io "$RESOURCE" >/dev/null 2>&1 9>&- &
@@ -354,6 +466,46 @@ if { [ "$FREEZE" = 1 ] || [ -n "$DIRECT_PEER" ]; } && [ "$LOCAL_ROLE" = "Primary
             log "this node's I/O was not frozen at this disconnect (DRBD lifted its fencing suspend while another run was deciding): frozen now, before deciding"
         else
             log "WARNING: this node's I/O was not frozen at this disconnect and suspend-io failed: it keeps flowing while this run decides"
+        fi
+    fi
+fi
+
+# The arbitrated keeper is the lower host name (the tiebreak below).
+read_keeper() {
+    MY_NAME=$(hostname)
+    PEER_NAME=$(timeout 10 drbdsetup events2 "$RESOURCE" --now 2>/dev/null \
+        | grep -o 'conn-name:[^ ]*' | head -1 | cut -d: -f2)
+    # No name from DRBD (events2 failed): the configured peer name, the one
+    # the daemon's own keeper rule reads, rather than none (which makes this
+    # node the keeper, and the peer's run may read it the same way).
+    [ -n "$PEER_NAME" ] || PEER_NAME=$(sed -n 's/^peer *= *"\(.*\)".*/\1/p' "$ETC/twinstor.toml" 2>/dev/null | head -1)
+    IS_KEEPER=0
+    { [ -z "$PEER_NAME" ] || [ "$MY_NAME" \< "$PEER_NAME" ]; } && IS_KEEPER=1
+}
+
+# Arbitrated mode, the host that is not the keeper: from the start of every
+# run its I/O is held by a user suspend of its own, whatever DRBD's fencing
+# suspend says, and recorded as an entry freeze. Only an explicit lift
+# releases it: a survive verdict while disconnected (this copy is the one that
+# continues), a lift while Connected again after a reconnect that replayed the
+# held writes (`reconnect_replayed`), or the daemon's lift behind a cut of
+# this host's portal. DRBD's fencing suspend alone does not hold the writes
+# that far: when the pair reconnected after the keeper took over, with no
+# dirty bits on the keeper (so DRBD did not refuse the handshake), this copy
+# became the sync target and DRBD completed a write held here with success
+# from the local result as soon as nothing suspended the resource, though the
+# keeper never had it. A peer name that cannot be read counts as not the
+# keeper here: holding is the safe side.
+if [ -n "$DIRECT_PEER" ] && [ "$LOCAL_ROLE" = "Primary" ] && ! user_suspended \
+    && [ "$(timeout 10 drbdadm dstate "$RESOURCE" 2>/dev/null | head -1 | cut -d/ -f1)" != "Diskless" ]; then
+    read_keeper
+    if [ -z "$PEER_NAME" ] || [ "$IS_KEEPER" = 0 ]; then
+        if suspend_io_live; then
+            ENTRY_FROZE=2
+            echo "$$" > "$ENTRY_FREEZE" 2>/dev/null
+            log "arbitrated, not the keeper ($MY_NAME vs ${PEER_NAME:-unreadable}): I/O held by a user suspend from the start of this run; only an explicit lift releases the held writes"
+        else
+            log "WARNING: arbitrated, not the keeper ($MY_NAME vs ${PEER_NAME:-unreadable}): suspend-io failed at the start of this run; only DRBD's fencing suspend holds the I/O"
         fi
     fi
 fi
@@ -574,6 +726,9 @@ io_suspend_state() {
 # marker is from an earlier episode.
 if [ -f "$YIELD_MARKER" ] && [ "$LOCAL_ROLE" != "Secondary" ] && [ "$ENTRY_FROZE" = 1 ]; then
     log "a yield marker is present ($(cat "$YIELD_MARKER" 2>/dev/null)) but this node's I/O was not suspended when this run began -> stale, deciding afresh"
+elif [ -f "$YIELD_MARKER" ] && [ "$LOCAL_ROLE" != "Secondary" ] && [ "$ENTRY_FROZE" = 2 ]; then
+    # The arbitrated hold above is this run's own suspend: none was in place.
+    log "a yield marker is present ($(cat "$YIELD_MARKER" 2>/dev/null)) but this node's I/O was not suspended:user when this run began -> stale, deciding afresh"
 elif [ -f "$YIELD_MARKER" ] && [ "$LOCAL_ROLE" != "Secondary" ]; then
     case "$(io_suspend_state)" in
         user)
@@ -662,18 +817,8 @@ freeze_peer_reconnecting() {
 # pair recovers by itself within minutes, with no acknowledged write lost.
 # Under resource-only fencing this node's copy takes writes while it decides,
 # so nothing waits there.
-# Read where the decision needs it (a promote-time or isolated run never does).
-read_keeper() {
-    MY_NAME=$(hostname)
-    PEER_NAME=$(timeout 10 drbdsetup events2 "$RESOURCE" --now 2>/dev/null \
-        | grep -o 'conn-name:[^ ]*' | head -1 | cut -d: -f2)
-    # No name from DRBD (events2 failed): the configured peer name, the one
-    # the daemon's own keeper rule reads, rather than none (which makes this
-    # node the keeper, and the peer's run may read it the same way).
-    [ -n "$PEER_NAME" ] || PEER_NAME=$(sed -n 's/^peer *= *"\(.*\)".*/\1/p' "$ETC/twinstor.toml" 2>/dev/null | head -1)
-    IS_KEEPER=0
-    { [ -z "$PEER_NAME" ] || [ "$MY_NAME" \< "$PEER_NAME" ]; } && IS_KEEPER=1
-}
+# The keeper is read where the decision needs it (`read_keeper`, above; a
+# promote-time or isolated run never does).
 FROZEN_IO=0
 { [ -n "$DIRECT_PEER" ] || [ "$FREEZE" = 1 ]; } && FROZEN_IO=1
 PEER_SILENT_SECS="${TWINSTOR_PEER_SILENT_SECS:-10}"
@@ -725,6 +870,11 @@ peer_listening_within_window() {
 }
 
 if peer_bounce_flagged; then
+    # An administrative bounce reconnects without a resync and neither host
+    # takes over meanwhile: the hold this run took at its start is released
+    # here (DRBD's fencing suspend holds the writes until the reconnect
+    # replays them), so a bounce does not wait for the daemon's lift.
+    [ "$ENTRY_FROZE" = 2 ] && entry_freeze_release
     log "peer advertises an administrative bounce (beacon B flag) -> standing down: exit 1, no outdate, no yield marker"
     verdict bounce_standdown 1
 fi

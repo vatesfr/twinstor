@@ -3831,6 +3831,8 @@ mod tests {
         // Later than the old four-second verdict, within a DRBD retry.
         let mut handler = rig.command(5).spawn().unwrap();
         std::thread::sleep(std::time::Duration::from_secs(6));
+        // The fallback reconnect replayed the pending writes (no resync).
+        rig.set("dmesg", &reconnect_kmsg("no-sync"));
         rig.set("cstate", "Connected");
         assert_eq!(handler.wait().unwrap().code(), Some(1), "{}", rig.log());
         assert!(
@@ -3841,6 +3843,300 @@ mod tests {
         assert!(rig.log().contains("waiting up to 33s"), "{}", rig.log());
         assert!(drbdadm_calls(&rig).contains("resume-io"));
         assert!(!rig.marker().exists());
+    }
+
+    /// The kernel log of a link loss followed by a reconnect whose handshake
+    /// chose `strategy` (`uuid_compare()=<strategy>`).
+    fn reconnect_kmsg(strategy: &str) -> String {
+        format!(
+            "[100.000001] drbd twinstor-data twinstor-2: conn( Connected -> NetworkFailure ) peer( Primary -> Unknown )\n\
+             [110.000001] drbd twinstor-data twinstor-2: conn( Connecting -> Connected ) peer( Unknown -> Primary )\n\
+             [110.000002] drbd twinstor-data/0 drbd0 twinstor-2: uuid_compare()={strategy} by rule=bitmap-peer\n"
+        )
+    }
+
+    #[test]
+    fn fence_peer_arbitrated_non_keeper_holds_its_io_from_the_start() {
+        // A write held on the non-keeper across a replication loss must not
+        // complete without an explicit lift: DRBD's fencing suspend alone
+        // lets it complete, from the local result, once this copy reconnects
+        // as the sync target. The non-keeper takes a user suspend at once.
+        if !fence_rig_usable() {
+            return;
+        }
+        let rig = lossy_rig("arbhold", "127.0.0.2", 1);
+        std::fs::write(rig.root.join("etc/direct-peer"), "127.0.0.253\n").unwrap();
+        rig.set("hostname", "twinstor-3");
+        // The peer is gone: this copy continues, the hold is lifted for the
+        // survive verdict.
+        assert_eq!(run_window(&rig, 1), 4, "{}", rig.log());
+        let calls = drbdadm_calls(&rig);
+        let susp = calls.find("suspend-io").expect("held at entry");
+        let resume = calls.find("resume-io").expect("lifted for the survive");
+        assert!(susp < resume, "{calls}");
+        assert!(rig.log().contains("not the keeper"), "{}", rig.log());
+        assert!(!rig.root.join("run/fence-entry-freeze").exists());
+        // Isolated (gateway down): the hold stays as the yield's suspend.
+        std::fs::remove_file(rig.root.join("state/drbdadm.calls")).unwrap();
+        rig.set("susp", "fencing");
+        rig.set("ping_rc", "1");
+        assert_eq!(run_window(&rig, 1), 1, "{}", rig.log());
+        assert!(rig.marker().exists(), "{}", rig.log());
+        assert!(!drbdadm_calls(&rig).contains("resume-io"));
+        assert!(
+            std::fs::read_to_string(rig.root.join("state/susp"))
+                .unwrap()
+                .contains("user")
+        );
+        // The keeper takes no hold.
+        let _ = std::fs::remove_file(rig.marker());
+        std::fs::remove_file(rig.root.join("state/drbdadm.calls")).unwrap();
+        rig.set("susp", "fencing");
+        rig.set("ping_rc", "0");
+        rig.set("hostname", "twinstor-1");
+        assert_eq!(run_window(&rig, 1), 4, "{}", rig.log());
+        assert!(
+            !drbdadm_calls(&rig).contains("suspend-io"),
+            "{}",
+            drbdadm_calls(&rig)
+        );
+        // A peer name that cannot be read: held (the safe side).
+        let rig = FenceRig::new("arbholdnoname");
+        std::fs::write(rig.root.join("etc/direct-peer"), "127.0.0.253\n").unwrap();
+        assert_eq!(run_window(&rig, 1), 4, "{}", rig.log());
+        assert!(drbdadm_calls(&rig).contains("suspend-io"));
+        assert!(rig.log().contains("vs unreadable"), "{}", rig.log());
+        // Fate-shared without freeze mode: no hold.
+        let rig = lossy_rig("arbholdfs", "127.0.0.2", 1);
+        rig.set("hostname", "twinstor-3");
+        assert_eq!(run_window(&rig, 1), 4, "{}", rig.log());
+        assert!(
+            !drbdadm_calls(&rig).contains("suspend-io"),
+            "{}",
+            drbdadm_calls(&rig)
+        );
+    }
+
+    #[test]
+    fn fence_peer_arbitrated_lift_while_connected_needs_a_replayed_reconnect() {
+        // Connected again when the run gives a survive verdict: the freeze is
+        // lifted only when the handshake of this connection was a no-sync
+        // one (DRBD resent the held writes). After a handshake that made this
+        // copy the sync target, a lift completes them from the local result.
+        if !fence_rig_usable() {
+            return;
+        }
+        let rig = lossy_rig("arbreplay", "127.0.0.2", 1);
+        std::fs::write(rig.root.join("etc/direct-peer"), "127.0.0.253\n").unwrap();
+        rig.set("hostname", "twinstor-3");
+        rig.set("cstate", "Connected");
+        let susp_user = || {
+            std::fs::read_to_string(rig.root.join("state/susp"))
+                .unwrap()
+                .contains("user")
+        };
+        // The kernel log after this run's hold mark (the shim prints the
+        // run's own kernel log lines before `dmesg_after`).
+        let reset = |dmesg: &str| {
+            let _ = std::fs::remove_file(rig.root.join("state/drbdadm.calls"));
+            rig.set("susp", "fencing");
+            rig.set("dmesg_after", dmesg);
+        };
+        // A resync handshake: held, exit 1, no lift, no yield marker.
+        reset(&reconnect_kmsg("target-use-bitmap"));
+        assert_eq!(run_window(&rig, 1), 1, "{}", rig.log());
+        assert!(
+            rig.log().contains("verdict=survive_unproven exit=1"),
+            "{}",
+            rig.log()
+        );
+        assert!(
+            rig.log().contains("(handshake target-use-bitmap)"),
+            "{}",
+            rig.log()
+        );
+        assert!(!drbdadm_calls(&rig).contains("resume-io"));
+        assert!(susp_user());
+        assert!(rig.root.join("run/fence-entry-freeze").exists());
+        assert!(!rig.marker().exists());
+        // The hold this run took is marked in the kernel log, once.
+        let kmsg = std::fs::read_to_string(rig.root.join("state/kmsg")).unwrap();
+        assert_eq!(
+            kmsg.matches("twinstor-fence-peer hold twinstor-data ")
+                .count(),
+            1,
+            "{kmsg}"
+        );
+        // A no-sync handshake from before the last loss proves nothing.
+        reset(
+            "[90.000001] drbd twinstor-data/0 drbd0 twinstor-2: uuid_compare()=no-sync by rule=reconnected\n\
+             [100.000001] drbd twinstor-data twinstor-2: conn( Connected -> NetworkFailure ) peer( Primary -> Unknown )\n",
+        );
+        assert_eq!(run_window(&rig, 1), 1, "{}", rig.log());
+        assert!(!drbdadm_calls(&rig).contains("resume-io"));
+        assert!(rig.log().contains("no handshake in the kernel log"));
+        // No kernel log at all: no proof.
+        reset("");
+        assert_eq!(run_window(&rig, 1), 1, "{}", rig.log());
+        assert!(!drbdadm_calls(&rig).contains("resume-io"));
+        // A no-sync reconnect: DRBD resent the held writes, lifted here.
+        reset(&reconnect_kmsg("no-sync"));
+        assert_eq!(run_window(&rig, 1), 1, "{}", rig.log());
+        assert!(
+            rig.log().contains("verdict=survive_connected exit=1"),
+            "{}",
+            rig.log()
+        );
+        assert!(drbdadm_calls(&rig).contains("resume-io"));
+        assert!(!susp_user());
+        assert!(!rig.root.join("run/fence-entry-freeze").exists());
+        // The keeper's lift goes through the same proof: after a resync
+        // handshake it takes the user suspend itself and holds.
+        rig.set("hostname", "twinstor-1");
+        reset(&reconnect_kmsg("source-use-bitmap"));
+        assert_eq!(run_window(&rig, 1), 1, "{}", rig.log());
+        assert!(
+            rig.log().contains("user suspend taken now"),
+            "{}",
+            rig.log()
+        );
+        assert!(!drbdadm_calls(&rig).contains("resume-io"));
+        assert!(susp_user());
+        // Fate-shared without freeze mode: unchanged, the survive verdict
+        // lifts the freeze while Connected whatever the handshake.
+        std::fs::remove_file(rig.root.join("etc/direct-peer")).unwrap();
+        rig.set("hostname", "twinstor-3");
+        reset(&reconnect_kmsg("target-use-bitmap"));
+        assert_eq!(run_window(&rig, 1), 4, "{}", rig.log());
+        assert!(drbdadm_calls(&rig).contains("resume-io"));
+        assert!(!rig.log().lines().last().unwrap().contains("unproven"));
+    }
+
+    #[test]
+    fn fence_peer_arbitrated_proof_covers_every_handshake_since_the_hold() {
+        // While this host holds a user suspend, the proof covers every
+        // handshake since the hold began, not only since the last loss: a
+        // reconnect that made this copy the target (the held writes lost
+        // their network leg), a brief second loss and a no-sync reconnect
+        // must not read as a replay.
+        if !fence_rig_usable() {
+            return;
+        }
+        let rig = lossy_rig("arbholdwin", "127.0.0.2", 1);
+        std::fs::write(
+            rig.root.join("etc/direct-peer"),
+            "127.0.0.253
+",
+        )
+        .unwrap();
+        rig.set("hostname", "twinstor-3");
+        rig.set("cstate", "Connected");
+        let hold = "[95.000001] twinstor-fence-peer hold twinstor-data 4242 95000001000\n";
+        let run = |dmesg: &str| {
+            let _ = std::fs::remove_file(rig.root.join("state/drbdadm.calls"));
+            // The hold was taken by an earlier run and is still in place.
+            rig.set("susp", "user,fencing");
+            rig.set("dmesg", dmesg);
+            let code = run_window(&rig, 1);
+            let kmsg = std::fs::read_to_string(rig.root.join("state/kmsg")).unwrap();
+            assert!(
+                !kmsg.contains("twinstor-fence-peer hold"),
+                "a hold in place is not marked again: {kmsg}"
+            );
+            code
+        };
+        // Loss, target reconnect, second loss, no-sync reconnect: refused.
+        let two = format!(
+            "{hold}{}{}",
+            reconnect_kmsg("target-use-bitmap"),
+            reconnect_kmsg("no-sync")
+        );
+        assert_eq!(run(&two), 1, "{}", rig.log());
+        assert!(
+            rig.log().contains("(handshake target-use-bitmap)"),
+            "{}",
+            rig.log()
+        );
+        assert!(!drbdadm_calls(&rig).contains("resume-io"));
+        // No hold mark in the kernel log while user-suspended: refused.
+        assert_eq!(run(&reconnect_kmsg("no-sync")), 1, "{}", rig.log());
+        assert!(
+            rig.log().contains("no hold mark in the kernel log"),
+            "{}",
+            rig.log()
+        );
+        assert!(!drbdadm_calls(&rig).contains("resume-io"));
+        // The hold mark, then a single no-sync reconnect: lifted.
+        let one = format!("{hold}{}", reconnect_kmsg("no-sync"));
+        assert_eq!(run(&one), 1, "{}", rig.log());
+        assert!(
+            rig.log().contains("verdict=survive_connected exit=1"),
+            "{}",
+            rig.log()
+        );
+        assert!(drbdadm_calls(&rig).contains("resume-io"));
+        // The keeper without a user suspend: the window is the last loss, as
+        // before (an older target handshake does not count).
+        rig.set("hostname", "twinstor-1");
+        let _ = std::fs::remove_file(rig.root.join("state/drbdadm.calls"));
+        rig.set("susp", "fencing");
+        rig.set("dmesg", &two);
+        assert_eq!(run_window(&rig, 1), 1, "{}", rig.log());
+        assert!(
+            rig.log().contains("verdict=survive_connected exit=1"),
+            "{}",
+            rig.log()
+        );
+        assert!(drbdadm_calls(&rig).contains("resume-io"));
+    }
+
+    #[test]
+    fn fence_peer_arbitrated_bounce_releases_the_entry_hold() {
+        // An administrative bounce reconnects without a resync and nobody
+        // takes over: the non-keeper's entry hold is released at the
+        // stand-down instead of waiting for the daemon's lift.
+        if !fence_rig_usable() {
+            return;
+        }
+        let beacon = bind_or_wait("127.0.0.11", 7900);
+        let server = std::thread::spawn(move || {
+            use std::io::Write;
+            for mut conn in beacon.incoming().take(4).flatten() {
+                let _ = conn.write_all(b"twinstor-2 twinstor1 1 data 0 B\n");
+            }
+        });
+        let rig = lossy_rig("arbbounce", "127.0.0.11", 1);
+        std::fs::write(rig.root.join("etc/direct-peer"), "127.0.0.253\n").unwrap();
+        rig.set("hostname", "twinstor-3");
+        assert_eq!(run_window(&rig, 1), 1, "{}", rig.log());
+        assert!(rig.log().contains("bounce_standdown"), "{}", rig.log());
+        let calls = drbdadm_calls(&rig);
+        let susp = calls.find("suspend-io").expect("held at entry");
+        let resume = calls.find("resume-io").expect("released at the bounce");
+        assert!(susp < resume, "{calls}");
+        assert!(!rig.root.join("run/fence-entry-freeze").exists());
+        // The keeper took no hold: nothing to release.
+        let _ = std::fs::remove_file(rig.root.join("state/drbdadm.calls"));
+        rig.set("susp", "fencing");
+        rig.set("hostname", "twinstor-1");
+        assert_eq!(run_window(&rig, 1), 1, "{}", rig.log());
+        assert!(
+            rig.log()
+                .lines()
+                .last()
+                .unwrap()
+                .contains("bounce_standdown")
+        );
+        assert!(
+            !drbdadm_calls(&rig).contains("resume-io"),
+            "{}",
+            drbdadm_calls(&rig)
+        );
+        // Unblock the beacon thread if it still waits.
+        for _ in 0..4 {
+            let _ = std::net::TcpStream::connect(("127.0.0.11", 7900));
+        }
+        let _ = server.join();
     }
 
     #[test]

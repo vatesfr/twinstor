@@ -268,6 +268,14 @@ pub trait DrbdControl: Send + Sync {
     async fn out_of_sync_kib(&self) -> Option<u64> {
         None
     }
+    /// Requests from the upper layer (the iSCSI target) that DRBD has not
+    /// completed yet (`upper-pending:` of `drbdsetup status --verbose
+    /// --statistics`, summed over the volumes). `Ok(None)` when the field is
+    /// absent from a readable status, `Err` when the status is unreadable.
+    /// Default `Ok(None)` so test doubles need not implement it.
+    async fn upper_pending(&self) -> Result<Option<u64>> {
+        Ok(None)
+    }
     /// One bounded read of this boot's kernel log, walked for a resync DRBD
     /// decided toward this copy and then never ran (see `scan_resync_skip`).
     /// Default: nothing owed, so test doubles need not implement it.
@@ -723,6 +731,17 @@ impl DrbdControl for DrbdController {
         parse_out_of_sync_kib(&out)
     }
 
+    async fn upper_pending(&self) -> Result<Option<u64>> {
+        let out = crate::cmd::cmd_output_for(
+            "drbdsetup",
+            &["status", &self.resource, "--verbose", "--statistics"],
+            10,
+        )
+        .await
+        .context("running drbdsetup status --verbose --statistics")?;
+        Ok(parse_upper_pending(&out))
+    }
+
     async fn handshake_gen(&self) -> Result<Option<HandshakeGen>> {
         // The peer's generation UUIDs are only observable from DRBD's own
         // connection-handshake log, and the kernel ring buffer is the source.
@@ -959,6 +978,20 @@ pub fn parse_out_of_sync_kib(text: &str) -> Option<u64> {
     text.split_whitespace()
         .find_map(|w| w.strip_prefix("out-of-sync:"))
         .and_then(|v| v.parse().ok())
+}
+
+/// The `upper-pending:` fields of `drbdsetup status --verbose --statistics`
+/// (one per volume), summed. `None` when no volume line carries the field or
+/// a value does not parse.
+pub fn parse_upper_pending(text: &str) -> Option<u64> {
+    let mut total: Option<u64> = None;
+    for v in text
+        .split_whitespace()
+        .filter_map(|w| w.strip_prefix("upper-pending:"))
+    {
+        total = Some(total.unwrap_or(0) + v.parse::<u64>().ok()?);
+    }
+    total
 }
 
 /// Parse the `path` lines of `drbdsetup events2 --now` output:
@@ -2963,6 +2996,19 @@ exists path name:twinstor-data peer-node-id:1 conn-name:twinstor-2 local:ipv4:19
             Some(1306624)
         );
         assert_eq!(parse_out_of_sync_kib("no statistics"), None);
+    }
+
+    #[test]
+    fn upper_pending_is_read_from_the_volume_statistics() {
+        assert_eq!(parse_upper_pending(RECREATE_R1_AFTER_DROP_STATUS), Some(0));
+        let busy = RECREATE_R1_AFTER_DROP_STATUS.replace("upper-pending:0", "upper-pending:3");
+        assert_eq!(parse_upper_pending(&busy), Some(3));
+        // Two volumes are summed.
+        let two = format!("{busy}  volume:1 minor:1 disk:UpToDate\n      upper-pending:2\n");
+        assert_eq!(parse_upper_pending(&two), Some(5));
+        // Absent, or unparseable: unknown.
+        assert_eq!(parse_upper_pending("no statistics"), None);
+        assert_eq!(parse_upper_pending("upper-pending:x"), None);
     }
 
     /// `RecreateOps` with scripted status reads, recording each step.

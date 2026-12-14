@@ -10071,6 +10071,125 @@ fn should_resume_io(s: &DrbdStatus) -> bool {
         && s.peer_disk == Some(DiskState::UpToDate)
 }
 
+/// How the daemon lifts a leftover fence-peer suspend (`self_heal_drbd`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeftoverLift {
+    /// `resume-io` while Connected (`resume_io_while_connected`).
+    Plain,
+    /// This host's portal cut first, the released writes completed into the
+    /// cut, then the cut lifted (`guarded_leftover_lift`).
+    Guarded,
+}
+
+/// The leftover lift `s` calls for, if any (`should_resume_io`). Arbitrated:
+/// always guarded. A write the suspend held across the replication loss may
+/// have had its network leg cancelled by a reconnect that made this copy the
+/// sync target; `resume-io` then completes it with success from the local
+/// result, for a write the peer never had. Behind the cut that completion
+/// reaches no initiator, which replays the command on the other path. The
+/// daemon does not tell a reconnect that replayed the held writes from one
+/// that did not; the fence-peer handler lifts that case itself while
+/// Connected. Fate-shared: the plain lift.
+fn leftover_lift_kind(arbitrated: bool, s: &DrbdStatus) -> Option<LeftoverLift> {
+    if !should_resume_io(s) {
+        return None;
+    }
+    Some(if arbitrated {
+        LeftoverLift::Guarded
+    } else {
+        LeftoverLift::Plain
+    })
+}
+
+/// Whether every write a guarded lift released has completed: a readable
+/// status with nothing suspending the resource, and no request of the upper
+/// layer pending in DRBD. `upper_pending`: `None` when unreadable,
+/// `Some(None)` when the status carries no such field, which counts as none
+/// (the settle that follows covers it).
+fn guarded_lift_drained(suspended: Option<bool>, upper_pending: Option<Option<u64>>) -> bool {
+    suspended == Some(false) && upper_pending.is_some_and(|p| p.is_none_or(|n| n == 0))
+}
+
+/// How long a guarded lift waits for the released writes to complete before
+/// it keeps the cut and checks again at the next pass.
+const GUARDED_LIFT_DRAIN_WAIT: Duration = Duration::from_secs(30);
+/// After they completed: time for the target to queue every response before
+/// its sockets are destroyed.
+const GUARDED_LIFT_SETTLE: Duration = Duration::from_secs(1);
+/// How long a pass destroys and recounts the portal's sockets before it keeps
+/// the cut for the next pass.
+const GUARDED_LIFT_KILL_WAIT: Duration = Duration::from_secs(5);
+/// The cut's age past which it is lifted whatever sockets remain: by then the
+/// target has closed its side and every initiator's NOP has timed out (on a
+/// test pair the target closed at 32 to 44 s, the initiator at 6 to 8 s with
+/// a 5 s NOP interval and timeout).
+const GUARDED_CUT_LAST_RESORT: Duration = Duration::from_secs(90);
+
+/// What a guarded lift does with its cut once the released writes completed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuardedCut {
+    /// No portal socket left: lift it.
+    Lift,
+    /// Sockets remain, or `ss` cannot tell: keep it for the next pass.
+    Keep,
+    /// Kept past `GUARDED_CUT_LAST_RESORT`: lift it anyway.
+    LiftLastResort,
+}
+
+/// The cut's fate from the portal's remaining connected sockets (`None`:
+/// `ss` could not tell) and how long the cut has been in place. The cut's
+/// reset rules reset nothing (each reset is dropped by the opposite rule), so
+/// it is a blackhole: the target's socket stays established with the stale
+/// response queued, and TCP delivers it once the cut goes if the initiator's
+/// connection is still alive (seen on a test pair 62 ms after the lift). Only
+/// a count of zero, after the sockets were destroyed, makes the lift safe.
+fn guarded_cut_decision(remaining: Option<usize>, cut_age: Duration) -> GuardedCut {
+    match remaining {
+        Some(0) => GuardedCut::Lift,
+        _ if cut_age >= GUARDED_CUT_LAST_RESORT => GuardedCut::LiftLastResort,
+        _ => GuardedCut::Keep,
+    }
+}
+
+/// The `ss` filter of this host's portal sockets: the accepted, server-side
+/// ones (source port = the portal), in every connected state, so a
+/// half-closed socket that still queues data counts. Never with `-a` or `-l`:
+/// with `-K` that would destroy the listener.
+fn portal_ss_args(port: u16, kill: bool) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    if kill {
+        args.push("-K".into());
+    }
+    args.extend(["-tn".into(), "state".into(), "connected".into()]);
+    args.push(format!("( sport = :{port} )"));
+    args
+}
+
+/// Count the sockets of `ss -tn state connected` output: neither the header
+/// nor TIME-WAIT (no socket, no data; `ss -K` cannot destroy one) counts.
+fn count_portal_sockets(out: &str) -> usize {
+    out.lines()
+        .filter(|l| {
+            let first = l.split_whitespace().next().unwrap_or("");
+            !first.is_empty() && !matches!(first, "State" | "Recv-Q" | "Netid" | "TIME-WAIT")
+        })
+        .count()
+}
+
+/// Destroy this host's server-side portal sockets (`ss -K`; the kernel
+/// discards their queued data) and count what remains. `None` when `ss`
+/// cannot tell (missing, failed, or a kernel without socket destroy, in
+/// which case the count stays above zero).
+async fn kill_portal_sockets(port: u16) -> Option<usize> {
+    let kill = portal_ss_args(port, true);
+    let kill: Vec<&str> = kill.iter().map(String::as_str).collect();
+    let _ = crate::cmd::cmd_output_for("ss", &kill, 5).await;
+    let count = portal_ss_args(port, false);
+    let count: Vec<&str> = count.iter().map(String::as_str).collect();
+    let out = crate::cmd::cmd_output_for("ss", &count, 5).await.ok()?;
+    Some(count_portal_sockets(&out))
+}
+
 /// Per-sample signature of the dual-reboot mutual-SyncSource limbo as seen from
 /// one node: both Primary, local UpToDate, yet we believe we are SyncSource
 /// feeding an Inconsistent peer. A single sample cannot tell this from a
@@ -11820,6 +11939,10 @@ pub struct StateMachine {
     /// When this host cut its own target off as a split-brain loser
     /// (`cut_own_target`); cleared once the teardown has released the device.
     own_target_cut_at: Option<std::time::Instant>,
+    /// Arbitrated: when the guarded lift of a leftover fence-peer suspend cut
+    /// this host's portal (`guarded_leftover_lift`); cleared when it lifts
+    /// the cut. Set while the released writes have not all completed.
+    guarded_cut_at: Option<std::time::Instant>,
     /// When this yield-latched loser first held with its offer parked in the
     /// current episode (`mutual_yield_take_win`); cleared at the episode end.
     mutual_hold_since: Option<std::time::Instant>,
@@ -12217,6 +12340,7 @@ impl StateMachine {
             ),
             arb_keep_retry_at: None,
             own_target_cut_at: None,
+            guarded_cut_at: None,
             mutual_hold_since: None,
             mutual_intent: None,
             take_intent_path: test_private_path(
@@ -13369,7 +13493,12 @@ impl StateMachine {
             self.note_yield_in_force().await;
             step!(self, "check_peer_object", self.check_peer_object().await);
             step!(self, "fence_peer_portal", self.fence_peer_portal().await);
-            if self.own_target_cut_at.is_some() {
+            // A guarded lift's cut that waits for its released writes owns
+            // the cut: lifting it on convergence alone would let a late
+            // completion out.
+            if self.guarded_cut_at.is_some() {
+                self.guarded_lift_finish(Duration::ZERO).await;
+            } else if self.own_target_cut_at.is_some() {
                 self.lift_stale_own_cut().await;
             }
             step!(
@@ -14247,13 +14376,18 @@ impl StateMachine {
         self.note_yield_not_frozen(status);
         self.note_guest_arrivals_while_frozen(status).await;
 
-        if should_resume_io(status) {
+        if let Some(kind) = leftover_lift_kind(self.arbitrated, status) {
             if self.link_held(status) {
                 warn!(
                     "I/O suspended (suspended:user) while Connected and both UpToDate: \
                        lifting leftover fence-peer suspend"
                 );
-                self.resume_io_while_connected("leftover_lift").await;
+                match kind {
+                    LeftoverLift::Plain => {
+                        self.resume_io_while_connected("leftover_lift").await;
+                    }
+                    LeftoverLift::Guarded => self.guarded_leftover_lift().await,
+                }
             } else if self
                 .log_pace
                 .due("leftover_lift_wait", Duration::from_secs(10))
@@ -16854,7 +16988,20 @@ impl StateMachine {
         // while this copy is latched as the loser of its current fork (a latch
         // from an earlier fork does not count), or while a fence-peer run is
         // still deciding; only on a Primary.
+        //
+        // Not on Established with both disks UpToDate: that shape does not
+        // show this copy was the source. A yielded copy that reconnected as
+        // the sync target with nothing to resync, or whose resync has
+        // finished, reads the same, and a plain lift there completes the
+        // writes its suspend held, whose network leg DRBD cancelled, with
+        // success from the local result, though the peer never had them.
+        // That shape is lifted by the guarded leftover lift
+        // (`leftover_lift_kind`).
         let arbitrated_source = self.arbitrated
+            && !matches!(
+                s.replication,
+                None | Some(crate::drbd::Replication::Established)
+            )
             && s.role == Role::Primary
             && std::path::Path::new(&self.yield_path).exists()
             && !std::path::Path::new(&self.marker_path).exists()
@@ -30642,6 +30789,176 @@ impl StateMachine {
         }
     }
 
+    /// Arbitrated: lift a leftover fence-peer suspend behind a cut of this
+    /// host's portal (`leftover_lift_kind`). The cut must be confirmed before
+    /// the lift; the lift keeps the checks of `resume_io_while_connected`.
+    /// The cut is lifted once the released writes have completed and the
+    /// portal's server-side sockets, which hold their responses, have been
+    /// destroyed (`guarded_cut_decision`). Writes still pending after
+    /// `GUARDED_LIFT_DRAIN_WAIT`, or sockets left, keep the cut, checked again
+    /// every pass (`guarded_lift_finish`). A daemon restart forgets the cut:
+    /// the next target start lifts it (`lift_leftover_cut`) without destroying
+    /// the sockets. That start comes seconds after the restart, so a stale
+    /// response still queued can then reach an initiator whose connection has
+    /// not timed out yet (its NOP timeout, 6 to 8 s on a test pair).
+    async fn guarded_leftover_lift(&mut self) {
+        let port = self.config.iscsi.portal_port;
+        if !cfg!(test) && !crate::iscsi::block_portal_logins(port, false).await {
+            warn!(
+                heal_event = "guarded_lift_retry",
+                reason = "cut_unconfirmed",
+                "arbitrated: could not confirm the cut of this host's iSCSI portal: the \
+                   leftover fence-peer suspend stays; retrying next pass"
+            );
+            return;
+        }
+        let fresh_cut = self.guarded_cut_at.is_none();
+        let cut_at = *self
+            .guarded_cut_at
+            .get_or_insert_with(std::time::Instant::now);
+        info!(
+            heal_event = "guarded_lift_cut",
+            port,
+            "arbitrated: this host's iSCSI portal is cut off from every initiator before \
+               the leftover fence-peer suspend is lifted, so a write it held that DRBD \
+               completes from this copy alone is acknowledged to no one (the initiator \
+               replays it on the other path)"
+        );
+        if !self.resume_io_while_connected("guarded_lift").await {
+            // Nothing released while the suspend still holds: a cut taken by
+            // this pass can go at once.
+            let held = matches!(self.drbd.status().await, Ok(s) if s.suspended_user);
+            if held && fresh_cut && self.own_target_cut_at.is_none() {
+                let lifted = cfg!(test) || crate::iscsi::unblock_portal_logins(port).await;
+                if lifted {
+                    self.guarded_cut_at = None;
+                }
+                warn!(
+                    heal_event = "guarded_lift_retry",
+                    reason = "not_resumed",
+                    cut_lifted = lifted,
+                    "arbitrated: the leftover fence-peer suspend was not lifted (see \
+                       resume_io_skipped); retrying next pass"
+                );
+                return;
+            }
+        }
+        info!(
+            heal_event = "guarded_lift_resumed",
+            elapsed_ms = cut_at.elapsed().as_millis() as u64,
+            "arbitrated: leftover fence-peer suspend lifted behind the cut; waiting for the \
+               released writes to complete before lifting the cut"
+        );
+        self.guarded_lift_finish(GUARDED_LIFT_DRAIN_WAIT).await;
+    }
+
+    /// The end of a guarded lift: waits up to `wait` for the released writes
+    /// to complete (`guarded_lift_drained`), settles, destroys the portal's
+    /// server-side sockets and recounts them for up to
+    /// `GUARDED_LIFT_KILL_WAIT`, then lifts the cut when none is left (or
+    /// past `GUARDED_CUT_LAST_RESORT`). Otherwise the cut stays for the next
+    /// pass (`Duration::ZERO` = one drain check).
+    async fn guarded_lift_finish(&mut self, wait: Duration) {
+        let Some(cut_at) = self.guarded_cut_at else {
+            return;
+        };
+        let port = self.config.iscsi.portal_port;
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let suspended = self.drbd.status().await.ok().map(|s| s.suspended_any);
+            let pending = self.drbd.upper_pending().await.ok();
+            if guarded_lift_drained(suspended, pending) {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline || self.stop_requested() {
+                if wait > Duration::ZERO
+                    || self
+                        .log_pace
+                        .due("guarded_lift_retry", Duration::from_secs(30))
+                {
+                    warn!(heal_event = "guarded_lift_retry", reason = "writes_pending",
+                          suspended = ?suspended, upper_pending = ?pending,
+                          cut_secs = cut_at.elapsed().as_secs(),
+                          "arbitrated: writes released by the lift have not all completed (or the \
+                           state is unreadable): this host's iSCSI portal stays cut; checking \
+                           again next pass");
+                }
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        // Not in tests: no `ss` there, the cut counts as emptied.
+        let mut remaining = Some(0);
+        if !cfg!(test) {
+            tokio::time::sleep(GUARDED_LIFT_SETTLE).await;
+            let until = tokio::time::Instant::now() + GUARDED_LIFT_KILL_WAIT;
+            loop {
+                remaining = kill_portal_sockets(port).await;
+                if remaining.is_none_or(|n| n == 0)
+                    || tokio::time::Instant::now() >= until
+                    || self.stop_requested()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+        let decision = guarded_cut_decision(remaining, cut_at.elapsed());
+        if decision == GuardedCut::Keep {
+            if wait > Duration::ZERO
+                || self
+                    .log_pace
+                    .due("guarded_lift_retry", Duration::from_secs(30))
+            {
+                let reason = if remaining.is_none() {
+                    "ss_unavailable"
+                } else {
+                    "connections_open"
+                };
+                warn!(heal_event = "guarded_lift_retry", reason, connected = ?remaining,
+                      cut_secs = cut_at.elapsed().as_secs(),
+                      "arbitrated: the released writes completed, but sockets of this host's \
+                       iSCSI portal that may hold their responses remain (or ss cannot tell): \
+                       the portal stays cut; trying again next pass");
+            }
+            return;
+        }
+        if decision == GuardedCut::LiftLastResort {
+            warn!(heal_event = "guarded_lift_last_resort", connected = ?remaining,
+                  cut_secs = cut_at.elapsed().as_secs(),
+                  "arbitrated: sockets of this host's iSCSI portal remain (or ss cannot tell) \
+                   after the cut was in place for 90 s: lifting it anyway; by now the target \
+                   has closed its side and every initiator's NOP has timed out, so a queued \
+                   stale response meets a reset");
+        }
+        // A split-brain loser's cut is the same rule: it stays for the loser's
+        // own handling (its teardown, `lift_stale_own_cut`, the next target
+        // start).
+        if self.own_target_cut_at.is_some() {
+            self.guarded_cut_at = None;
+            info!(heal_event = "guarded_lift_done", elapsed_ms = cut_at.elapsed().as_millis() as u64,
+                  connected = ?remaining, cut_lifted = false,
+                  "arbitrated: guarded lift done: the released writes completed behind the cut, \
+                   which stays as this host's split-brain loser cut");
+            return;
+        }
+        if !cfg!(test) && !crate::iscsi::unblock_portal_logins(port).await {
+            warn!(
+                heal_event = "guarded_lift_retry",
+                reason = "unblock_failed",
+                "arbitrated: could not lift the cut of this host's iSCSI portal after the \
+                   guarded lift; retrying next pass"
+            );
+            return;
+        }
+        self.guarded_cut_at = None;
+        info!(heal_event = "guarded_lift_done", elapsed_ms = cut_at.elapsed().as_millis() as u64,
+              connected = ?remaining, cut_lifted = true,
+              "arbitrated: guarded lift done: the released writes completed behind the cut and \
+               the portal sockets holding their responses were destroyed; the cut is lifted \
+               (connected: portal sockets left when it was lifted, None if ss could not tell)");
+    }
+
     /// Split-brain loser: cut this host's target off from every initiator
     /// (`block_portal_logins`), once per episode. Not in tests.
     async fn cut_own_target(&mut self) {
@@ -33824,6 +34141,13 @@ impl StateMachine {
                 // generation too: the latch follows it (the guests on the SR
                 // are stopped by now, or none can reach this copy; checked).
                 TeardownStep::ResumeIo => {
+                    // Arbitrated: a cut that failed at the start of the
+                    // resolution is tried again before the resume, which
+                    // completes the held writes on this copy that is about to
+                    // become the sync target.
+                    if self.arbitrated {
+                        self.cut_own_target().await;
+                    }
                     let latched_before = self.begin_latched_resume().await;
                     let _ = self.drbd.resume_io().await;
                     self.end_latched_resume(latched_before, None).await;
@@ -43157,6 +43481,156 @@ poll_interval_ms = 10
             drbd.calls()
         );
         let _ = std::fs::remove_file(&sm.verdict_path);
+    }
+
+    #[test]
+    fn arbitrated_leftover_lift_is_guarded_and_fate_shared_is_plain() {
+        assert_eq!(
+            leftover_lift_kind(true, &suspended_but_healthy()),
+            Some(LeftoverLift::Guarded)
+        );
+        assert_eq!(
+            leftover_lift_kind(false, &suspended_but_healthy()),
+            Some(LeftoverLift::Plain)
+        );
+        // No leftover suspend, or a fencing freeze: no lift in either mode.
+        for arbitrated in [true, false] {
+            assert_eq!(leftover_lift_kind(arbitrated, &online_with_peer()), None);
+            let fencing = DrbdStatus {
+                suspended_fencing: true,
+                ..suspended_but_healthy()
+            };
+            assert_eq!(leftover_lift_kind(arbitrated, &fencing), None);
+        }
+        // Drained: readable, nothing suspended, no upper request pending (an
+        // absent field counts as none).
+        assert!(guarded_lift_drained(Some(false), Some(Some(0))));
+        assert!(guarded_lift_drained(Some(false), Some(None)));
+        assert!(!guarded_lift_drained(Some(false), Some(Some(2))));
+        assert!(!guarded_lift_drained(Some(true), Some(Some(0))));
+        assert!(!guarded_lift_drained(None, Some(Some(0))));
+        assert!(!guarded_lift_drained(Some(false), None));
+    }
+
+    // The cut is a blackhole: the stale response waits in the target's socket
+    // and is delivered once the cut goes. Lift only when no portal socket is
+    // left, or past the last-resort age.
+    #[test]
+    fn guarded_cut_is_lifted_only_when_no_portal_socket_is_left() {
+        let young = Duration::from_secs(10);
+        assert_eq!(guarded_cut_decision(Some(0), young), GuardedCut::Lift);
+        assert_eq!(guarded_cut_decision(Some(2), young), GuardedCut::Keep);
+        assert_eq!(guarded_cut_decision(None, young), GuardedCut::Keep);
+        let old = GUARDED_CUT_LAST_RESORT;
+        assert_eq!(guarded_cut_decision(Some(0), old), GuardedCut::Lift);
+        assert_eq!(
+            guarded_cut_decision(Some(2), old),
+            GuardedCut::LiftLastResort
+        );
+        assert_eq!(guarded_cut_decision(None, old), GuardedCut::LiftLastResort);
+        // Server-side sockets in every connected state, never the listener.
+        assert_eq!(
+            portal_ss_args(3260, true),
+            ["-K", "-tn", "state", "connected", "( sport = :3260 )"]
+        );
+        assert_eq!(
+            portal_ss_args(3260, false),
+            ["-tn", "state", "connected", "( sport = :3260 )"]
+        );
+        for args in [portal_ss_args(3260, true), portal_ss_args(3260, false)] {
+            assert!(!args.iter().any(|a| a == "-a" || a == "-l"));
+        }
+        // The header and TIME-WAIT do not count; a half-closed socket does.
+        let out = "State      Recv-Q Send-Q Local Address:Port Peer Address:Port\n\
+                   ESTAB      0      48     10.0.0.1:3260      10.0.0.2:51234\n\
+                   FIN-WAIT-1 0      48     10.0.0.1:3260      10.0.0.3:40000\n\
+                   TIME-WAIT  0      0      10.0.0.1:3260      10.0.0.4:40001\n";
+        assert_eq!(count_portal_sockets(out), 2);
+        assert_eq!(
+            count_portal_sockets("State Recv-Q Send-Q Local Address:Port Peer Address:Port\n"),
+            0
+        );
+    }
+
+    // Arbitrated: the leftover suspend is lifted behind a cut of this host's
+    // portal, and the cut stays until the released writes have completed.
+    #[tokio::test(start_paused = true)]
+    async fn arbitrated_leftover_lift_keeps_the_cut_until_the_writes_drain() {
+        let fresh = || {
+            let drbd = std::sync::Arc::new(MockDrbd::new(suspended_but_healthy()));
+            let (mut sm, _) = StateMachine::new(
+                test_config(),
+                Box::new(ArcDrbd(drbd.clone())),
+                Box::new(MockIscsi::new()),
+            );
+            sm.arbitrated = true;
+            sm.connected_since = std::time::Instant::now()
+                .checked_sub(LEFTOVER_LIFT_STABLE + Duration::from_secs(1));
+            (sm, drbd)
+        };
+        // The lift releases the writes and they complete: the cut is lifted.
+        let (mut sm, drbd) = fresh();
+        *drbd.status_after_resume.lock().unwrap() = Some(online_with_peer());
+        sm.self_heal_drbd(&suspended_but_healthy()).await;
+        assert_eq!(drbd.calls(), vec!["resume_io"]);
+        assert!(sm.guarded_cut_at.is_none());
+        // Still suspended after the lift (a write held): the cut stays past
+        // the drain wait, and the next pass lifts it once drained.
+        let (mut sm, drbd) = fresh();
+        *drbd.status_after_resume.lock().unwrap() = Some(DrbdStatus {
+            suspended_any: true,
+            ..online_with_peer()
+        });
+        sm.self_heal_drbd(&suspended_but_healthy()).await;
+        assert_eq!(drbd.calls(), vec!["resume_io"]);
+        assert!(sm.guarded_cut_at.is_some());
+        sm.guarded_lift_finish(Duration::ZERO).await;
+        assert!(sm.guarded_cut_at.is_some());
+        drbd.set_status(online_with_peer());
+        sm.guarded_lift_finish(Duration::ZERO).await;
+        assert!(sm.guarded_cut_at.is_none());
+        // The lift is skipped (a fence-peer decision holds the I/O in the
+        // fresh read): nothing released, the cut taken for it goes at once.
+        let (mut sm, drbd) = fresh();
+        drbd.set_status(DrbdStatus {
+            suspended_fencing: true,
+            ..suspended_but_healthy()
+        });
+        sm.self_heal_drbd(&suspended_but_healthy()).await;
+        assert!(drbd.calls().is_empty(), "calls={:?}", drbd.calls());
+        assert!(sm.guarded_cut_at.is_none());
+        // Fate-shared: the plain lift, no cut.
+        let (mut sm, drbd) = fresh();
+        sm.arbitrated = false;
+        sm.self_heal_drbd(&suspended_but_healthy()).await;
+        assert_eq!(drbd.calls(), vec!["resume_io"]);
+        assert!(sm.guarded_cut_at.is_none());
+    }
+
+    // Arbitrated: a yielded copy found Established with both disks UpToDate
+    // may have reconnected as the sync target; the winner's lift leaves it to
+    // the guarded leftover lift.
+    #[tokio::test]
+    async fn arbitrated_yielded_copy_in_sync_is_not_lifted_as_a_source() {
+        let drbd = std::sync::Arc::new(MockDrbd::new(suspended_but_healthy()));
+        let (mut sm, _) = StateMachine::new(
+            test_config(),
+            Box::new(ArcDrbd(drbd.clone())),
+            Box::new(MockIscsi::new()),
+        );
+        sm.arbitrated = true;
+        sm.yield_path = test_private_path("arb-insync-yield", String::new());
+        std::fs::write(&sm.yield_path, "yielded\n").unwrap();
+        sm.connected_since =
+            std::time::Instant::now().checked_sub(LEFTOVER_LIFT_STABLE + Duration::from_secs(1));
+        for _ in 0..3 {
+            assert!(matches!(
+                sm.release_winner_freeze_once(0).await,
+                LiftPass::Settled
+            ));
+        }
+        assert!(drbd.calls().is_empty(), "calls={:?}", drbd.calls());
+        let _ = std::fs::remove_file(&sm.yield_path);
     }
 
     #[tokio::test(start_paused = true)]
@@ -57834,10 +58308,13 @@ poll_interval_ms = 10
         two_passes(&mut sm).await;
         assert!(drbd.calls().contains(&"resume_io"));
         cleanup(&sm);
-        // The older path, peer UpToDate and Established: lifted too.
+        // Peer UpToDate and Established: no proof that this copy was the
+        // source (a sync target with nothing left to resync reads the same).
+        // Not lifted here: the guarded leftover lift takes it.
         let (mut sm, drbd) = arb_frozen_winner("arb-utd", Option::None, DiskState::UpToDate);
         two_passes(&mut sm).await;
-        assert!(drbd.calls().contains(&"resume_io"));
+        assert!(!drbd.calls().contains(&"resume_io"));
+        assert!(std::path::Path::new(&sm.yield_path).exists());
         cleanup(&sm);
     }
 
