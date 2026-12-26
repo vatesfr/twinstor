@@ -1278,7 +1278,7 @@ struct OpenWindow {
 }
 
 /// The kernel stamp of a raw `dmesg` line (`[ 1433.324123] ...`).
-fn kernel_stamp(line: &str) -> Option<f64> {
+pub(crate) fn kernel_stamp(line: &str) -> Option<f64> {
     let rest = &line[line.find('[')? + 1..];
     rest.split_once(']')?.0.trim().parse().ok()
 }
@@ -1402,6 +1402,19 @@ pub fn sync_target_since(dmesg: &str, resource: &str, since: f64) -> bool {
         l.contains(&volume)
             && l.contains("repl( ")
             && (l.contains("-> WFBitMapT )") || l.contains("-> SyncTarget )"))
+            && kernel_stamp(l).is_some_and(|t| t > since)
+    })
+}
+
+/// Whether this boot's kernel log shows this copy entering a resync as its
+/// source (`repl( ... -> WFBitMapS )` or `-> SyncSource )`) at a kernel
+/// stamp later than `since`. Pure.
+pub fn sync_source_since(dmesg: &str, resource: &str, since: f64) -> bool {
+    let volume = format!("drbd {resource}/");
+    dmesg.lines().any(|l| {
+        l.contains(&volume)
+            && l.contains("repl( ")
+            && (l.contains("-> WFBitMapS )") || l.contains("-> SyncSource )"))
             && kernel_stamp(l).is_some_and(|t| t > since)
     })
 }

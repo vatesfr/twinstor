@@ -1277,14 +1277,25 @@ pub(crate) async fn read_peer_record(config: &Config) -> crate::peer_signal::Pee
 /// local scan (xl and xenstore, each bounded) and the watch's 5 s pace.
 const GUESTS_COUNT_MARGIN: Duration = Duration::from_secs(10);
 
+/// What the paced reader of the peer's beacon shares with the tick: the
+/// latest reading, the requests for one (paced, and at the next pass), and
+/// when it was taken.
+#[cfg_attr(test, allow(dead_code))]
+struct PeerReader {
+    seen: Arc<std::sync::Mutex<Option<crate::peer_signal::PeerRecord>>>,
+    wanted: Arc<std::sync::atomic::AtomicBool>,
+    read_at: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    read_now: Arc<std::sync::atomic::AtomicBool>,
+}
+
 /// Off the tick, for the records of writes acknowledged while disconnected:
 /// count the guests running here with a disk on the SR for the beacon
 /// (`guests_on_sr=`; every 5 s while a record stands here, which is when the
 /// peer's `--keep-this-copy` needs it, every 30 s otherwise), and read the
 /// peer's beacon once a minute while a record or a `--keep-this-copy` note
 /// stands here, for `check_acked_record` (or while `check_unfrozen_windows`
-/// asks for it). A network read never runs on the
-/// tick, and the local scan is bounded by its own commands.
+/// asks for it, or asks for a reading at the next pass). A network read
+/// never runs on the tick, and the local scan is bounded by its own commands.
 #[cfg_attr(test, allow(dead_code))]
 fn spawn_acked_watch(
     config: Arc<Config>,
@@ -1292,9 +1303,14 @@ fn spawn_acked_watch(
     guests: Arc<dyn crate::loser_boundary::GuestControl>,
     record_path: String,
     kept_path: String,
-    peer_seen: Arc<std::sync::Mutex<Option<crate::peer_signal::PeerRecord>>>,
-    peer_wanted: Arc<std::sync::atomic::AtomicBool>,
+    reader: PeerReader,
 ) {
+    let PeerReader {
+        seen: peer_seen,
+        wanted: peer_wanted,
+        read_at: peer_read_at,
+        read_now: peer_read_now,
+    } = reader;
     tokio::spawn(async move {
         let mut counted_at: Option<std::time::Instant> = None;
         let mut read_at: Option<std::time::Instant> = None;
@@ -1341,13 +1357,20 @@ fn spawn_acked_watch(
                 }
             }
             let wanted = peer_wanted.load(std::sync::atomic::Ordering::Relaxed);
-            if record || kept || wanted {
-                if read_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
+            // A reading asked for now (a window whose record depends on what
+            // the peer holds): taken at this pass, whatever the pace.
+            let now_asked = peer_read_now.swap(false, std::sync::atomic::Ordering::Relaxed);
+            if record || kept || wanted || now_asked {
+                if now_asked || read_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
                     let r = read_peer_record(&config).await;
                     if let Ok(mut p) = peer_seen.lock() {
                         *p = Some(r);
                     }
-                    read_at = Some(std::time::Instant::now());
+                    let t = std::time::Instant::now();
+                    read_at = Some(t);
+                    if let Ok(mut at) = peer_read_at.lock() {
+                        *at = Some(t);
+                    }
                 }
             } else if read_at.take().is_some()
                 && let Ok(mut p) = peer_seen.lock()
@@ -3391,6 +3414,58 @@ pub(crate) fn record_guests_line(guests: Option<&[String]>) -> String {
     }
 }
 
+/// The watch and the tick run in this one process: every daemon write into
+/// an existing record is serialised here, so none lands between another's
+/// read and write.
+fn record_write_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Remove the `unverified=` line of the record at `path` whose time is
+/// `at`, so that the next `twinstor verify-and-repair` compares the whole
+/// device: a window found while that record stands happened after its
+/// ranges were noted, and only a whole-device verify covers it. Written to
+/// a temporary file and renamed over the record only while the path still
+/// names the file read: a newer record the handler renamed into place
+/// meanwhile has no such line, and is left as it is. `Ok(false)`: nothing
+/// to do (no such line, another record, or replaced meanwhile).
+pub(crate) fn drop_unverified_from_record(path: &str, at: u64) -> std::io::Result<bool> {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::MetadataExt;
+    let _guard = record_write_lock();
+    let mut f = std::fs::File::open(path)?;
+    let mut text = String::new();
+    f.read_to_string(&mut text)?;
+    let r = parse_acked_record(&text);
+    if r.at != at || r.unverified.is_none() {
+        return Ok(false);
+    }
+    let ino = f.metadata()?.ino();
+    let body: String = text
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("unverified="))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let tmp = format!("{path}.unverified.tmp");
+    {
+        let mut t = std::fs::File::create(&tmp)?;
+        t.write_all(body.as_bytes())?;
+        t.sync_all()?;
+    }
+    if std::fs::metadata(path)?.ino() != ino {
+        let _ = std::fs::remove_file(&tmp);
+        return Ok(false);
+    }
+    std::fs::rename(&tmp, path)?;
+    if let Some(dir) = std::path::Path::new(path).parent()
+        && let Ok(d) = std::fs::File::open(dir)
+    {
+        let _ = d.sync_all();
+    }
+    Ok(true)
+}
+
 /// Append `line` to the record at `path` only while that very file exists:
 /// opened without create, so a record the repair command removed meanwhile
 /// is never written again, and checked against `at` through the same open
@@ -3400,10 +3475,7 @@ pub(crate) fn record_guests_line(guests: Option<&[String]>) -> String {
 /// list the guests of a new record, and a second line is refused.
 pub(crate) fn append_to_record(path: &str, at: u64, line: &str) -> std::io::Result<bool> {
     use std::io::{Read, Write};
-    // The watch and the tick run in this one process: serialised here, so
-    // neither appends between the other's read and write.
-    static APPEND: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = APPEND.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = record_write_lock();
     let mut f = std::fs::OpenOptions::new()
         .read(true)
         .append(true)
@@ -3694,6 +3766,28 @@ fn own_record_alert_text(
     )
 }
 
+/// The time of the record a new one replaced with no clear in between
+/// (`prev`: the record the daemon saw last; `cleared`: a repair's outcome
+/// note is there, so the earlier record was cleared, not replaced). Pure.
+fn replaced_record_at(prev: Option<u64>, now: u64, cleared: bool) -> Option<u64> {
+    prev.filter(|p| *p != now && !cleared)
+}
+
+/// What giving up one copy's interval costs the guests that ran on `host`
+/// then, said wherever a keep or a resync from the other copy discards it.
+/// The resync replaces only the blocks that differ, so their disks lose that
+/// interval's writes and keep every later one: a hole, not a step back in
+/// time, which filesystems and applications do not expect (a guest booted
+/// on such a disk on a test pool found its ext4 corrupted).
+pub(crate) fn interval_loss_consequence(host: &str) -> String {
+    format!(
+        "the guests that ran on {host} during its interval lose that interval's writes only, \
+         while their later writes stay, so their filesystems and applications can be left \
+         inconsistent: run a filesystem check on each of those guests before using it, and \
+         restore it from backup if the check cannot repair it"
+    )
+}
+
 /// The alert when `twinstor verify-and-repair --keep-this-copy` on the peer
 /// kept the peer's copy over this one while this host's record stood.
 fn acked_record_kept_text(
@@ -3707,9 +3801,9 @@ fn acked_record_kept_text(
             "TwinStor on {node}: `twinstor verify-and-repair --keep-this-copy` on {peer} kept \
              {peer}'s copy and resynced the blocks that differed onto the copy on {node}. The \
              writes this copy acknowledged at {} while the hosts were disconnected, where \
-             {peer} lacked them, are lost: the guests that ran on {node} then may need their \
-             data checked. The record is cleared.",
-            acked_record_when(r)
+             {peer} lacked them, are lost: {}. The record is cleared.",
+            acked_record_when(r),
+            interval_loss_consequence(node)
         ),
         crate::peer_signal::KeptOutcome::Match => format!(
             "TwinStor on {node}: `twinstor verify-and-repair --keep-this-copy` on {peer} found \
@@ -3727,9 +3821,10 @@ fn acked_record_lost_text(node: &str, peer: &str, r: &AckedRecord, how: &str) ->
     format!(
         "TwinStor on {node}: the copy on {node} held writes acknowledged at {} while the hosts \
          were disconnected, which {peer}'s copy may have lacked, and it was {how} before \
-         `twinstor verify-and-repair` ran. Those writes, if {peer} lacked them, are lost: the \
-         guests that wrote them may need their data checked. The record is cleared.",
-        acked_record_when(r)
+         `twinstor verify-and-repair` ran. Those writes, if {peer} lacked them, are lost: {}. \
+         The record is cleared.",
+        acked_record_when(r),
+        interval_loss_consequence(node)
     )
 }
 
@@ -3748,11 +3843,13 @@ pub(crate) fn both_records_text(node: &str, peer: &str, peer_when: Option<&str>)
          not merge them. TwinStor therefore picks no direction by itself and changes nothing. \
          To see how many blocks differ, run `twinstor verify-and-repair --verify-only` on \
          {node} (read-only). To keep one of the two copies, first shut down every guest with a \
-         disk on the TwinStor SR that runs on the other host, then run `twinstor \
+         disk on the TwinStor SR that runs on the other host (shut down, not moved to the host \
+         whose copy is kept: a guest moved there keeps running on blocks the resync replaces, \
+         and the command cannot detect it), then run `twinstor \
          verify-and-repair --keep-this-copy` on the host whose copy is kept: it compares the \
-         copies and resyncs the blocks that differ onto the other host, whose guests then do \
-         without the writes of its interval. Releases up to 0.7.7 left this same situation \
-         without any notice."
+         copies and resyncs the blocks that differ onto the other host; then {}. Releases up \
+         to 0.7.7 left this same situation without any notice.",
+        interval_loss_consequence("the other host")
     )
 }
 
@@ -3760,7 +3857,7 @@ pub(crate) fn both_records_text(node: &str, peer: &str, peer_when: Option<&str>)
 /// stamp on the wall clock. The printk clock and /proc/uptime drift apart by
 /// tenths of a second on a dom0: good enough to name an interval in an alert,
 /// never to order events.
-fn kernel_wall_clock() -> Option<f64> {
+pub(crate) fn kernel_wall_clock() -> Option<f64> {
     let up: f64 = std::fs::read_to_string("/proc/uptime")
         .ok()?
         .split_whitespace()
@@ -3842,6 +3939,74 @@ pub(crate) fn unfrozen_window_what(
         ),
         (true, None) => "nothing that needs checking".to_string(),
     }
+}
+
+/// A window in which this copy stayed frozen for the whole disconnect (no
+/// DRBD clear of its freeze, no lift under the old generation) and the
+/// reconnect only dropped out-of-sync marks on this side. Such marks come
+/// from writes in flight at the drop, which DRBD resends at the reconnect
+/// before it completes them (drbd_req.c CONNECTION_LOST_WHILE_SUSPENDED,
+/// drbd_state.c RESEND), or from blocks an online verify had marked as
+/// different, whose right version is the one a record names. Pure.
+pub(crate) fn dropped_marks_only(w: &crate::drbd::UnfrozenWindow) -> bool {
+    w.took_writes_here() && !w.stale_clear && !w.unguarded_lift
+}
+
+/// Whether a window of dropped marks only is left unrecorded here: no
+/// record stands here, and a fresh reading of the peer's beacon says the
+/// peer holds a record, whose repair compares the device and resyncs what
+/// differs from the peer. A peer that cannot be read, an older one or one
+/// with no record: the window is recorded as before. Pure.
+pub(crate) fn skip_record_for_peer(
+    w: &crate::drbd::UnfrozenWindow,
+    own_record: bool,
+    fresh_peer: Option<&crate::peer_signal::PeerRecord>,
+) -> bool {
+    dropped_marks_only(w)
+        && !own_record
+        && fresh_peer.is_some_and(|p| p.acked == crate::peer_signal::PeerAcked::Record)
+}
+
+/// Whether the dropped marks left to the peer's record (its time
+/// `peer_at`) were covered, once that record is gone: `None` while it
+/// stands or the peer cannot say; `Some(false)` when this copy was a resync
+/// source since (the peer's record went as resynced from here, not by its
+/// repair). Pure.
+pub(crate) fn covered_marks_outcome(
+    peer: Option<&crate::peer_signal::PeerRecord>,
+    peer_at: u64,
+    became_source: bool,
+) -> Option<bool> {
+    use crate::peer_signal::PeerAcked;
+    let p = peer?;
+    match p.acked {
+        PeerAcked::Absent | PeerAcked::Unreachable => None,
+        PeerAcked::Record if p.at == Some(peer_at) => None,
+        _ => Some(!became_source),
+    }
+}
+
+/// The alert for a window of dropped marks left to the peer's record.
+pub(crate) fn covered_marks_alert_text(
+    node: &str,
+    peer: &str,
+    w: &crate::drbd::UnfrozenWindow,
+    interval: &str,
+    peer_at: u64,
+) -> String {
+    let (s, p) = w.no_sync_bits.unwrap_or((0, 0));
+    format!(
+        "TwinStor on {node}: the reconnect of a disconnect ({interval}) called the copies \
+         identical (\"no-sync by rule=reconnected\") and dropped {s} out-of-sync marks on {node} \
+         and {p} on {peer} without resyncing them. The copy on {node} stayed frozen for that \
+         whole disconnect, so no write was acknowledged on {node} alone: such marks come from \
+         writes in flight at the drop, which DRBD sends again at the reconnect, or from blocks an \
+         online verify had marked as different. {peer} holds a record of writes acknowledged \
+         while disconnected (from {}): its repair compares the whole device and resyncs what \
+         differs from {peer}, which covers these blocks, so no record is written on {node}. Run \
+         `twinstor verify-and-repair` on {peer}; nothing to do on {node}.",
+        unix_time_text(peer_at)
+    )
 }
 
 /// How far the peer's record time may lie outside this host's view of an
@@ -3933,6 +4098,27 @@ const ACKED_CLEARED_ALERT_KEY: &str = "acked-while-disconnected-cleared";
 /// beacon (the reader starts with the record and answers within seconds).
 const ACKED_PEER_READ_GRACE: Duration = Duration::from_secs(20);
 
+/// How long a record whose copy was seen resynced from the peer waits for
+/// the peer's `--keep-this-copy` note before it is cleared as "resynced from
+/// the peer". The keeping host writes its note when its resync ends, and
+/// this host reads the peer's beacon once a minute (every 5 s pass, at most
+/// 60 s apart): seen as a sync target during that resync, or in the kernel
+/// log a minute later, this copy's overwrite is known before the note, and
+/// the first alert must not call a keep a resync before the repair.
+const ACKED_KEPT_NOTE_GRACE: Duration = Duration::from_secs(90);
+
+/// Whether a record whose copy was resynced from the peer waits for the
+/// peer's `--keep-this-copy` note: while within the grace, and while the
+/// peer's last reading leaves a keep possible (it still serves a record, a
+/// keep note, or no reading yet). A peer that says it holds no record and
+/// left no note, an older one or one that does not answer gives no wait.
+/// Pure.
+fn wait_for_kept_note(peer: Option<&crate::peer_signal::PeerRecord>, waited: Duration) -> bool {
+    use crate::peer_signal::PeerAcked;
+    waited < ACKED_KEPT_NOTE_GRACE
+        && peer.is_none_or(|p| p.acked == PeerAcked::Record || p.kept.is_some())
+}
+
 /// How old a record may be when the daemon lists the guests running here
 /// into it: the handler writes it seconds after the window, the daemon sees
 /// it within a pass, and a guest migration takes longer than this, so the
@@ -3940,7 +4126,7 @@ const ACKED_PEER_READ_GRACE: Duration = Duration::from_secs(20);
 const ACKED_GUESTS_FRESH_SECS: u64 = 120;
 
 /// Seconds since boot, from /proc/uptime.
-fn uptime_secs() -> Option<f64> {
+pub(crate) fn uptime_secs() -> Option<f64> {
     std::fs::read_to_string("/proc/uptime")
         .ok()?
         .split_whitespace()
@@ -13844,6 +14030,9 @@ pub struct StateMachine {
     /// for the first reading of the peer's beacon, and the guest list is
     /// written only while the record is fresh.
     acked_first_seen: Option<(u64, std::time::Instant)>,
+    /// When this copy was first seen resynced from the peer while the record
+    /// of that `at` stood (see `ACKED_KEPT_NOTE_GRACE`).
+    acked_overwritten_seen: Option<(u64, std::time::Instant)>,
     /// The latest reading of the peer's beacon by the paced reader (once a
     /// minute while a record or a `--keep-this-copy` note stands here).
     acked_peer_seen: Arc<std::sync::Mutex<Option<crate::peer_signal::PeerRecord>>>,
@@ -13853,6 +14042,15 @@ pub struct StateMachine {
     acked_peer_wanted: Arc<std::sync::atomic::AtomicBool>,
     /// When `check_unfrozen_windows` first waited for that reading.
     unfrozen_peer_wait: Option<std::time::Instant>,
+    /// When the paced reader last stored a reading of the peer's beacon, and
+    /// a request for one at its next pass: a window of dropped marks only is
+    /// left unrecorded on a fresh reading alone (`skip_record_for_peer`).
+    acked_peer_read_at: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    acked_peer_read_now: Arc<std::sync::atomic::AtomicBool>,
+    /// A window of dropped marks left unrecorded because the peer held a
+    /// record: that record's time, and the kernel stamp of the window's
+    /// reconnect, until the peer's record goes (`covered_marks_outcome`).
+    unfrozen_covered: Option<(u64, f64)>,
     /// The last known view of the peer's record: an unanswered read keeps
     /// it, so a flapping link does not raise the alert again and again.
     acked_peer_view: Option<PeerRecordView>,
@@ -14865,9 +15063,13 @@ impl StateMachine {
             ),
             acked_record_alerted: None,
             acked_first_seen: None,
+            acked_overwritten_seen: None,
             acked_peer_seen: Arc::new(std::sync::Mutex::new(None)),
             acked_peer_wanted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             unfrozen_peer_wait: None,
+            acked_peer_read_at: Arc::new(std::sync::Mutex::new(None)),
+            acked_peer_read_now: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            unfrozen_covered: None,
             acked_peer_view: None,
             acked_kept_path: test_private_path("acked-kept", acked_kept_note()),
             acked_lost_check_at: None,
@@ -15484,8 +15686,12 @@ impl StateMachine {
                 self.guests.clone(),
                 self.acked_record_path.clone(),
                 self.acked_kept_path.clone(),
-                self.acked_peer_seen.clone(),
-                self.acked_peer_wanted.clone(),
+                PeerReader {
+                    seen: self.acked_peer_seen.clone(),
+                    wanted: self.acked_peer_wanted.clone(),
+                    read_at: self.acked_peer_read_at.clone(),
+                    read_now: self.acked_peer_read_now.clone(),
+                },
             );
         }
         // Peer management reachability (P): a TCP connect to the peer's
@@ -19852,15 +20058,20 @@ impl StateMachine {
         // that forked on a test pool. A survive lift of the new disconnect's
         // fence-peer run starts one first (its generation guard).
         let bitmap = self.drbd.peer_bitmap_uuid().await;
-        if bitmap.is_none_or(|b| b == 0) && self.acked_record().is_none() {
-            let body = acked_record_body(
-                self.drbd.local_current_uuid().await,
-                crate::heal_state::unix_now(),
-                &format!("a lift raced a drop ({reason}) with no new data generation"),
-                None,
-            );
-            if let Err(e) = write_file_durably(&self.acked_record_path, &body) {
-                warn!(error = %e, "could not record the writes this copy may have acknowledged alone");
+        if bitmap.is_none_or(|b| b == 0) {
+            if self.acked_record().is_none() {
+                let body = acked_record_body(
+                    self.drbd.local_current_uuid().await,
+                    crate::heal_state::unix_now(),
+                    &format!("a lift raced a drop ({reason}) with no new data generation"),
+                    None,
+                );
+                if let Err(e) = write_file_durably(&self.acked_record_path, &body) {
+                    warn!(error = %e, "could not record the writes this copy may have acknowledged alone");
+                }
+            } else {
+                let now = unix_time_text(crate::heal_state::unix_now());
+                self.standing_record_whole_device(&format!("a lift that raced a drop at {now}"));
             }
         }
         false
@@ -34488,6 +34699,7 @@ impl StateMachine {
         self.retire_kept_note(peer.as_ref());
         let Some(rec) = self.acked_record() else {
             self.acked_first_seen = None;
+            self.acked_overwritten_seen = None;
             self.acked_peer_view = None;
             if self.acked_record_alerted.take().is_some() {
                 xapi::drop_held_alert("twinstor_split_brain", ACKED_ALERT_KEY);
@@ -34507,7 +34719,26 @@ impl StateMachine {
         };
         let first_seen = match self.acked_first_seen {
             Some((at, t)) if at == rec.at => t,
-            _ => {
+            prev => {
+                // The handler rewrites the whole record for each window it
+                // catches: the file then names only the newest one. Said in
+                // the log with both times, since nothing else keeps the first.
+                if let Some(old) = replaced_record_at(
+                    prev.map(|(at, _)| at),
+                    rec.at,
+                    std::path::Path::new(&acked_cleared_note()).exists(),
+                ) {
+                    warn!(
+                        heal_event = "acked_record_replaced",
+                        first_at = %unix_time_text(old),
+                        now_at = %unix_time_text(rec.at),
+                        "a new interval replaced the record from {} before any repair cleared \
+                         it: the record now names only the interval from {}, and the next \
+                         twinstor verify-and-repair compares the whole device",
+                        unix_time_text(old),
+                        unix_time_text(rec.at)
+                    );
+                }
                 let t = std::time::Instant::now();
                 self.acked_first_seen = Some((rec.at, t));
                 t
@@ -34536,9 +34767,38 @@ impl StateMachine {
             let _ = xapi::send_split_brain_alert_keyed(ACKED_LOST_ALERT_KEY, &body).await;
             let _ = std::fs::remove_file(&self.acked_record_path);
             self.acked_record_alerted = None;
+            self.acked_overwritten_seen = None;
             return;
         }
-        if let Some(how) = self.acked_record_overwritten(&rec).await {
+        // Seen once, the overwrite stands: the status shows it only during
+        // the resync and the kernel log is read once a minute.
+        let overwritten = match self.acked_record_overwritten(&rec).await {
+            Some(how) => Some(how),
+            None => self
+                .acked_overwritten_seen
+                .filter(|(at, _)| *at == rec.at)
+                .map(|_| "resynced from the peer"),
+        };
+        if let Some(how) = overwritten {
+            let since = match self.acked_overwritten_seen {
+                Some((at, t)) if at == rec.at => t,
+                _ => {
+                    info!(
+                        heal_event = "acked_record_overwritten",
+                        "this copy was resynced from the peer while the record stands; waiting \
+                         up to 90 s for a --keep-this-copy note on the peer's beacon before \
+                         clearing it"
+                    );
+                    let t = std::time::Instant::now();
+                    self.acked_overwritten_seen = Some((rec.at, t));
+                    t
+                }
+            };
+            // A keep on the peer resyncs onto this copy before its note is
+            // served: the kept-by-peer path above wins once the note is read.
+            if wait_for_kept_note(peer.as_ref(), since.elapsed()) {
+                return;
+            }
             warn!(
                 heal_event = "acked_writes_lost",
                 how,
@@ -34552,6 +34812,7 @@ impl StateMachine {
             let _ = xapi::send_split_brain_alert_keyed(ACKED_LOST_ALERT_KEY, &body).await;
             let _ = std::fs::remove_file(&self.acked_record_path);
             self.acked_record_alerted = None;
+            self.acked_overwritten_seen = None;
             return;
         }
         let read = peer.as_ref().map(PeerRecordView::of);
@@ -34572,6 +34833,44 @@ impl StateMachine {
             if xapi::send_split_brain_alert_keyed(ACKED_ALERT_KEY, &body).await {
                 self.acked_record_alerted = Some((rec.at, class));
             }
+        }
+    }
+
+    /// A window found while a record stands: the next repair must compare
+    /// the whole device, not only the ranges an earlier run noted in the
+    /// record (see `drop_unverified_from_record`). Logs both times.
+    fn standing_record_whole_device(&self, window: &str) {
+        let Some(rec) = self.acked_record() else {
+            return;
+        };
+        match drop_unverified_from_record(&self.acked_record_path, rec.at) {
+            Ok(true) => warn!(
+                heal_event = "acked_record_whole_device",
+                record_at = %unix_time_text(rec.at),
+                window = %window,
+                "a new window while the record from {} stands ({window}): its list of ranges an \
+                 earlier verify could not compare is removed, so the next twinstor \
+                 verify-and-repair compares the whole device",
+                unix_time_text(rec.at)
+            ),
+            Ok(false) => info!(
+                heal_event = "acked_record_whole_device",
+                record_at = %unix_time_text(rec.at),
+                window = %window,
+                "a new window while the record from {} stands ({window}); the record names no \
+                 partial ranges, so the next twinstor verify-and-repair compares the whole \
+                 device",
+                unix_time_text(rec.at)
+            ),
+            Err(e) => warn!(
+                heal_event = "acked_record_whole_device",
+                record_at = %unix_time_text(rec.at),
+                window = %window,
+                error = %e,
+                "a new window while the record from {} stands ({window}), and its list of \
+                 partial ranges could not be removed: run twinstor verify-and-repair with --full",
+                unix_time_text(rec.at)
+            ),
         }
     }
 
@@ -34689,6 +34988,7 @@ impl StateMachine {
             return;
         };
         let resource = format!("twinstor-{}", self.config.storage.drbd_resource);
+        self.follow_covered_marks(&log, &resource);
         let windows = crate::drbd::scan_unfrozen_windows(&log, &resource);
         if windows.is_empty() {
             return;
@@ -34716,6 +35016,65 @@ impl StateMachine {
                     continue;
                 }
             }
+            // Dropped marks only, here, with no record here: when the peer
+            // holds a record, its repair covers these blocks (see
+            // `skip_record_for_peer`), on a reading taken for this window.
+            if dropped_marks_only(&w) && self.acked_record().is_none() {
+                let since = *self
+                    .unfrozen_peer_wait
+                    .get_or_insert_with(std::time::Instant::now);
+                let fresh = self
+                    .acked_peer_read_at
+                    .lock()
+                    .ok()
+                    .and_then(|t| *t)
+                    .is_some_and(|t| t >= since);
+                if !fresh && since.elapsed() < ACKED_PEER_READ_GRACE {
+                    self.acked_peer_read_now
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    waiting = true;
+                    continue;
+                }
+                let now = fresh
+                    .then(|| self.acked_peer_seen.lock().ok().and_then(|p| p.clone()))
+                    .flatten();
+                if let Some(p) = now
+                    .as_ref()
+                    .filter(|p| skip_record_for_peer(&w, false, Some(p)))
+                {
+                    let interval = unfrozen_window_interval(&w, clock);
+                    let peer_at = p.at.unwrap_or(0);
+                    warn!(
+                        heal_event = "unfrozen_window_covered_by_peer",
+                        lost = %w.key,
+                        no_sync_bits = ?w.no_sync_bits,
+                        interval = %interval,
+                        peer_record_at = %unix_time_text(peer_at),
+                        "the reconnect dropped out-of-sync marks of a disconnect this copy stayed \
+                         frozen for, while the peer holds a record (from {}): no record here, the \
+                         peer's repair covers these blocks",
+                        unix_time_text(peer_at)
+                    );
+                    let body = covered_marks_alert_text(
+                        &self.config.node.name,
+                        &self.config.node.peer,
+                        &w,
+                        &interval,
+                        peer_at,
+                    );
+                    let key = format!(
+                        "unfrozen-covered-{}",
+                        w.lost_at.map_or(w.key.clone(), |t| format!("{t:.6}"))
+                    );
+                    if xapi::send_split_brain_alert_keyed(&key, &body).await {
+                        self.unfrozen_covered = Some((peer_at, w.reconnected_at.unwrap_or(0.0)));
+                        alerted.push_str(&w.key);
+                        alerted.push('\n');
+                        let _ = write_file_durably(&self.unfrozen_alerted_path, &alerted);
+                    }
+                    continue;
+                }
+            }
             let interval = unfrozen_window_interval(&w, clock);
             let what = unfrozen_window_what(&self.config.node.name, &self.config.node.peer, &w);
             warn!(
@@ -34732,8 +35091,11 @@ impl StateMachine {
             let done = if w.took_writes_here() {
                 // This copy took the writes: it holds the record the repair
                 // command acts on, like a window the handler saw. One record
-                // at a time: a standing one already asks for the repair,
-                // which verifies the whole device.
+                // at a time: a standing one already asks for the repair, but
+                // one that names the ranges an earlier run could not compare
+                // would have the next run compare only those, after which this
+                // window happened: that list goes, so the next run compares
+                // the whole device.
                 if self.acked_record().is_none() {
                     // A window found long after it happened (a daemon restart
                     // since): the guests running here now need not be those
@@ -34751,6 +35113,9 @@ impl StateMachine {
                     ) + if late { "guests=?\n" } else { "" };
                     write_file_durably(&self.acked_record_path, &body).is_ok()
                 } else {
+                    self.standing_record_whole_device(&format!(
+                        "an interval found in the kernel log ({interval})"
+                    ));
                     true
                 }
             } else {
@@ -34781,6 +35146,39 @@ impl StateMachine {
             self.acked_peer_wanted
                 .store(false, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+
+    /// After a window of dropped marks was left to the peer's record: once
+    /// that record is gone, one log line says whether a repair there covered
+    /// these blocks. Gone with this copy resynced onto the peer since (the
+    /// peer's record cleared as resynced from here, its writes lost), they
+    /// were not; gone otherwise, the peer's repair compared the device.
+    fn follow_covered_marks(&mut self, log: &str, resource: &str) {
+        let Some((peer_at, stamp)) = self.unfrozen_covered else {
+            return;
+        };
+        let peer = self.acked_peer_seen.lock().ok().and_then(|p| p.clone());
+        let became_source = crate::drbd::sync_source_since(log, resource, stamp);
+        match covered_marks_outcome(peer.as_ref(), peer_at, became_source) {
+            None => return,
+            Some(true) => info!(
+                heal_event = "unfrozen_window_covered_by_peer",
+                peer_record_at = %unix_time_text(peer_at),
+                covered = true,
+                "the peer's record that covered the dropped marks of a disconnect here is gone, \
+                 with no resync from this copy since: its repair compared the device"
+            ),
+            Some(false) => warn!(
+                heal_event = "unfrozen_window_covered_by_peer",
+                peer_record_at = %unix_time_text(peer_at),
+                covered = false,
+                "the peer's record that was to cover the dropped marks of a disconnect here is \
+                 gone after a resync from this copy onto the peer, not by its repair: those \
+                 blocks were not compared (twinstor verify-and-repair --verify-only tells \
+                 whether the copies differ)"
+            ),
+        }
+        self.unfrozen_covered = None;
     }
 
     async fn pair_still_healthy(&self) -> bool {
@@ -55300,6 +55698,15 @@ poll_interval_ms = 10
         }
         let lost = acked_record_lost_text("demo-1", "demo-2", &r, "resynced from the peer");
         assert!(lost.contains("resynced from the peer before"), "{lost}");
+        // A hole, not a step back in time: a filesystem check, and the
+        // backup if it cannot repair. Never "may need their data checked".
+        assert!(
+            lost.contains("lose that interval's writes only, while their later writes stay"),
+            "{lost}"
+        );
+        assert!(lost.contains("run a filesystem check"), "{lost}");
+        assert!(lost.contains("restore it from backup"), "{lost}");
+        assert!(!lost.contains("data checked"), "{lost}");
         assert!(lost.contains("The record is cleared"), "{lost}");
         let both = both_records_text("demo-1", "demo-2", None);
         assert!(both.contains("Nothing is lost yet"), "{both}");
@@ -55308,6 +55715,11 @@ poll_interval_ms = 10
             "{both}"
         );
         assert!(both.contains("--verify-only"), "{both}");
+        assert!(
+            both.contains("the guests that ran on the other host during its interval lose"),
+            "{both}"
+        );
+        assert!(both.contains("run a filesystem check"), "{both}");
         assert!(both.contains("without any notice"), "{both}");
         for bad in [
             "are lost",
@@ -55358,6 +55770,10 @@ poll_interval_ms = 10
             "{both}"
         );
         assert!(both.contains("--keep-this-copy"), "{both}");
+        assert!(
+            both.contains("shut down, not moved to the host whose copy is kept"),
+            "{both}"
+        );
         assert!(!both.contains(advice), "{both}");
         assert!(!both.contains("Until the repair has run"), "{both}");
         for (view, word) in [
@@ -55385,6 +55801,12 @@ poll_interval_ms = 10
             "{kept}"
         );
         assert!(kept.contains("are lost"), "{kept}");
+        assert!(
+            kept.contains("the guests that ran on demo-2 during its interval lose"),
+            "{kept}"
+        );
+        assert!(kept.contains("run a filesystem check"), "{kept}");
+        assert!(!kept.contains("data checked"), "{kept}");
         let equal = acked_record_kept_text(
             "demo-2",
             "demo-1",
@@ -55393,6 +55815,57 @@ poll_interval_ms = 10
         );
         assert!(equal.contains("0 blocks differ"), "{equal}");
         assert!(!equal.contains("are lost"), "{equal}");
+    }
+
+    /// A copy seen resynced from the peer while its record stands waits for
+    /// the peer's `--keep-this-copy` note (the keep resyncs before its note is
+    /// served) while the peer still serves a record or a note, or was not
+    /// read yet, and at most `ACKED_KEPT_NOTE_GRACE`; a peer with neither, an
+    /// older peer or one that does not answer gives no wait.
+    #[test]
+    fn a_resync_from_the_peer_waits_for_its_keep_note() {
+        use crate::peer_signal::{KeptOutcome, PeerAcked, PeerGuests, PeerRecord};
+        let peer = |acked, kept| PeerRecord {
+            acked,
+            at: (acked == PeerAcked::Record).then_some(1_798_175_790),
+            why: None,
+            kept,
+            guests_on_sr: PeerGuests::Count(0),
+        };
+        let soon = Duration::from_secs(10);
+        let late = ACKED_KEPT_NOTE_GRACE;
+        // The keep's resync is seen while the peer still reports its record.
+        assert!(wait_for_kept_note(
+            Some(&peer(PeerAcked::Record, None)),
+            soon
+        ));
+        assert!(wait_for_kept_note(None, soon));
+        // The note itself: the kept-by-peer path takes it on the same pass.
+        let noted = peer(
+            PeerAcked::NoRecord,
+            Some((1_798_175_791, KeptOutcome::Resynced)),
+        );
+        assert!(wait_for_kept_note(Some(&noted), soon));
+        // No keep possible, or the grace is over: cleared as resynced.
+        assert!(!wait_for_kept_note(
+            Some(&peer(PeerAcked::NoRecord, None)),
+            soon
+        ));
+        assert!(!wait_for_kept_note(
+            Some(&peer(PeerAcked::Absent, None)),
+            soon
+        ));
+        assert!(!wait_for_kept_note(
+            Some(&peer(PeerAcked::Unreachable, None)),
+            soon
+        ));
+        assert!(!wait_for_kept_note(
+            Some(&peer(PeerAcked::Record, None)),
+            late
+        ));
+        assert!(!wait_for_kept_note(None, late));
+        // The grace covers a full beacon read period (60 s) and a pass.
+        assert!(ACKED_KEPT_NOTE_GRACE >= Duration::from_secs(65));
     }
 
     /// The alert's view: the latest reading, an unanswered read keeps the
@@ -55419,6 +55892,165 @@ poll_interval_ms = 10
         assert_ne!(V::Record(None).class(), V::NoRecord.class());
         assert_eq!(V::Record(Some("x".into())).class(), V::Record(None).class());
         assert_eq!(V::OlderVersion.class(), V::Unreachable.class());
+    }
+
+    /// A window of dropped marks only (this copy frozen throughout) is left
+    /// unrecorded only on a fresh reading of a peer that holds a record, and
+    /// with no record here; a stale clear, an unguarded lift, a peer that
+    /// cannot be read, an older one or one with no record: recorded as
+    /// before. Once the peer's record goes, the log says whether a repair
+    /// there covered the marks.
+    #[test]
+    fn dropped_marks_are_left_to_the_peers_record_only_on_a_fresh_reading() {
+        use crate::peer_signal::{PeerAcked, PeerGuests, PeerRecord};
+        let w = crate::drbd::UnfrozenWindow {
+            key: "[ 900.0] drbd twinstor-data demo-1: conn( Connected -> NetworkFailure )".into(),
+            lost_at: Some(900.0),
+            reconnected_at: Some(912.0),
+            stale_clear: false,
+            no_sync_bits: Some((1, 1)),
+            unguarded_lift: false,
+        };
+        let peer = |acked, at| PeerRecord {
+            acked,
+            at,
+            why: None,
+            kept: None,
+            guests_on_sr: PeerGuests::Count(0),
+        };
+        let holds = peer(PeerAcked::Record, Some(1_798_210_066));
+        assert!(skip_record_for_peer(&w, false, Some(&holds)));
+        // No fresh reading (unreadable, or not taken for this window).
+        assert!(!skip_record_for_peer(&w, false, None));
+        for p in [
+            peer(PeerAcked::Unreachable, None),
+            peer(PeerAcked::Absent, None),
+            peer(PeerAcked::NoRecord, None),
+        ] {
+            assert!(!skip_record_for_peer(&w, false, Some(&p)), "{p:?}");
+        }
+        // A record here already: the standing-record path, as before.
+        assert!(!skip_record_for_peer(&w, true, Some(&holds)));
+        // This copy ran unfrozen: recorded as before.
+        let stale = crate::drbd::UnfrozenWindow {
+            stale_clear: true,
+            ..w.clone()
+        };
+        assert!(!skip_record_for_peer(&stale, false, Some(&holds)));
+        let lifted = crate::drbd::UnfrozenWindow {
+            unguarded_lift: true,
+            ..w.clone()
+        };
+        assert!(!skip_record_for_peer(&lifted, false, Some(&holds)));
+        // Marks only on the peer's side: not this path (the peer's alert).
+        let theirs = crate::drbd::UnfrozenWindow {
+            no_sync_bits: Some((0, 1)),
+            ..w.clone()
+        };
+        assert!(!dropped_marks_only(&theirs));
+        let text = covered_marks_alert_text("demo-2", "demo-1", &w, "at about X", 1_798_210_066);
+        assert!(
+            text.contains("dropped 1 out-of-sync marks on demo-2 and 1 on demo-1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("no write was acknowledged on demo-2 alone"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Run `twinstor verify-and-repair` on demo-1"),
+            "{text}"
+        );
+        assert!(!text.contains("filesystem check"), "{text}");
+        // Follow-up once the peer's record goes.
+        assert_eq!(
+            covered_marks_outcome(Some(&holds), 1_798_210_066, false),
+            None
+        );
+        assert_eq!(covered_marks_outcome(None, 1_798_210_066, false), None);
+        assert_eq!(
+            covered_marks_outcome(
+                Some(&peer(PeerAcked::Unreachable, None)),
+                1_798_210_066,
+                true
+            ),
+            None
+        );
+        let gone = peer(PeerAcked::NoRecord, None);
+        assert_eq!(
+            covered_marks_outcome(Some(&gone), 1_798_210_066, false),
+            Some(true)
+        );
+        assert_eq!(
+            covered_marks_outcome(Some(&gone), 1_798_210_066, true),
+            Some(false)
+        );
+        let log =
+            "[  950.000000] drbd twinstor-data/0 drbd0 demo-1: repl( Established -> WFBitMapS )\n";
+        assert!(crate::drbd::sync_source_since(log, "twinstor-data", 912.0));
+        assert!(!crate::drbd::sync_source_since(log, "twinstor-data", 960.0));
+        assert!(!crate::drbd::sync_target_since(log, "twinstor-data", 912.0));
+    }
+
+    /// A record replaced by a newer one with no repair clearing it in
+    /// between is named in the log with both times; a first record, the
+    /// same record, or one after a repair's clear is not.
+    #[test]
+    fn a_replaced_record_is_named_with_both_times() {
+        assert_eq!(
+            replaced_record_at(Some(1_798_210_066), 1_798_210_095, false),
+            Some(1_798_210_066)
+        );
+        assert_eq!(replaced_record_at(None, 1_798_210_095, false), None);
+        assert_eq!(
+            replaced_record_at(Some(1_798_210_095), 1_798_210_095, false),
+            None
+        );
+        assert_eq!(
+            replaced_record_at(Some(1_798_210_066), 1_798_210_095, true),
+            None
+        );
+    }
+
+    /// A window found while a record stands removes the ranges an earlier
+    /// run noted in it (the next run then compares the whole device), only
+    /// from that very record, keeping every other line.
+    #[test]
+    fn a_new_window_removes_the_noted_ranges_of_the_standing_record() {
+        let dir = crate::heal_state::test_tmp_dir().join(format!(
+            "twinstor-test-acked-unverified-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let rec = dir.join("acked-while-disconnected");
+        let path = rec.to_str().unwrap();
+        let _ = std::fs::remove_file(&rec);
+        assert!(drop_unverified_from_record(path, 5).is_err(), "no record");
+        let body = acked_record_body(None, 5, "x", None)
+            + "guests=77ae345e-5024-76bb-79fb-6322bf55f65b\n"
+            + "unverified=1798178640:52912448+8,63456648+16\n";
+        std::fs::write(&rec, &body).unwrap();
+        // Another record (another time): left as it is.
+        assert!(!drop_unverified_from_record(path, 6).unwrap());
+        assert!(
+            parse_acked_record(&std::fs::read_to_string(&rec).unwrap())
+                .unverified
+                .is_some()
+        );
+        // This record: the ranges go, everything else stays.
+        assert!(drop_unverified_from_record(path, 5).unwrap());
+        let r = parse_acked_record(&std::fs::read_to_string(&rec).unwrap());
+        assert_eq!(r.unverified, None);
+        assert_eq!(r.at, 5);
+        assert_eq!(r.why.as_deref(), Some("x"));
+        assert_eq!(
+            r.guests,
+            RecordGuests::Known(vec!["77ae345e-5024-76bb-79fb-6322bf55f65b".into()])
+        );
+        assert!(!std::path::Path::new(&format!("{path}.unverified.tmp")).exists());
+        // Nothing left to remove.
+        assert!(!drop_unverified_from_record(path, 5).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The guest list goes into the record only while that very record
@@ -55636,6 +56268,17 @@ poll_interval_ms = 10
         use crate::peer_signal::PeerClaim;
         let (mut sm, drbd) = freeze_node("acked-keep", PeerClaim::Unreachable, false);
         let now = crate::heal_state::unix_now();
+        // The peer says it holds no record and left no keep note: no keep
+        // can explain a resync onto this copy, so nothing waits.
+        let peer = |acked, kept| crate::peer_signal::PeerRecord {
+            acked,
+            at: None,
+            why: None,
+            kept,
+            guests_on_sr: crate::peer_signal::PeerGuests::Count(0),
+        };
+        *sm.acked_peer_seen.lock().unwrap() =
+            Some(peer(crate::peer_signal::PeerAcked::NoRecord, None));
         std::fs::write(
             &sm.acked_record_path,
             acked_record_body(Some(0xF972_7929_49C3_F7FC), now, "x", None),
@@ -55697,7 +56340,55 @@ poll_interval_ms = 10
         });
         sm.check_acked_record().await;
         assert!(std::path::Path::new(&sm.acked_record_path).exists());
+        // The peer still serves its record: the resync onto this copy may be
+        // its --keep-this-copy, whose note comes when that resync ends. The
+        // record waits, and the note then clears it as kept by the peer.
         let _ = std::fs::remove_file(&sm.acked_record_path);
+        sm.check_acked_record().await;
+        std::fs::write(
+            &sm.acked_record_path,
+            acked_record_body(None, now, "x", None),
+        )
+        .unwrap();
+        *sm.acked_peer_seen.lock().unwrap() =
+            Some(peer(crate::peer_signal::PeerAcked::Record, None));
+        drbd.set_status(DrbdStatus {
+            replication: Some(crate::drbd::Replication::SyncTarget),
+            disk: DiskState::Inconsistent,
+            ..online_with_peer()
+        });
+        sm.check_acked_record().await;
+        assert!(
+            std::path::Path::new(&sm.acked_record_path).exists(),
+            "waits for the keep note"
+        );
+        drbd.set_status(online_with_peer());
+        sm.check_acked_record().await;
+        assert!(
+            std::path::Path::new(&sm.acked_record_path).exists(),
+            "the overwrite seen once stands, and still waits"
+        );
+        *sm.acked_peer_seen.lock().unwrap() = Some(peer(
+            crate::peer_signal::PeerAcked::NoRecord,
+            Some((now, crate::peer_signal::KeptOutcome::Resynced)),
+        ));
+        sm.check_acked_record().await;
+        assert!(!std::path::Path::new(&sm.acked_record_path).exists());
+        assert!(sm.acked_overwritten_seen.is_none());
+        // No note within the grace: cleared as resynced from the peer.
+        sm.check_acked_record().await;
+        std::fs::write(
+            &sm.acked_record_path,
+            acked_record_body(None, now, "x", None),
+        )
+        .unwrap();
+        *sm.acked_peer_seen.lock().unwrap() =
+            Some(peer(crate::peer_signal::PeerAcked::Record, None));
+        sm.acked_overwritten_seen = std::time::Instant::now()
+            .checked_sub(ACKED_KEPT_NOTE_GRACE)
+            .map(|t| (now, t));
+        sm.check_acked_record().await;
+        assert!(!std::path::Path::new(&sm.acked_record_path).exists());
         freeze_cleanup(&sm);
     }
 

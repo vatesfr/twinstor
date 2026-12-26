@@ -35,13 +35,14 @@ use clap::Parser;
 
 fn init_logging(
     daemon: bool,
+    default_filter: &str,
     offset: time::UtcOffset,
 ) -> anyhow::Result<Option<tracing_appender::non_blocking::WorkerGuard>> {
     // RUST_LOG, when set, is used as given (e.g. `twinstor=debug`); adding
     // the default on top of it would override any directive for the same
     // target.
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("twinstor=info"));
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_filter));
 
     // Render timestamps in the host's local time so entries line up with the
     // XCP-ng system logs (which use local time). The offset is captured once
@@ -147,6 +148,6 @@ fn main() -> std::process::ExitCode {
 
 async fn run(offset: time::UtcOffset) -> anyhow::Result<()> {
     let cli = cli::Cli::parse();
-    let _guard = init_logging(cli.is_daemon(), offset)?;
+    let _guard = init_logging(cli.is_daemon(), cli.default_log_filter(), offset)?;
     cli.run().await
 }

@@ -187,21 +187,24 @@ pub fn keep_guest_refusal(
     count: PeerGuests,
     on_peer: Option<&[GuestRef]>,
 ) -> Option<(String, String)> {
+    // Shut down only, never moved here: a guest that ran on the peer during
+    // its interval holds that interval's writes in memory, and here it would
+    // run on this copy, which lacks them and which the resync then makes the
+    // only one.
+    let why = "not moved: a moved guest would keep running on blocks that were replaced \
+               under it";
     let shut = |gs: &[GuestRef]| -> String {
         if gs.is_empty() {
             format!(
                 "shut down every guest with a disk on the TwinStor SR that runs on {peer} \
-                 (`xe vm-list resident-on=<{peer}'s host uuid>`)"
+                 (`xe vm-list resident-on=<{peer}'s host uuid>`), {why}"
             )
         } else {
             let cmds: Vec<String> = gs
                 .iter()
                 .map(|g| format!("`xe vm-shutdown uuid={}`", g.uuid))
                 .collect();
-            format!(
-                "shut them down first ({}), or move them to this host",
-                cmds.join(", ")
-            )
+            format!("shut them down first ({}), {why}", cmds.join(", "))
         }
     };
     let listed = on_peer.unwrap_or(&[]);
@@ -397,14 +400,21 @@ pub fn parse_progress(text: &str) -> Progress {
 }
 
 /// What this boot's kernel log says about a verify started after `mark`
-/// (the command's own kernel mark, or else the last "Starting Online Verify"
-/// of the resource).
+/// (the command's own kernel mark; when the log no longer holds it, a long
+/// verify having rotated the ring buffer, the first line stamped at or after
+/// the uptime the run started at).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VerifyLog {
-    /// "Online verify done" logged.
+    /// "Online verify done" logged after the start (and not followed by an
+    /// "aborted").
     pub done: bool,
-    /// "Online verify found N 4k blocks out of sync!" (0 when not logged
-    /// with a done line).
+    /// "Online verify aborted" logged last.
+    pub aborted: bool,
+    /// "Starting Online Verify" logged after the start.
+    pub started: bool,
+    /// "Online verify found N 4k blocks out of sync!", logged right after
+    /// the done line, and only when N > 0 (drbd_sender.c
+    /// `drbd_resync_finished`): 0 with a done line and no such line.
     pub found: u64,
     /// "but N 4k blocks skipped" (blocks with writes in flight).
     pub skipped: u64,
@@ -414,33 +424,49 @@ pub struct VerifyLog {
     pub marked: bool,
 }
 
-/// Read the verify's outcome from the kernel log after `mark`. Pure.
-pub fn read_verify_log(dmesg: &str, resource: &str, mark: &str) -> VerifyLog {
+/// Read the verify's outcome from the kernel log after `mark`, or, when
+/// the log no longer holds the mark, after the first line stamped at or
+/// after `since` (kernel seconds since boot). With neither, nothing counts.
+/// Pure.
+pub fn read_verify_log(dmesg: &str, resource: &str, mark: &str, since: Option<f64>) -> VerifyLog {
     let named = format!("drbd {resource} ");
     let volume = format!("drbd {resource}/");
     let mut v = VerifyLog::default();
-    let start = if !mark.is_empty() && dmesg.contains(mark) {
-        v.marked = true;
-        dmesg.rfind(mark).unwrap_or(0)
-    } else {
-        dmesg
-            .lines()
-            .rfind(|l| l.contains(&volume) && l.contains("Starting Online Verify"))
-            .and_then(|l| dmesg.rfind(l))
-            .unwrap_or(dmesg.len())
+    let lines: Vec<&str> = dmesg.lines().collect();
+    let marked = (!mark.is_empty())
+        .then(|| lines.iter().rposition(|l| l.contains(mark)))
+        .flatten();
+    let start = match (marked, since) {
+        (Some(i), _) => {
+            v.marked = true;
+            i
+        }
+        (None, Some(t)) => lines
+            .iter()
+            .position(|l| crate::drbd::kernel_stamp(l).is_some_and(|s| s >= t))
+            .unwrap_or(lines.len()),
+        (None, None) => lines.len(),
     };
-    for line in dmesg[start..].lines() {
+    for line in &lines[start..] {
         if line.contains(&named) && line.contains("conn( Connected -> ") {
             v.dropped = true;
+        } else if line.contains(&volume) && line.contains("Starting Online Verify") {
+            v.started = true;
         } else if line.contains(&volume) && line.contains("Online verify done") {
             v.done = true;
+            v.aborted = false;
+            v.found = 0;
             v.skipped = line
                 .split(" but ")
                 .nth(1)
                 .and_then(|r| r.split_whitespace().next())
                 .and_then(|n| n.parse().ok())
                 .unwrap_or(0);
+        } else if line.contains(&volume) && line.contains("Online verify aborted") {
+            v.done = false;
+            v.aborted = true;
         } else if line.contains(&volume)
+            && v.done
             && let Some(rest) = line.split("Online verify found ").nth(1)
         {
             v.found = rest
@@ -451,6 +477,40 @@ pub fn read_verify_log(dmesg: &str, resource: &str, mark: &str) -> VerifyLog {
         }
     }
     v
+}
+
+/// What is missing to call a verify run and completed, `None` when nothing:
+/// its start, seen in the DRBD status (`saw_verify`: VerifyS or VerifyT)
+/// or in the kernel log, and its done line after this run's start. A
+/// result (a match, a count, a record cleared) rests only on both. Pure.
+pub fn verify_unconfirmed(v: &VerifyLog, saw_verify: bool) -> Option<String> {
+    if v.aborted {
+        return Some("DRBD logged this verify as aborted".into());
+    }
+    if !v.done {
+        return Some(
+            "the kernel log shows no \"Online verify done\" line after this run's start".into(),
+        );
+    }
+    if !saw_verify && !v.started {
+        return Some(
+            "neither the DRBD status (VerifyS or VerifyT) nor the kernel log (\"Starting Online \
+             Verify\") showed this verify start"
+                .into(),
+        );
+    }
+    None
+}
+
+/// The refusal when a verify cannot be confirmed. Pure.
+pub fn unconfirmed_verify_error(missing: &str) -> CliError {
+    CliError::new(
+        format!(
+            "could not confirm that the online verify completed ({missing}): nothing was \
+             changed, and no record was cleared"
+        ),
+        "run `twinstor verify-and-repair` again",
+    )
 }
 
 /// A range of the device, in 512-byte sectors.
@@ -550,6 +610,26 @@ async fn kernel_log() -> Option<String> {
     crate::cmd::cmd_output_for("dmesg", &[], 10).await.ok()
 }
 
+/// The kernel log, where a conclusion depends on it: a failed or empty read
+/// is an error, never a clean log.
+async fn kernel_log_required(what: &str) -> std::result::Result<String, CliError> {
+    required_log(kernel_log().await, what)
+}
+
+/// `kernel_log_required` on a read already made. Pure.
+pub fn required_log(read: Option<String>, what: &str) -> std::result::Result<String, CliError> {
+    match read {
+        Some(t) if !t.trim().is_empty() => Ok(t),
+        _ => Err(CliError::new(
+            format!(
+                "the kernel log could not be read (dmesg) {what}: nothing can be concluded, \
+                 nothing was changed, and no record was cleared"
+            ),
+            "check that `dmesg` works on this host, then run `twinstor verify-and-repair` again",
+        )),
+    }
+}
+
 /// Wait while `busy` holds, polling every `poll`, printing progress at each
 /// whole percent when `report`; `Err` on a lost link or when nothing moved
 /// for `stall`.
@@ -560,7 +640,8 @@ async fn wait_while(
     poll: Duration,
     report: bool,
     busy: impl Fn(&Progress) -> bool,
-) -> std::result::Result<Progress, CliError> {
+) -> std::result::Result<(Progress, bool), CliError> {
+    let mut seen_busy = false;
     let mut last_done: Option<f64> = None;
     let mut last_shown: Option<u64> = None;
     let mut moved_at = std::time::Instant::now();
@@ -581,8 +662,9 @@ async fn wait_while(
             )));
         }
         if !busy(&p) {
-            return Ok(p);
+            return Ok((p, seen_busy));
         }
+        seen_busy = true;
         if p.done != last_done {
             if let Some(d) = p.done
                 && report
@@ -618,7 +700,10 @@ async fn wait_while(
 /// it near that rate either; why is not proven (the yield engages only when
 /// the backing disk shows more than 64 sectors of other I/O since its last
 /// check, and starved guests may not). A fifth of that rate leaves most of
-/// the disks to the guests; its impact has not been measured yet.
+/// the disks to the guests: measured there with the guests writing, 197 GiB
+/// took 2 h 10 min (about 26 MiB/s, the disks under load did not keep the
+/// cap), the guests' write rate was about 22 % lower, and their small writes
+/// took a median of 33 to 38 ms (worst 2.3 s).
 pub const DEFAULT_RATE_MIB: u64 = 30;
 
 /// Where the command keeps the rates it replaced for the run, so that a
@@ -871,8 +956,8 @@ async fn device_bytes(dev: &std::path::Path) -> Option<u64> {
 /// duration from the device size and the rate that will apply, and its
 /// expected impact on the guests, measured where it was. Uncapped, the real
 /// speed depends on the disks (a verify reads both copies; it sends digests,
-/// not data, so the link matters less): a range from the configured
-/// ceiling to the floor DRBD keeps while yielding to the guests. Pure.
+/// not data, so the link matters less): the duration at the configured
+/// ceiling, stated as the least it takes. Pure.
 pub fn verify_cost_text(bytes: Option<u64>, speed: VerifySpeed, ranges: Option<usize>) -> String {
     if let Some(n) = ranges {
         return format!(
@@ -893,25 +978,35 @@ pub fn verify_cost_text(bytes: Option<u64>, speed: VerifySpeed, ranges: Option<u
                            fate-shared test pool an uncapped verify ran at about 150 MB/s and \
                            raised the guests' write latency from a 6 ms median to 157 to 234 ms \
                            for its whole 23 minutes, with stalls up to 9.6 s in its first \
-                           minute...";
+                           minute. Under heavy guest load an uncapped verify can make DRBD \
+                           drop the link (seen once): the guests pause, the run stops with the \
+                           record kept; run it again...";
+    // Every duration below is a lower bound: a rate DRBD will not exceed
+    // gives the shortest time, and nothing gives the longest one. DRBD's
+    // c-min-rate is no floor (it is where it stops yielding to application
+    // I/O, not a speed the disks are made to sustain): on the arbitrated test
+    // pool, with c-min-rate 625 MiB/s, a 466 GiB verify ran at about 512 MiB/s
+    // and took 15 min 40 s where a range ending at c-min-rate said 13 min.
     match speed {
         VerifySpeed::Capped(cap) => {
             let dur = at(cap).map_or(String::new(), |d| {
-                format!(", about {d} (longer if the disks cannot keep up)")
+                format!(", so at least about {d} (longer when the disks cannot keep up)")
             });
             format!(
                 "comparing {size} with DRBD's online verify (read-only) at most {} MiB/s{dur} \
                  (`--rate <MiB/s>` goes faster; the previous rates are put back afterwards). The \
                  verify reads the whole device on both hosts while the guests run: expect them to \
-                 be slower meanwhile. At this rate the impact has not been measured yet; \
-                 uncapped (about 150 MB/s on the fate-shared test pool) it raised the guests' \
-                 write latency from a 6 ms median to 157 to 234 ms for the whole verify...",
+                 be slower meanwhile. On the fate-shared test pool (1 GbE, SATA SSDs) with the \
+                 guests writing, the default 30 MiB/s took 2 h 10 min for 197 GiB, the guests' \
+                 write rate was about 22 % lower and their small writes took a median of 33 to \
+                 38 ms (worst 2.3 s); uncapped (about 150 MB/s there) their write rate was about \
+                 85 % lower, with stalls of several seconds...",
                 mib(cap)
             )
         }
         VerifySpeed::Configured(r) if r.plan_ahead == 0 && r.resync_k > 0 => {
             let dur = at(r.resync_k).map_or(String::new(), |d| {
-                format!(", about {d} (longer if the disks cannot keep up)")
+                format!(", at least about {d} (longer when the disks cannot keep up)")
             });
             format!(
                 "comparing {size} with DRBD's online verify (read-only) at the configured fixed \
@@ -920,30 +1015,26 @@ pub fn verify_cost_text(bytes: Option<u64>, speed: VerifySpeed, ranges: Option<u
             )
         }
         VerifySpeed::Configured(r) => {
-            let fast = (r.c_max_k > 0).then(|| at(r.c_max_k)).flatten().map(|d| {
-                format!(
-                    "about {d} at the configured ceiling (c-max-rate {} MiB/s)",
-                    mib(r.c_max_k)
-                )
-            });
-            let slow = r
-                .c_min_k
-                .filter(|k| *k > 0 && (r.c_max_k == 0 || *k < r.c_max_k))
-                .and_then(|k| {
-                    at(k).map(|d| {
+            let yields =
+                r.c_min_k
+                    .filter(|k| *k > 0 && *k < r.c_max_k)
+                    .map_or(String::new(), |k| {
                         format!(
-                            "about {d} if the guests keep the disks busy and DRBD slows it down to \
-                             c-min-rate {} MiB/s",
+                            " (DRBD then slows it down towards c-min-rate {} MiB/s)",
                             mib(k)
                         )
-                    })
+                    });
+            let dur = (r.c_max_k > 0)
+                .then(|| at(r.c_max_k))
+                .flatten()
+                .map_or(String::new(), |d| {
+                    format!(
+                        ": at least about {d} at the configured ceiling (c-max-rate {} MiB/s), \
+                         longer when the guests keep the disks busy{yields} and when the disks \
+                         cannot sustain the rate",
+                        mib(r.c_max_k)
+                    )
                 });
-            let dur = match (fast, slow) {
-                (Some(f), Some(s)) => format!(": between {f} and {s}"),
-                (Some(f), None) => format!(": at least {f}"),
-                (None, Some(s)) => format!(": at most {s}"),
-                (None, None) => String::new(),
-            };
             format!(
                 "comparing {size} with DRBD's online verify (read-only) at the configured resync \
                  rates (--rate 0){dur}; the real speed depends on the disks and the link (on the \
@@ -969,13 +1060,74 @@ pub fn duration_text(secs: u64) -> String {
     }
 }
 
-/// Leave the outcome for the daemon's alert, then remove the record.
-fn clear_record(outcome: &str) {
-    let _ = crate::state_machine::write_file_durably(
+/// What became of the record at the end of a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cleared {
+    /// The record the run acted on is removed (or was gone already), and
+    /// the outcome is left for the daemon's alert.
+    Done,
+    /// The record at the path is another one (its time; 0 when unreadable):
+    /// the handler or the daemon recorded a new interval during the run. It
+    /// is left in place.
+    Replaced(u64),
+}
+
+/// Remove the record at `path` only if it is still the one the run acted
+/// on (its time `at`, as `append_to_record` binds its writes), then leave
+/// the outcome at `note` for the daemon's alert. The record is first
+/// renamed aside, which takes whatever file the path names at that instant
+/// in one step; a newer one found there is put back with a hard link, which
+/// never replaces a record written in between.
+pub fn clear_record_at(path: &str, note: &str, at: u64, outcome: &str) -> Cleared {
+    let aside = format!("{path}.clearing");
+    if std::fs::rename(path, &aside).is_ok() {
+        let found = std::fs::read_to_string(&aside)
+            .map(|t| crate::state_machine::parse_acked_record(&t).at)
+            .unwrap_or(0);
+        if found != at {
+            let _ = std::fs::hard_link(&aside, path);
+            let _ = std::fs::remove_file(&aside);
+            return Cleared::Replaced(found);
+        }
+        let _ = std::fs::remove_file(&aside);
+    }
+    let _ = crate::state_machine::write_file_durably(note, &format!("{outcome}\n"));
+    Cleared::Done
+}
+
+/// Clear the record the run acted on (its time `at`), or refuse to call it
+/// done when a new interval was recorded meanwhile: that record stands and
+/// the run exits with an error.
+fn clear_record(node: &str, at: u64, outcome: &str) -> std::result::Result<(), CliError> {
+    match clear_record_at(
+        &crate::state_machine::acked_record_marker(),
         &crate::state_machine::acked_cleared_note(),
-        &format!("{outcome}\n"),
-    );
-    let _ = std::fs::remove_file(crate::state_machine::acked_record_marker());
+        at,
+        outcome,
+    ) {
+        Cleared::Done => Ok(()),
+        Cleared::Replaced(new) => Err(CliError::new(
+            replaced_record_text(node, outcome, new),
+            "run `twinstor verify-and-repair` again: a new record makes it compare the whole \
+             device",
+        )),
+    }
+}
+
+/// The outcome when a new interval was recorded during the run. Pure.
+pub fn replaced_record_text(node: &str, outcome: &str, new_at: u64) -> String {
+    let when = if new_at == 0 {
+        "its time could not be read".to_string()
+    } else {
+        format!(
+            "its record from {}",
+            crate::state_machine::unix_time_text(new_at)
+        )
+    };
+    format!(
+        "{outcome}; but a new interval was recorded on {node} during this run ({when}), so the \
+         record now on {node} is that one, and it was not cleared"
+    )
 }
 
 /// The guests XAPI places on the peer with a disk on the SR (`None`: XAPI
@@ -1038,12 +1190,14 @@ fn keep_statement(node: &str, peer: &str, peer_rec: &PeerRecord) -> String {
         "Both hosts hold a record, and --keep-this-copy keeps the copy on {node}: the online \
          verify marks the blocks that differ, and they are then resynced from {node} to {peer}. \
          What is lost: the writes {peer} acknowledged alone in its interval ({peer_when}), \
-         wherever this copy differs from {peer}'s; the guests that ran on {peer} during that \
-         interval lose up to that interval of writes (a fraction of a second as recorded). The \
-         writes of this host's interval are kept and reach {peer}. {peer} reports no guest \
+         wherever this copy differs from {peer}'s; {}. The writes of this host's interval are \
+         kept and reach {peer}. {peer} reports no guest \
          with a disk on the TwinStor SR running there, which this requires: a resync onto its \
          copy must not change blocks under a running guest. The check is made again right \
-         before the resync."
+         before the resync. Guests that ran on {peer} during its interval must be halted \
+         before this, not moved to {node}: a guest moved here keeps running on blocks this \
+         command replaces, and this command cannot detect it.",
+        crate::state_machine::interval_loss_consequence(peer)
     )
 }
 
@@ -1130,6 +1284,10 @@ async fn verify_once(
         res,
         &range.map_or("start".to_string(), |r| format!("range {}", r.token())),
     );
+    // The kernel stamp floor for this verify's lines, when a long verify has
+    // rotated the mark out of the ring buffer (a second of margin for the
+    // printk clock's drift from /proc/uptime).
+    let since = crate::state_machine::uptime_secs().map(|u| u - 1.0);
     let running = range.is_none()
         && progress(res)
             .await
@@ -1163,14 +1321,20 @@ async fn verify_once(
         (Duration::from_secs(2), Duration::from_secs(2))
     };
     tokio::time::sleep(pause).await;
-    wait_while(res, "verify", stall, poll, range.is_none(), |p| {
+    let (_, seen) = wait_while(res, "verify", stall, poll, range.is_none(), |p| {
         p.replication.starts_with("Verify")
     })
     .await?;
-    let klog = kernel_log().await.unwrap_or_default();
-    let v = read_verify_log(&klog, res, &mark);
+    // Read right at the end of the verify, while its done line is the
+    // newest in the ring buffer: the evidence does not depend on the mark
+    // surviving a long run.
+    let klog = kernel_log_required("after the verify").await?;
+    let v = read_verify_log(&klog, res, &mark, since);
     if v.dropped {
         return Err(interrupted("the link dropped during the verify"));
+    }
+    if let Some(missing) = verify_unconfirmed(&v, running || seen) {
+        return Err(unconfirmed_verify_error(&missing));
     }
     Ok((v.clone(), read_skipped_ranges(&klog, res, &mark)))
 }
@@ -1328,6 +1492,29 @@ pub fn parse_unverified(v: &str) -> Option<(u64, Vec<Range>)> {
     (!ranges.is_empty()).then_some((at.parse().ok()?, ranges))
 }
 
+/// Whether the `unverified=` ranges noted at `noted_at` (unix seconds) may
+/// still stand for the whole record: this boot's kernel log reaches back to
+/// that time (`boot`: the boot's wall-clock time, from
+/// `kernel_wall_clock`) and shows no loss of `resource`'s Connected link
+/// since. Any such loss may have opened a new window, whose blocks the
+/// ranges do not cover; a log that does not reach back cannot tell. Pure.
+pub fn ranges_still_cover(dmesg: &str, resource: &str, noted_at: u64, boot: Option<f64>) -> bool {
+    let Some(boot) = boot else {
+        return false;
+    };
+    let since = noted_at as f64 - boot;
+    let first = dmesg.lines().find_map(crate::drbd::kernel_stamp);
+    if since < 0.0 || first.is_none_or(|t| t > since) {
+        return false;
+    }
+    let named = format!("drbd {resource} ");
+    !dmesg.lines().any(|l| {
+        l.contains(&named)
+            && l.contains("conn( Connected -> ")
+            && crate::drbd::kernel_stamp(l).is_none_or(|t| t >= since)
+    })
+}
+
 pub async fn run(config: &Config, mode: Mode, stall_minutes: u64) -> Result<()> {
     // A cap left by a run that did not put the rates back: undone first.
     if restore_stale_rate_override().await == Some(true) {
@@ -1415,13 +1602,31 @@ async fn run_inner(
     let peer_at = peer_rec.at;
     // Only the ranges an earlier run of this plan could not compare, unless
     // --full: the rest was compared after the record's interval.
-    let ranges_only = match (&plan, &record) {
-        (Plan::Repair | Plan::KeepThisCopy, Some(r)) if !mode.full => r
-            .unverified
-            .as_deref()
-            .and_then(parse_unverified)
-            .map(|(_, ranges)| ranges),
+    let noted = match (&plan, &record) {
+        (Plan::Repair | Plan::KeepThisCopy, Some(r)) if !mode.full => {
+            r.unverified.as_deref().and_then(parse_unverified)
+        }
         _ => None,
+    };
+    // The ranges stand for the record only while nothing can have happened
+    // since they were noted: a new window then needs the whole device.
+    let ranges_only = match noted {
+        Some((at, ranges)) => {
+            let klog = kernel_log().await.unwrap_or_default();
+            if ranges_still_cover(&klog, &res, at, crate::state_machine::kernel_wall_clock()) {
+                Some(ranges)
+            } else {
+                say(&format!(
+                    "the record names the blocks an earlier run could not compare (noted at {}), \
+                     but this host's kernel log does not show the replication link held since \
+                     then (it dropped, or the log does not reach back that far): comparing the \
+                     whole device.",
+                    crate::state_machine::unix_time_text(at)
+                ));
+                None
+            }
+        }
+        None => None,
     };
     match (&plan, &record) {
         (Plan::Repair, Some(r)) => {
@@ -1449,8 +1654,11 @@ async fn run_inner(
     })?;
     let node_id = node_id.to_string();
 
-    // The kernel mark bounds every later read of the log to this run.
+    // The kernel mark bounds every later read of the log to this run; its
+    // uptime does when a long verify has rotated the mark out of the ring
+    // buffer.
     let mark = kernel_mark(&res, "start");
+    let run_since = crate::state_machine::uptime_secs().map(|u| u - 1.0);
     let rates = read_rates(&res).await;
     say(&verify_cost_text(
         device_bytes(&config.storage.drbd_device).await,
@@ -1487,7 +1695,7 @@ async fn run_inner(
                      resynced",
                     crate::state_machine::acked_record_when(r)
                 );
-                clear_record(&outcome);
+                clear_record(node, r.at, &outcome)?;
                 say(&format!("{outcome}."));
             }
             (Plan::KeepThisCopy, Some(r)) => {
@@ -1500,7 +1708,7 @@ async fn run_inner(
                     crate::state_machine::acked_record_when(r)
                 );
                 write_kept_note(peer_at, KeptOutcome::Match);
-                clear_record(&outcome);
+                clear_record(node, r.at, &outcome)?;
                 say(&format!("{outcome}."));
                 wait_for_peer_clear(config, peer, peer_at).await;
             }
@@ -1591,7 +1799,14 @@ async fn run_inner(
         }
         _ => {}
     }
-    if read_verify_log(&kernel_log().await.unwrap_or_default(), &res, &mark).dropped {
+    if read_verify_log(
+        &kernel_log_required("before the resync").await?,
+        &res,
+        &mark,
+        run_since,
+    )
+    .dropped
+    {
         return Err(interrupted("the link dropped after the verify").into());
     }
     say(&format!(
@@ -1616,11 +1831,18 @@ async fn run_inner(
         ))
     })?;
     tokio::time::sleep(Duration::from_secs(2)).await;
-    let done = wait_while(&res, "resync", stall, Duration::from_secs(2), true, |p| {
+    let (done, _) = wait_while(&res, "resync", stall, Duration::from_secs(2), true, |p| {
         p.replication != "Established" || p.peer_disk != "UpToDate"
     })
     .await?;
-    if read_verify_log(&kernel_log().await.unwrap_or_default(), &res, &mark).dropped {
+    if read_verify_log(
+        &kernel_log_required("after the resync").await?,
+        &res,
+        &mark,
+        run_since,
+    )
+    .dropped
+    {
         return Err(interrupted("the link dropped during the resync").into());
     }
     if done.out_of_sync_kib.unwrap_or(0) > 0 {
@@ -1643,35 +1865,68 @@ async fn run_inner(
         .as_ref()
         .map(crate::state_machine::acked_record_when)
         .unwrap_or_default();
+    let record_at = record.as_ref().map_or(0, |r| r.at);
     if plan == Plan::KeepThisCopy {
         let peer_when = crate::state_machine::peer_record_when(&peer_rec)
             .unwrap_or_else(|| "a time it did not report".to_string());
-        let outcome = format!(
-            "twinstor verify-and-repair --keep-this-copy on {node}: {blocks} blocks differed and \
-             were resynced from {node} to {peer}{previous}{rechecked}, keeping this copy (the \
-             writes of this host's interval at {when} are on both copies now; {peer}'s writes of \
-             its interval at {peer_when} were replaced where the copies differed); the record is \
-             cleared"
-        );
+        let outcome =
+            kept_outcome_text(node, peer, blocks, &when, &peer_when, &previous, &rechecked);
         // The note first: a beacon read that sees this record gone also
         // sees why.
         write_kept_note(peer_at, KeptOutcome::Resynced);
-        clear_record(&outcome);
+        clear_record(node, record_at, &outcome)?;
         say(&format!("{outcome}."));
         wait_for_peer_clear(config, peer, peer_at).await;
         return Ok(());
     }
-    let outcome = format!(
-        "twinstor verify-and-repair on {node}: {blocks} blocks differed and were resynced from \
-         {node} to {peer}{previous}{rechecked} (the writes of the interval at {when}); the \
-         record is cleared"
-    );
-    clear_record(&outcome);
+    let outcome = resynced_outcome_text(node, peer, blocks, &when, &previous, &rechecked);
+    clear_record(node, record_at, &outcome)?;
     say(&format!(
         "{outcome}. Running `twinstor verify-and-repair --verify-only` again should find 0 \
          blocks."
     ));
     Ok(())
+}
+
+/// The outcome of a one-record repair that resynced blocks. The interval
+/// whose writes the resync carried belongs to the resync, so it comes right
+/// after it, before the clauses about this run's ranges and the skipped
+/// blocks compared again. Pure.
+pub fn resynced_outcome_text(
+    node: &str,
+    peer: &str,
+    blocks: u64,
+    when: &str,
+    previous: &str,
+    rechecked: &str,
+) -> String {
+    format!(
+        "twinstor verify-and-repair on {node}: {blocks} blocks differed and were resynced from \
+         {node} to {peer} (the writes of the interval at {when}){previous}{rechecked}; the \
+         record is cleared"
+    )
+}
+
+/// The outcome of a `--keep-this-copy` run that resynced blocks: what was
+/// kept and what was replaced comes right after the resync, as in
+/// [`resynced_outcome_text`]. Pure.
+pub fn kept_outcome_text(
+    node: &str,
+    peer: &str,
+    blocks: u64,
+    when: &str,
+    peer_when: &str,
+    previous: &str,
+    rechecked: &str,
+) -> String {
+    format!(
+        "twinstor verify-and-repair --keep-this-copy on {node}: {blocks} blocks differed and \
+         were resynced from {node} to {peer}, keeping this copy (the writes of this host's \
+         interval at {when} are on both copies now; {peer}'s writes of its interval at \
+         {peer_when} were replaced where the copies differed){previous}{rechecked}; the record \
+         is cleared; {}",
+        crate::state_machine::interval_loss_consequence(peer)
+    )
 }
 
 /// Leave the `--keep-this-copy` note the beacon serves to the peer, bound
@@ -1838,9 +2093,16 @@ mod tests {
             next.contains("`xe vm-shutdown uuid=0d831cf3-e80a-a83c-94c1-43fb8958a0af`"),
             "{next}"
         );
+        // Shut down only: moving the guest here is no way out.
+        assert!(!next.contains("move them to this host"), "{next}");
+        assert!(
+            next.contains("a moved guest would keep running on blocks that were replaced"),
+            "{next}"
+        );
         let (what, next) = keep_guest_refusal("demo-2", PeerGuests::Count(2), None).unwrap();
         assert!(what.contains("2 guests"), "{what}");
         assert!(next.contains("shut down every guest"), "{next}");
+        assert!(next.contains("not moved"), "{next}");
         // The count is 0 but XAPI places one there: refused too.
         let (what, _) = keep_guest_refusal(
             "demo-2",
@@ -1952,14 +2214,28 @@ mod tests {
             "{t}"
         );
         assert!(
-            t.contains("the guests that ran on demo-2 during that interval lose up to that interval of writes"),
+            t.contains(
+                "the guests that ran on demo-2 during its interval lose that interval's writes \
+                 only, while their later writes stay"
+            ),
             "{t}"
         );
+        assert!(t.contains("run a filesystem check"), "{t}");
         assert!(
             t.contains("checked again right before the resync")
                 || t.contains("made again right before the resync"),
             "{t}"
         );
+        // No check sees a guest of the peer's interval moved here: the
+        // statement says so before the prompt.
+        assert!(
+            t.contains(
+                "Guests that ran on demo-2 during its interval must be halted before this, not \
+                 moved to demo-1"
+            ),
+            "{t}"
+        );
+        assert!(t.contains("this command cannot detect it"), "{t}");
         let mut no_time = peer(PeerAcked::Record);
         no_time.at = None;
         let t = keep_statement("demo-1", "demo-2", &no_time);
@@ -2037,26 +2313,63 @@ mod tests {
         let capped = verify_speed(Some(rig), DEFAULT_RATE_MIB);
         assert_eq!(capped, VerifySpeed::Capped(30_720));
         let t = verify_cost_text(Some(gib197), capped, None);
-        assert!(t.contains("at most 30 MiB/s, about 1 h 53 min"), "{t}");
+        // A lower bound: the fate-shared pool took 2 h 10 min at this cap.
+        assert!(
+            t.contains("at most 30 MiB/s, so at least about 1 h 53 min"),
+            "{t}"
+        );
         assert!(t.contains("197 GiB"), "{t}");
-        assert!(t.contains("has not been measured yet"), "{t}");
-        assert!(t.contains("157 to 234 ms"), "{t}");
+        assert!(!t.contains("not been measured"), "{t}");
+        assert!(t.contains("2 h 10 min for 197 GiB"), "{t}");
+        assert!(t.contains("about 22 % lower"), "{t}");
+        assert!(t.contains("33 to 38 ms (worst 2.3 s)"), "{t}");
+        assert!(t.contains("about 85 % lower"), "{t}");
         assert!(t.contains("--rate"), "{t}");
-        // Uncapped: a range from the device size and the configured rates,
-        // not the fate-shared pool's speed (the arbitrated pool's 466 GiB
-        // took 15.6 min, not the 56 the old text announced).
+        // Uncapped: the least it takes at the configured ceiling, and no
+        // upper bound from c-min-rate.
         let fast = verify_cost_text(Some(gib197), verify_speed(Some(rig), 0), None);
         assert!(
             fast.contains(
-                "between about 5 min at the configured ceiling (c-max-rate 800 MiB/s) and about \
-                 55 min if the guests keep the disks busy and DRBD slows it down to c-min-rate 62 \
-                 MiB/s"
+                "at least about 5 min at the configured ceiling (c-max-rate 800 MiB/s), longer \
+                 when the guests keep the disks busy (DRBD then slows it down towards c-min-rate \
+                 62 MiB/s) and when the disks cannot sustain the rate"
             ),
             "{fast}"
         );
+        assert!(!fast.contains("between"), "{fast}");
         assert!(fast.contains("depends on the disks and the link"), "{fast}");
+        // The arbitrated pool's settings (c-min-rate 625 MiB/s, 466 GiB): the
+        // text quoted 10 to 13 min, the verify took 15 min 40 s. Only the
+        // lower bound is stated now, and it is under the real duration.
+        let arb = VerifyRates {
+            c_min_k: Some(640_000),
+            ..rig
+        };
+        let gib466 = 466 * (1u64 << 30);
+        let a = verify_cost_text(Some(gib466), verify_speed(Some(arb), 0), None);
+        assert!(a.contains("at least about 10 min"), "{a}");
+        assert!(a.contains("towards c-min-rate 625 MiB/s"), "{a}");
+        assert!(!a.contains("13 min"), "{a}");
+        // A c-min-rate at or above the ceiling names no slow-down.
+        let flat = VerifyRates {
+            c_min_k: Some(819_200),
+            ..rig
+        };
+        let fl = verify_cost_text(Some(gib197), verify_speed(Some(flat), 0), None);
+        assert!(fl.contains("at least about 5 min"), "{fl}");
+        assert!(!fl.contains("c-min-rate"), "{fl}");
         assert!(!fast.contains("about 24 min at 150 MB/s"), "{fast}");
         assert!(fast.contains("9.6 s"), "{fast}");
+        // A link drop under load was seen once with --rate 0: said, with
+        // what follows (the record kept, run it again); not at the cap.
+        assert!(
+            fast.contains(
+                "an uncapped verify can make DRBD drop the link (seen once): the guests pause, \
+                 the run stops with the record kept; run it again"
+            ),
+            "{fast}"
+        );
+        assert!(!t.contains("drop the link"), "{t}");
         // A fixed rate, a ceiling already below the cap, unread rates.
         let fixed = VerifyRates {
             plan_ahead: 0,
@@ -2065,7 +2378,7 @@ mod tests {
         };
         let f = verify_cost_text(Some(gib197), verify_speed(Some(fixed), 0), None);
         assert!(
-            f.contains("resync-rate 100 MiB/s, c-plan-ahead 0), about 34 min"),
+            f.contains("resync-rate 100 MiB/s, c-plan-ahead 0), at least about 34 min"),
             "{f}"
         );
         let low = VerifyRates {
@@ -2090,6 +2403,81 @@ mod tests {
         assert_eq!(duration_text(59), "1 min");
         assert_eq!(duration_text(3600), "1 h 00 min");
         assert_eq!(duration_text(6730), "1 h 53 min");
+    }
+
+    /// The end of a run removes only the record it acted on: a new interval
+    /// recorded during the run (the handler renamed a new record into place)
+    /// stays, nothing is left for the daemon's "cleared" alert, and the text
+    /// says what happened. A record gone already counts as cleared.
+    #[test]
+    fn the_end_of_a_run_removes_only_the_record_it_acted_on() {
+        let dir = crate::heal_state::test_tmp_dir()
+            .join(format!("twinstor-test-clear-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let rec = dir.join("acked-while-disconnected");
+        let note = dir.join("acked-cleared");
+        let (path, notep) = (rec.to_str().unwrap(), note.to_str().unwrap());
+        let body = |at| crate::state_machine::acked_record_body(None, at, "x", None);
+        // The same record: removed, outcome noted.
+        std::fs::write(&rec, body(1_798_175_791)).unwrap();
+        assert_eq!(
+            clear_record_at(path, notep, 1_798_175_791, "done"),
+            Cleared::Done
+        );
+        assert!(!rec.exists());
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "done\n");
+        let _ = std::fs::remove_file(&note);
+        // A newer record: left in place, whole, and no outcome noted.
+        std::fs::write(&rec, body(1_798_175_820)).unwrap();
+        assert_eq!(
+            clear_record_at(path, notep, 1_798_175_791, "done"),
+            Cleared::Replaced(1_798_175_820)
+        );
+        assert_eq!(std::fs::read_to_string(&rec).unwrap(), body(1_798_175_820));
+        assert!(!note.exists());
+        assert!(!dir.join("acked-while-disconnected.clearing").exists());
+        // Gone already: nothing to protect.
+        std::fs::remove_file(&rec).unwrap();
+        assert_eq!(
+            clear_record_at(path, notep, 1_798_175_791, "done"),
+            Cleared::Done
+        );
+        let t = replaced_record_text("demo-1", "the record is cleared", 1_798_175_820);
+        assert!(
+            t.contains(
+                "a new interval was recorded on demo-1 during this run (its record from \
+                 2026-12-25 05:17:00 UTC)"
+            ),
+            "{t}"
+        );
+        assert!(t.ends_with("and it was not cleared"), "{t}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The noted ranges stand only while this boot's kernel log reaches
+    /// back to when they were noted and shows no loss of the link since;
+    /// otherwise the run compares the whole device.
+    #[test]
+    fn the_noted_ranges_stand_only_while_the_link_held_since() {
+        let res = "twinstor-data";
+        let boot = Some(1_798_170_000.0);
+        let log = "[    1.000000] Linux version\n\
+                   [  500.000000] drbd twinstor-data demo-2: conn( Connected -> NetworkFailure )\n\
+                   [  900.000000] drbd twinstor-data/0 drbd0 demo-2: Online verify done\n";
+        // Noted at boot+600: the drop at +500 is before, nothing after.
+        assert!(ranges_still_cover(log, res, 1_798_170_600, boot));
+        // Noted at boot+400: the drop at +500 came after.
+        assert!(!ranges_still_cover(log, res, 1_798_170_400, boot));
+        // Another resource's drop does not count.
+        let other = log.replace("twinstor-data demo-2", "twinstor-other demo-2");
+        assert!(ranges_still_cover(&other, res, 1_798_170_400, boot));
+        // Noted before this boot, a log that does not reach back, or no boot
+        // time: the whole device.
+        assert!(!ranges_still_cover(log, res, 1_798_169_000, boot));
+        let rotated = "[  700.000000] something\n";
+        assert!(!ranges_still_cover(rotated, res, 1_798_170_600, boot));
+        assert!(!ranges_still_cover(log, res, 1_798_170_600, None));
+        assert!(!ranges_still_cover("", res, 1_798_170_600, boot));
     }
 
     /// The skipped ranges come from this run's kernel log only (the rig's
@@ -2215,24 +2603,98 @@ mod tests {
              [ 900.0] drbd twinstor-data/0 drbd0 demo-2: Online verify done but 3 4k blocks skipped (total 880 sec; paused 0 sec; 160000 K/sec)\n\
              [ 900.0] drbd twinstor-data/0 drbd0 demo-2: Online verify found 681 4k blocks out of sync!\n"
         );
-        let v = read_verify_log(&log, "twinstor-data", mark);
-        assert!(v.marked && v.done && !v.dropped, "{v:?}");
+        let v = read_verify_log(&log, "twinstor-data", mark, None);
+        assert!(v.marked && v.done && v.started && !v.dropped, "{v:?}");
+        assert_eq!(verify_unconfirmed(&v, false), None);
         assert_eq!((v.found, v.skipped), (681, 3));
         // A drop after the mark: the run concludes nothing.
         let dropped = format!(
             "{log}[ 901.0] drbd twinstor-data demo-2: conn( Connected -> NetworkFailure )\n"
         );
-        assert!(read_verify_log(&dropped, "twinstor-data", mark).dropped);
-        // No mark (the kernel log could not be written): from the last
-        // verify start.
-        let v = read_verify_log(&log, "twinstor-data", "");
+        assert!(read_verify_log(&dropped, "twinstor-data", mark, None).dropped);
+        // No mark (not written, or rotated out by a long verify): from the
+        // run's start stamp; with neither, nothing counts.
+        let v = read_verify_log(&log, "twinstor-data", "", Some(19.0));
         assert!(!v.marked && v.done && !v.dropped && v.found == 681);
+        let v = read_verify_log(&log, "twinstor-data", "", None);
+        assert!(!v.done && v.found == 0, "{v:?}");
         // A clean verify.
         let clean = format!(
             "[  20.0] {mark}\n[ 900.0] drbd twinstor-data/0 drbd0 demo-2: Online verify done (total 880 sec; paused 0 sec; 160000 K/sec)\n"
         );
-        let v = read_verify_log(&clean, "twinstor-data", mark);
+        let v = read_verify_log(&clean, "twinstor-data", mark, None);
         assert_eq!((v.done, v.found, v.skipped), (true, 0, 0));
+        // Its start was seen in the status only: confirmed.
+        assert_eq!(verify_unconfirmed(&v, true), None);
+        assert!(verify_unconfirmed(&v, false).is_some());
+    }
+
+    /// A result rests only on positive evidence that this verify ran and
+    /// completed: a faked verify (no state change, no kernel lines), a done
+    /// line only before this run's mark or stamp, or an aborted verify is an
+    /// error, never "0 blocks differ"; and a missing "found" line reads as 0
+    /// only after a done line.
+    #[test]
+    fn a_verify_counts_only_with_its_start_and_its_done_line() {
+        let res = "twinstor-data";
+        let mark = "twinstor verify-and-repair twinstor-data 4242 start";
+        let done = "drbd twinstor-data/0 drbd0 demo-2: Online verify done (total 880 sec; \
+                    paused 0 sec; 160000 K/sec)";
+        let start = "drbd twinstor-data/0 drbd0 demo-2: Starting Online Verify from sector 0";
+        // A no-op verify: the mark and nothing else.
+        let noop = format!("[  20.0] {mark}\n");
+        let v = read_verify_log(&noop, res, mark, Some(19.0));
+        let missing = verify_unconfirmed(&v, false).expect("unconfirmed");
+        assert!(missing.contains("no \"Online verify done\""), "{missing}");
+        assert!(
+            verify_unconfirmed(&v, true).is_some(),
+            "done is required too"
+        );
+        let e = unconfirmed_verify_error(&missing);
+        let text = format!("{e} {e:?}");
+        assert!(
+            text.contains("could not confirm that the online verify completed"),
+            "{text}"
+        );
+        assert!(text.contains("no record was cleared"), "{text}");
+        assert!(
+            text.contains("run `twinstor verify-and-repair` again"),
+            "{text}"
+        );
+        // A done line from an earlier verify, before this run's mark.
+        let earlier = format!("[  10.0] {start}\n[  15.0] {done}\n[  20.0] {mark}\n");
+        let v = read_verify_log(&earlier, res, mark, Some(19.0));
+        assert!(verify_unconfirmed(&v, true).is_some(), "{v:?}");
+        // The mark rotated out: the stamp bounds it the same way.
+        let rotated = format!("[  10.0] {start}\n[  15.0] {done}\n");
+        let v = read_verify_log(&rotated, res, mark, Some(19.0));
+        assert!(!v.marked && verify_unconfirmed(&v, true).is_some(), "{v:?}");
+        let rotated_ok = format!("[ 7000.0] {done}\n");
+        let v = read_verify_log(&rotated_ok, res, mark, Some(19.0));
+        assert_eq!(verify_unconfirmed(&v, true), None, "{v:?}");
+        // Aborted after its start.
+        let aborted = format!(
+            "[  20.0] {mark}\n[  20.1] {start}\n[  30.0] drbd twinstor-data/0 drbd0 demo-2: \
+             Online verify aborted (total 10 sec; paused 0 sec; 1 K/sec)\n"
+        );
+        let v = read_verify_log(&aborted, res, mark, Some(19.0));
+        assert!(verify_unconfirmed(&v, true).unwrap().contains("aborted"));
+        // A kernel log that cannot be read is an error, never a clean log.
+        for read in [None, Some(String::new()), Some("  \n".to_string())] {
+            let e = required_log(read, "after the verify").expect_err("an error");
+            let text = format!("{e} {e:?}");
+            assert!(text.contains("the kernel log could not be read"), "{text}");
+            assert!(text.contains("no record was cleared"), "{text}");
+        }
+        assert!(required_log(Some(noop.clone()), "x").is_ok());
+        // A "found" line with no done line before it does not count.
+        let stray = format!(
+            "[  20.0] {mark}\n[  20.1] drbd twinstor-data/0 drbd0 demo-2: Online verify found 5 4k \
+             blocks out of sync!\n"
+        );
+        let v = read_verify_log(&stray, res, mark, Some(19.0));
+        assert_eq!((v.done, v.found), (false, 0));
+        assert!(verify_unconfirmed(&v, true).is_some());
     }
 
     /// The rig's RACE8a run: the whole-device verify marked 68 blocks, and
@@ -2249,19 +2711,19 @@ mod tests {
             )
         };
         let mut c = Compared::default();
-        c.took(&read_verify_log(&line(68), "twinstor-data", "MARK"));
+        c.took(&read_verify_log(&line(68), "twinstor-data", "MARK", None));
         for _ in 0..25 {
-            c.took(&read_verify_log(&line(68), "twinstor-data", "MARK"));
+            c.took(&read_verify_log(&line(68), "twinstor-data", "MARK", None));
         }
         assert_eq!(c.found, 68);
         // A ranged pass that marks blocks of its own raises the weight by
         // exactly those.
-        c.took(&read_verify_log(&line(70), "twinstor-data", "MARK"));
+        c.took(&read_verify_log(&line(70), "twinstor-data", "MARK", None));
         assert_eq!(c.found, 70);
         // A ranged pass with nothing out of sync prints no "found" line.
         let clean = "[  20.0] MARK\n[ 30.0] drbd twinstor-data/0 drbd0 xcp-ng-demo-2: Online \
                      verify done (total 1 sec; paused 0 sec; 4 K/sec)\n";
-        c.took(&read_verify_log(clean, "twinstor-data", "MARK"));
+        c.took(&read_verify_log(clean, "twinstor-data", "MARK", None));
         assert_eq!(c.found, 70);
     }
 
@@ -2285,5 +2747,48 @@ mod tests {
             "; the 28 blocks the first pass skipped (a guest was writing them) were compared \
              again"
         );
+        // The interval belongs to the resync, not to the blocks compared
+        // again (the rc.9 fate-shared run's line).
+        let when = "about 2026-12-25 11:52:03 UTC";
+        let line = resynced_outcome_text(
+            "demo-1",
+            "demo-2",
+            126,
+            when,
+            "",
+            &recheck_clause(18, false),
+        );
+        assert_eq!(
+            line,
+            "twinstor verify-and-repair on demo-1: 126 blocks differed and were resynced from \
+             demo-1 to demo-2 (the writes of the interval at about 2026-12-25 11:52:03 UTC); the \
+             18 blocks the first pass skipped (a guest was writing them) were compared again; \
+             the record is cleared"
+        );
+        let kept = kept_outcome_text(
+            "demo-1",
+            "demo-2",
+            126,
+            when,
+            "about 2026-12-25 11:52:04 UTC",
+            "",
+            &recheck_clause(18, false),
+        );
+        assert!(
+            kept.contains(
+                "resynced from demo-1 to demo-2, keeping this copy (the writes of this host's \
+                 interval"
+            ),
+            "{kept}"
+        );
+        assert!(
+            kept.contains(
+                "where the copies differed); the 18 blocks the first pass skipped (a guest was \
+                 writing them) were compared again; the record is cleared; the guests that ran \
+                 on demo-2 during its interval lose"
+            ),
+            "{kept}"
+        );
+        assert!(kept.contains("run a filesystem check"), "{kept}");
     }
 }

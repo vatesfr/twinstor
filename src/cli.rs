@@ -175,7 +175,8 @@ enum Command {
         verify_only: bool,
         /// Both hosts hold a record: keep this host's copy. The writes the
         /// other host acknowledged alone in its interval are given up where
-        /// the copies differ. Refused unless the other host runs no guest
+        /// the copies differ, and its later writes stay, so the guests that
+        /// ran there then need a filesystem check before use. Refused unless the other host runs no guest
         /// with a disk on the TwinStor SR (checked before the verify and
         /// again right before the resync); asks for a typed confirmation.
         #[arg(long, default_value_t = false)]
@@ -192,8 +193,9 @@ enum Command {
         /// Cap the verify at this many MiB/s (0: no cap, the configured
         /// resync rates). An uncapped verify ran at about 150 MB/s on a test
         /// pool and slowed the guests' writes from a 6 ms median latency to
-        /// about 200 ms for its whole duration; the cap is put back
-        /// afterwards.
+        /// about 200 ms for its whole duration; at the default 30 MiB/s it
+        /// took 2 h 10 min for 197 GiB there, with the guests' write rate
+        /// about 22 % lower. The cap is put back afterwards.
         #[arg(long = "rate", default_value_t = crate::repair::DEFAULT_RATE_MIB)]
         rate: u64,
         /// Compare the whole device, even when the record names the only
@@ -476,6 +478,19 @@ pub fn print_overview() {
 impl Cli {
     pub fn is_daemon(&self) -> bool {
         matches!(self.command, Command::Daemon)
+    }
+
+    /// The log filter when RUST_LOG is not set. `verify-and-repair` prints
+    /// its own progress and outcome on stdout, and the info lines of what it
+    /// runs (each DRBD state change is logged at info for the daemon's file,
+    /// see `cmd::run_cmd_unbounded`) reached the operator's terminal on
+    /// stderr between them: it shows warnings and errors only. RUST_LOG still
+    /// overrides, e.g. `RUST_LOG=twinstor=info`.
+    pub fn default_log_filter(&self) -> &'static str {
+        match self.command {
+            Command::VerifyAndRepair { .. } => "twinstor=warn",
+            _ => "twinstor=info",
+        }
     }
 
     pub async fn run(self) -> Result<()> {
@@ -4674,6 +4689,32 @@ fn status_fresh(text: &str, max_age_secs: u64) -> Option<()> {
 }
 #[cfg(test)]
 mod tests {
+
+    /// `verify-and-repair` shows no info log lines (its own output says what
+    /// it does); the daemon and the other commands keep the info level.
+    #[test]
+    fn verify_and_repair_logs_warnings_only() {
+        use clap::Parser;
+        let filter = |args: &[&str]| {
+            super::Cli::try_parse_from(args)
+                .expect("parses")
+                .default_log_filter()
+        };
+        assert_eq!(filter(&["twinstor", "verify-and-repair"]), "twinstor=warn");
+        assert_eq!(
+            filter(&[
+                "twinstor",
+                "verify-and-repair",
+                "--verify-only",
+                "--rate",
+                "0"
+            ]),
+            "twinstor=warn"
+        );
+        assert_eq!(filter(&["twinstor", "daemon"]), "twinstor=info");
+        assert_eq!(filter(&["twinstor", "status"]), "twinstor=info");
+        assert_eq!(filter(&["twinstor", "reboot-drain"]), "twinstor=info");
+    }
 
     /// The status block per shape: with a record on both hosts only the
     /// two-record text, never the one-record advice before it; with the
