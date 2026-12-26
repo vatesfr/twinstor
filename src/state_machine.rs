@@ -2765,6 +2765,117 @@ fn own_liveset_peer_membership(ls: Option<PeerLiveset>) -> Option<bool> {
     ls.filter(|l| l.local_online).map(|l| l.peer_live)
 }
 
+/// What this host's pool HA daemon (xhad) says about its heartbeat with the
+/// peer, from `calldaemon query_liveset`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PeerHeartbeat {
+    /// How long ago this host's xhad last received the peer's heartbeat (ms).
+    hb_age_ms: i64,
+    /// How long ago the peer last wrote its section of the statefile (ms).
+    sf_age_ms: i64,
+    /// The peer's own heartbeat list, as it published it in the statefile,
+    /// holds this host: the peer hears this host too.
+    peer_lists_me: bool,
+    /// xhad's heartbeat timeout (ms), after which it starts its fault handler.
+    t1_ms: i64,
+}
+
+/// Parse `calldaemon query_liveset` XML into the heartbeat view of the one
+/// peer. `None` when the local daemon is not Online, the local id, the
+/// timeout or the peer's raw data is missing, or more than one other host is
+/// listed.
+fn parse_peer_heartbeat(xml: &str) -> Option<PeerHeartbeat> {
+    let head = xml.split("<host>").next().unwrap_or("");
+    if xml_tag(head, "status") != Some("Online") {
+        return None;
+    }
+    let lh_start = xml.find("<localhost>")? + "<localhost>".len();
+    let lh_end = xml[lh_start..].find("</localhost>")? + lh_start;
+    let local_id = xml_tag(&xml[lh_start..lh_end], "HostID")?;
+    let timeout_start = xml.find("<timeout>")?;
+    let t1_ms: i64 = xml_tag(&xml[timeout_start..], "T1")?.parse().ok()?;
+    let mut peer: Option<PeerHeartbeat> = None;
+    for block in xml.split("<host_raw_data>").skip(1) {
+        let block = block.split("</host_raw_data>").next().unwrap_or("");
+        let Some(id) = xml_tag(block, "HostID") else {
+            continue;
+        };
+        if id == local_id {
+            continue;
+        }
+        if peer.is_some() {
+            return None;
+        }
+        peer = Some(PeerHeartbeat {
+            hb_age_ms: xml_tag(block, "time_since_last_heartbeat")?.parse().ok()?,
+            sf_age_ms: xml_tag(block, "time_since_last_update_on_statefile")?
+                .parse()
+                .ok()?,
+            peer_lists_me: xml_tag(block, "heartbeat_active_list_on_statefile")?
+                .split_whitespace()
+                .any(|h| h == local_id),
+            t1_ms,
+        });
+    }
+    peer
+}
+
+/// Whether pool HA still hears the peer both ways: this host's xhad received
+/// the peer's heartbeat recently, and the peer, writing the statefile
+/// recently, still lists this host in its own heartbeat list. While it does,
+/// xhad starts no fault handler, so it fences nobody, and a whole-switch hold
+/// would only disarm it for nothing: the outage is the gateway's or the
+/// router's, not the switch's. "Recently" is a quarter of xhad's heartbeat
+/// timeout for the heartbeat (at most 15 s) and a third of it for the
+/// statefile (at most 30 s), so a real switch outage lifts this well inside
+/// the hold's own confirmation and long before xhad's fault handler starts.
+/// Pure.
+fn xhad_hears_peer(hb: &PeerHeartbeat) -> bool {
+    let hb_fresh = (hb.t1_ms / 4).min(15_000);
+    let sf_fresh = (hb.t1_ms / 3).min(30_000);
+    (0..hb_fresh).contains(&hb.hb_age_ms)
+        && (0..sf_fresh).contains(&hb.sf_age_ms)
+        && hb.peer_lists_me
+}
+
+/// `xhad_hears_peer` over the live daemon, bounded. Anything that cannot be
+/// read (no daemon, HA off, a slow or odd answer) is `false`: no veto, the
+/// hold decides as it always did.
+async fn xhad_hears_peer_now() -> bool {
+    crate::cmd::cmd_output_for(CALLDAEMON, &["query_liveset"], 5)
+        .await
+        .ok()
+        .and_then(|xml| parse_peer_heartbeat(&xml))
+        .is_some_and(|hb| xhad_hears_peer(&hb))
+}
+
+/// The tick's whole-switch action after the heartbeat veto: a hold this tick
+/// would form is not formed while pool HA still hears the peer
+/// (`xhad_hears_peer`); it keeps confirming instead. A veto never forms a
+/// hold, never releases one, and does not apply to a hold the fast guard has
+/// already formed (it checked the veto itself). Pure.
+fn whole_switch_vetoed(
+    action: WholeSwitchAction,
+    guard_disarmed: bool,
+    hears_peer: bool,
+) -> WholeSwitchAction {
+    if action == WholeSwitchAction::Hold && !guard_disarmed && hears_peer {
+        WholeSwitchAction::Confirming
+    } else {
+        action
+    }
+}
+
+/// The fast guard's action after the same veto: no disarm while pool HA
+/// still hears the peer. Pure.
+fn guard_vetoed(action: GuardAction, hears_peer: bool) -> GuardAction {
+    if action == GuardAction::Disarm && hears_peer {
+        GuardAction::None
+    } else {
+        action
+    }
+}
+
 /// What the connected side may say about an isolated pool master, from the
 /// peer's membership in this host's own liveset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4532,23 +4643,29 @@ fn disarm_record_this_boot(record: &str, current_boot: &str) -> bool {
 /// `host-emergency-ha-disable` on one host that runs VMs, under an armed pool
 /// with the master's HA live, gets that host declared dead after about the
 /// HA timeout and its VMs restarted on the other host while they still run.
-fn join_deadlock_runbook_alert(me: &str, peer: &str, master: &str, t: u32) -> String {
+fn join_deadlock_runbook_alert(master: &str, t: u32) -> String {
     format!(
         "TwinStor: the XHA daemon has been unable to rejoin the liveset for over 5 minutes. If \
          it is simply not running (calldaemon gethoststate reports nothing), restart it first: \
          'systemctl restart attach-static-vdis' then 'PATH=/usr/libexec/xapi/cluster-stack/xhad:$PATH \
-         ha_start_daemon'. For the join deadlock (the post-fence-storm embrace): on the pool \
-         master ({master}) run 'xe pool-ha-disable', then {enable}. Only if that disable fails: run 'xe \
-         host-emergency-ha-disable --force' on both hosts ({me} and {peer}) within 30 seconds of \
-         each other, wait \
-         {} seconds (the HA timeout of {t} s plus 30), then on {master} run 'xe \
-         pool-ha-disable' (if it hangs, 'xe-toolstack-restart' on {master} ends it and leaves \
-         pool HA off), then {enable}. Storage is unaffected. A host disarmed alone for longer \
-         than the HA timeout can have its VMs restarted on the other host while they still run.",
-        t + 30,
-        enable = format!(
-            "'xe pool-ha-enable heartbeat-sr-uuids=<twinstor SR uuid> ha-config:timeout={t}'"
-        ),
+         ha_start_daemon'. For the join deadlock (the post-fence-storm embrace), cycle pool HA: \
+         {} Storage is unaffected.",
+        pool_ha_cycle_steps(master, t)
+    )
+}
+
+/// The pool HA cycle by hand, as it completes on a pool where one host's HA
+/// daemon does not answer: there `pool-ha-disable` waits for that daemon and
+/// does not return, running it again does not help, and a toolstack restart
+/// on the master is what ends it (with pool HA off).
+fn pool_ha_cycle_steps(master: &str, t: u32) -> String {
+    format!(
+        "on the pool master {master} run 'xe pool-ha-disable' and wait for it at most 2 \
+         minutes (it stays pending while a host's HA daemon does not answer, and running it \
+         again does not help). If it has not returned by then, run 'xe-toolstack-restart' on \
+         {master}: that ends the pending disable and leaves pool HA off ('xe pool-list \
+         params=ha-enabled' reads false). Then on {master} run 'xe pool-ha-enable \
+         heartbeat-sr-uuids=<twinstor SR uuid> ha-config:timeout={t}'."
     )
 }
 
@@ -4635,8 +4752,8 @@ fn revived_disarmed_alert(
         "TwinStor on {me}: the HA daemon was not running on this host, which is locally \
          disarmed under the armed pool{who}. TwinStor restarted it so the host is back in the \
          HA liveset, which keeps XAPI from treating it as dead. The host stays locally disarmed \
-         until pool HA is cycled: on the pool master {master} run 'xe pool-ha-disable', then \
-         'xe pool-ha-enable heartbeat-sr-uuids=<twinstor SR uuid> ha-config:timeout={t}'."
+         until pool HA is cycled: {}",
+        pool_ha_cycle_steps(master, t)
     )
 }
 
@@ -4667,6 +4784,22 @@ const MASTER_ISOLATED_HA_OFF_ALERT: &str = "TwinStor: this pool master is isolat
      VMs over to the peer.";
 
 /// The connected host's alert about an isolated master in the liveset.
+/// The alert for an isolated stand-down held because a local guest domain
+/// could not be confirmed stopped: the pool master's, or with
+/// `fence_to_failover` the pool member's.
+fn standdown_guest_stop_alert(fence_to_failover: bool) -> String {
+    let who = if fence_to_failover {
+        "an isolated pool member's stand-down"
+    } else {
+        "an isolated pool master's stand-down"
+    };
+    format!(
+        "TwinStor: {who} is held because a local guest domain could not be confirmed stopped. \
+         Storage is deliberately kept up to avoid wedging that VM; the host stays in its current \
+         isolated state and retries. Check `xl list` on this host for a stuck domain."
+    )
+}
+
 const ISOLATED_MASTER_IN_LIVESET_ALERT: &str = "TwinStor: the pool master is isolated from the \
      client network (its daemon is alive on the replication link and it is still in the HA \
      liveset; storage is safe). The VMs it runs are likely unreachable to clients. Reconnect its \
@@ -13921,7 +14054,7 @@ impl StateMachine {
                             // Unreachable: preserve both clocks (ambiguous).
                         }
                         let already_disarmed = guard_flag.load(Ordering::Relaxed);
-                        match whole_switch_guard_decision(
+                        let decided = whole_switch_guard_decision(
                             true,
                             gateway_ok,
                             peer_up_now,
@@ -13932,7 +14065,12 @@ impl StateMachine {
                             now,
                             WHOLE_SWITCH_CONFIRM,
                             WHOLE_SWITCH_PEER_DOWN_FRESHNESS,
-                        ) {
+                        );
+                        // The same veto as the tick's: no disarm while pool HA
+                        // still hears the peer.
+                        let hears_peer =
+                            decided == GuardAction::Disarm && xhad_hears_peer_now().await;
+                        match guard_vetoed(decided, hears_peer) {
                             GuardAction::Disarm => {
                                 // Emergency-disarm local fencing to beat the XHA
                                 // state-file survival watchdog. Idempotent with
@@ -23372,7 +23510,8 @@ impl StateMachine {
                     embrace = self.readmission_signals.embrace,
                     "XHA re-admission stuck; automated recovery unavailable \
                      (disabled, capped, or preconditions failed); manual \
-                     runbook: pool HA disable on the master, then re-arm"
+                     runbook in the alert: the pool HA cycle on the master, ended by a \
+                     toolstack restart there if the disable does not return"
                 );
                 // The master: this host if pool.conf says so, else the peer.
                 let master = if xapi::local_pool_role() == Some(true) {
@@ -23380,12 +23519,7 @@ impl StateMachine {
                 } else {
                     &self.config.node.peer
                 };
-                let runbook = join_deadlock_runbook_alert(
-                    &self.config.node.name,
-                    &self.config.node.peer,
-                    master,
-                    self.ha_timeout_now(),
-                );
+                let runbook = join_deadlock_runbook_alert(master, self.ha_timeout_now());
                 self.readmission_alert_advice(&runbook, now).await;
                 // The isolated-master dual-master HA deadlock surfaces at
                 // this readmission dead end. Try the guarded HA-deadlock exit
@@ -24016,13 +24150,7 @@ impl StateMachine {
                      live VM; the node holds in its current isolated state and retries",
                     Some("check `xl list` on this host for a stuck guest domain"),
                 );
-                let _ = xapi::send_xapi_alert(
-                    "TwinStor: an isolated-master stand-down is held because a local guest \
-                     domain could not be confirmed stopped. Storage is deliberately kept up \
-                     to avoid wedging that VM; the node stays in its current isolated state \
-                     and retries. Check `xl list` on this host for a stuck domain.",
-                )
-                .await;
+                let _ = xapi::send_xapi_alert(&standdown_guest_stop_alert(fence_to_failover)).await;
             }
             return;
         }
@@ -24586,6 +24714,23 @@ impl StateMachine {
                 WHOLE_SWITCH_CONFIRM
             },
         );
+        // Not while pool HA still hears the peer: then the switch is up, xhad
+        // fences nobody, and the outage is the gateway's or the router's.
+        let hears_peer =
+            action == WholeSwitchAction::Hold && !guard_disarmed && xhad_hears_peer_now().await;
+        let action = whole_switch_vetoed(action, guard_disarmed, hears_peer);
+        if hears_peer
+            && self
+                .log_pace
+                .due("whole_switch_hold_vetoed", Duration::from_secs(300))
+        {
+            info!(
+                heal_event = "whole_switch_hold_vetoed",
+                "both hosts read the client network down, but pool HA still hears the peer: a \
+                   gateway or router outage with the switch up. No whole-switch hold: pool HA \
+                   stays armed and fences nobody while it hears the peer"
+            );
+        }
         // A standing hold refreshes its heal stage, so the stale-indicator
         // reaper never removes it while the hold is on.
         if action == WholeSwitchAction::None && self.whole_switch_held {
@@ -24807,7 +24952,7 @@ impl StateMachine {
     async fn check_isolated_slave_standdown(&mut self) {
         if cfg!(test)
             || !self.arbitrated
-            || !self.config.ha.self_standdown_isolated_master
+            || !self.config.ha.self_standdown_isolated_member
             || self.whole_switch_held
             || std::path::Path::new(ISOLATED_STANDDOWN_MARKER.as_str()).exists()
         {
@@ -24875,7 +25020,7 @@ impl StateMachine {
             self.isolated_slave_since = None;
         }
         if isolated_slave_standdown_decision(
-            self.config.ha.self_standdown_isolated_master,
+            self.config.ha.self_standdown_isolated_member,
             self_slave,
             gateway,
             peer_reachable_over_switch,
@@ -47306,6 +47451,180 @@ poll_interval_ms = 10
         assert_eq!(isolated_master_alert_held(false), Option::None);
     }
 
+    /// A two-host `query_liveset` answer in the daemon's real layout (from a
+    /// lab capture), seen from the host with index 1.
+    fn heartbeat_liveset_xml(status: &str, hb: &str, sf: &str, peer_list: &str) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<ha_liveset_info version="1.0">
+  <status>{status}</status>
+  <localhost>
+    <HostID>48c7ac1c-3032-47ca-8898-4f579b140ba0</HostID>
+    <HostIndex>1</HostIndex>
+  </localhost>
+  <host>
+    <HostID>45be1f26-f630-400a-81cf-735257dde9cf</HostID>
+    <HostIndex>0</HostIndex>
+    <liveness>TRUE</liveness>
+    <master>FALSE</master>
+    <statefile_access>TRUE</statefile_access>
+    <statefile_corrupted>FALSE</statefile_corrupted>
+    <excluded>FALSE</excluded>
+  </host>
+  <host>
+    <HostID>48c7ac1c-3032-47ca-8898-4f579b140ba0</HostID>
+    <HostIndex>1</HostIndex>
+    <liveness>TRUE</liveness>
+    <master>TRUE</master>
+    <statefile_access>TRUE</statefile_access>
+    <statefile_corrupted>FALSE</statefile_corrupted>
+    <excluded>FALSE</excluded>
+  </host>
+  <raw_status_on_local_host>
+    <statefile_latency>1</statefile_latency>
+    <heartbeat_latency>0</heartbeat_latency>
+    <host_raw_data>
+      <HostID>45be1f26-f630-400a-81cf-735257dde9cf</HostID>
+      <HostIndex>0</HostIndex>
+      <time_since_last_update_on_statefile>{sf}</time_since_last_update_on_statefile>
+      <time_since_last_heartbeat>{hb}</time_since_last_heartbeat>
+      <time_since_xapi_restart_first_attempted>-1</time_since_xapi_restart_first_attempted>
+      <xapi_error_string></xapi_error_string>
+      <heartbeat_active_list_on_heartbeat>
+          45be1f26-f630-400a-81cf-735257dde9cf
+          48c7ac1c-3032-47ca-8898-4f579b140ba0
+      </heartbeat_active_list_on_heartbeat>
+      <heartbeat_active_list_on_statefile>
+          {peer_list}
+      </heartbeat_active_list_on_statefile>
+    </host_raw_data>
+    <host_raw_data>
+      <HostID>48c7ac1c-3032-47ca-8898-4f579b140ba0</HostID>
+      <HostIndex>1</HostIndex>
+      <time_since_last_update_on_statefile>4208</time_since_last_update_on_statefile>
+      <time_since_last_heartbeat>2768</time_since_last_heartbeat>
+      <heartbeat_active_list_on_statefile>
+          45be1f26-f630-400a-81cf-735257dde9cf
+          48c7ac1c-3032-47ca-8898-4f579b140ba0
+      </heartbeat_active_list_on_statefile>
+    </host_raw_data>
+  </raw_status_on_local_host>
+  <timeout>
+    <T1>90000</T1>
+    <T2>90000</T2>
+  </timeout>
+</ha_liveset_info>"#
+        )
+    }
+
+    const BOTH: &str =
+        "45be1f26-f630-400a-81cf-735257dde9cf\n          48c7ac1c-3032-47ca-8898-4f579b140ba0";
+    const PEER_ONLY: &str = "45be1f26-f630-400a-81cf-735257dde9cf";
+
+    #[test]
+    fn the_peer_heartbeat_is_read_from_the_peers_raw_data() {
+        let hb =
+            parse_peer_heartbeat(&heartbeat_liveset_xml("Online", "2759", "4208", BOTH)).unwrap();
+        assert_eq!(
+            hb,
+            PeerHeartbeat {
+                hb_age_ms: 2759,
+                sf_age_ms: 4208,
+                peer_lists_me: true,
+                t1_ms: 90_000,
+            }
+        );
+        assert!(xhad_hears_peer(&hb));
+        let one_way =
+            parse_peer_heartbeat(&heartbeat_liveset_xml("Online", "2759", "4208", PEER_ONLY))
+                .unwrap();
+        assert!(!one_way.peer_lists_me);
+    }
+
+    /// Anything the daemon does not plainly say is no veto: a daemon that is
+    /// not Online (HA off, Starting, stopped), a missing field, a third host.
+    #[test]
+    fn an_unreadable_heartbeat_is_no_veto() {
+        assert_eq!(
+            parse_peer_heartbeat(&heartbeat_liveset_xml("Starting", "100", "100", BOTH)),
+            None
+        );
+        assert_eq!(parse_peer_heartbeat(""), None);
+        assert_eq!(
+            parse_peer_heartbeat("Xha_error(...): daemon is not present"),
+            None
+        );
+        let no_t1 =
+            heartbeat_liveset_xml("Online", "100", "100", BOTH).replace("<T1>90000</T1>", "");
+        assert_eq!(parse_peer_heartbeat(&no_t1), None);
+        let no_hb = heartbeat_liveset_xml("Online", "100", "100", BOTH).replacen(
+            "<time_since_last_heartbeat>100</time_since_last_heartbeat>",
+            "",
+            1,
+        );
+        assert_eq!(parse_peer_heartbeat(&no_hb), None);
+        let third = heartbeat_liveset_xml("Online", "100", "100", BOTH).replace(
+            "  </raw_status_on_local_host>",
+            "    <host_raw_data>\n      <HostID>third</HostID>\n      \
+             <time_since_last_update_on_statefile>1</time_since_last_update_on_statefile>\n      \
+             <time_since_last_heartbeat>1</time_since_last_heartbeat>\n      \
+             <heartbeat_active_list_on_statefile>third</heartbeat_active_list_on_statefile>\n    \
+             </host_raw_data>\n  </raw_status_on_local_host>",
+        );
+        assert_eq!(parse_peer_heartbeat(&third), None);
+    }
+
+    #[test]
+    fn pool_ha_hears_the_peer_only_both_ways_and_recently() {
+        let at = |hb: i64, sf: i64, lists: bool, t1: i64| PeerHeartbeat {
+            hb_age_ms: hb,
+            sf_age_ms: sf,
+            peer_lists_me: lists,
+            t1_ms: t1,
+        };
+        // Steady state at the 90 s timeout the rigs run.
+        assert!(xhad_hears_peer(&at(2_000, 4_000, true, 90_000)));
+        // The heartbeat stopped arriving: the switch path is lost for xhad.
+        assert!(!xhad_hears_peer(&at(15_000, 4_000, true, 90_000)));
+        assert!(xhad_hears_peer(&at(14_999, 4_000, true, 90_000)));
+        // The peer stopped writing the statefile: its daemon is gone or frozen.
+        assert!(!xhad_hears_peer(&at(2_000, 30_000, true, 90_000)));
+        // The peer no longer hears this host: heartbeat lost one way.
+        assert!(!xhad_hears_peer(&at(2_000, 4_000, false, 90_000)));
+        // The window follows a shorter timeout: a quarter, a third.
+        assert!(!xhad_hears_peer(&at(8_000, 4_000, true, 30_000)));
+        assert!(xhad_hears_peer(&at(7_000, 4_000, true, 30_000)));
+        assert!(!xhad_hears_peer(&at(2_000, 10_000, true, 30_000)));
+        // A daemon that never heard the peer reports a negative age.
+        assert!(!xhad_hears_peer(&at(-1, 4_000, true, 90_000)));
+        assert!(!xhad_hears_peer(&at(2_000, -1, true, 90_000)));
+    }
+
+    /// The veto only ever turns a hold the tick would form into more
+    /// confirming: it never forms one, never releases one, and leaves a hold
+    /// the fast guard already formed alone.
+    #[test]
+    fn the_heartbeat_veto_only_withholds_a_new_hold() {
+        use WholeSwitchAction::*;
+        assert_eq!(whole_switch_vetoed(Hold, false, true), Confirming);
+        assert_eq!(whole_switch_vetoed(Hold, false, false), Hold);
+        assert_eq!(whole_switch_vetoed(Hold, true, true), Hold);
+        for a in [None, Confirming, Release] {
+            for g in [false, true] {
+                for h in [false, true] {
+                    assert_eq!(whole_switch_vetoed(a, g, h), a);
+                }
+            }
+        }
+        assert_eq!(guard_vetoed(GuardAction::Disarm, true), GuardAction::None);
+        assert_eq!(
+            guard_vetoed(GuardAction::Disarm, false),
+            GuardAction::Disarm
+        );
+        assert_eq!(guard_vetoed(GuardAction::Rearm, true), GuardAction::Rearm);
+        assert_eq!(guard_vetoed(GuardAction::None, true), GuardAction::None);
+    }
+
     #[test]
     fn parse_peer_liveset_cases() {
         // Both live (steady state): peer present, not dead.
@@ -53203,6 +53522,12 @@ poll_interval_ms = 10
         assert!(body(false, HeldCopy::Serving).contains("keeps serving its own copy"));
         let u = body(true, HeldCopy::Unknown);
         assert!(!u.contains("keeps serving") && !u.contains("  "), "{u}");
+    }
+
+    #[test]
+    fn the_held_stand_down_alert_names_the_role() {
+        assert!(standdown_guest_stop_alert(true).contains("isolated pool member's stand-down"));
+        assert!(standdown_guest_stop_alert(false).contains("isolated pool master's stand-down"));
     }
 
     fn arb_yield_machine(
@@ -60586,6 +60911,7 @@ poll_interval_ms = 10
         );
         assert!(
             a.contains("on the pool master hostA run 'xe pool-ha-disable'")
+                && a.contains("run 'xe-toolstack-restart' on hostA")
                 && a.contains("ha-config:timeout=90'"),
             "{a}"
         );
@@ -60653,31 +60979,29 @@ poll_interval_ms = 10
         assert!(!disarm_record_this_boot("boot_id=b1\n", ""));
     }
 
-    /// The join-deadlock runbook: the pool HA cycle first; its fallback (the
-    /// emergency disable on both hosts) is followed by the wait, then the
-    /// master's pool HA disable before the re-enable, since pool HA still
-    /// reads enabled after local disables.
+    /// The join-deadlock runbook: the pool HA cycle on the master, bounded
+    /// in time, ended by a toolstack restart there when the disable does not
+    /// return, then the enable with the SR and the timeout. It no longer
+    /// sends anyone to wait on a disable, nor to the emergency disable.
     #[test]
-    fn the_join_deadlock_runbook_disables_pool_ha_before_every_enable() {
-        let a = join_deadlock_runbook_alert("hostA", "hostB", "hostB", 120);
+    fn the_join_deadlock_runbook_ends_a_stuck_disable_with_a_toolstack_restart() {
+        let a = join_deadlock_runbook_alert("hostB", 120);
         let at = |needle: &str, from: usize| {
             from + a[from..]
                 .find(needle)
                 .unwrap_or_else(|| panic!("{needle}: {a}"))
         };
-        let d1 = at("on the pool master (hostB) run 'xe pool-ha-disable'", 0);
-        let e1 = at("'xe pool-ha-enable", d1);
-        let em = at(
-            "'xe host-emergency-ha-disable --force' on both hosts (hostA and hostB) within 30 seconds",
-            e1,
+        let d = at("on the pool master hostB run 'xe pool-ha-disable'", 0);
+        let w = at("at most 2 minutes", d);
+        let r = at("run 'xe-toolstack-restart' on hostB", w);
+        let off = at("'xe pool-list params=ha-enabled' reads false", r);
+        let e = at(
+            "on hostB run 'xe pool-ha-enable heartbeat-sr-uuids=<twinstor SR uuid> \
+             ha-config:timeout=120'",
+            off,
         );
-        let w = at("wait 150 seconds", em);
-        let d2 = at("on hostB run 'xe pool-ha-disable'", w);
-        let e2 = at(
-            "'xe pool-ha-enable heartbeat-sr-uuids=<twinstor SR uuid> ha-config:timeout=120'",
-            d2,
-        );
-        assert!(d1 < e1 && e1 < em && em < w && w < d2 && d2 < e2);
+        assert!(d < w && w < r && r < off && off < e);
+        assert!(!a.contains("host-emergency-ha-disable"), "{a}");
         assert!(
             !a.contains("VMs keep running") && !a.contains("unaffected; VMs"),
             "{a}"

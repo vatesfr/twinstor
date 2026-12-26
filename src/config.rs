@@ -205,6 +205,15 @@ pub struct HaConfig {
     /// behavior.
     #[serde(default = "default_true")]
     pub self_standdown_isolated_master: bool,
+    /// Whether an isolated pool member (arbitrated only) stands its storage
+    /// down so the master restarts its VMs. Off by default: pool HA's own
+    /// partition rule resets one of the two hosts, in a fixed host order,
+    /// about twice its timeout after the switch link is lost, before this
+    /// stand-down can complete, so it only ever stopped VMs that pool HA was
+    /// about to keep or restart anyway, and left their disks attached on this
+    /// host. With it off, pool HA decides alone.
+    #[serde(default)]
+    pub self_standdown_isolated_member: bool,
     /// Whether the daemon may stop a stuck or orphaned local xhad so the HA
     /// re-arm can succeed. Signature: the pool flag reads HA-off but the local
     /// xhad is still running and joined, so `pool-ha-enable` keeps failing with
@@ -248,6 +257,7 @@ impl Default for HaConfig {
             restart_halted_protected_vms: true,
             auto_resolve_peer_emergency: true,
             self_standdown_isolated_master: true,
+            self_standdown_isolated_member: false,
             reconcile_stuck_xhad: true,
             readmission_flap_debounce: true,
             complete_autostart: true,
@@ -359,6 +369,25 @@ lun_serial = "twinstor0001"
         let config: Config = toml::from_str(toml)?;
         config.validate()?;
         Ok(config)
+    }
+
+    #[test]
+    fn the_isolated_member_stand_down_is_off_unless_asked_for() {
+        let config = parse(MINIMAL_CONFIG).unwrap();
+        assert!(!config.ha.self_standdown_isolated_member);
+        assert!(config.ha.self_standdown_isolated_master);
+        assert!(!HaConfig::default().self_standdown_isolated_member);
+        let on = parse(&format!(
+            "{MINIMAL_CONFIG}\n[ha]\nself_standdown_isolated_member = true\n"
+        ))
+        .unwrap();
+        assert!(on.ha.self_standdown_isolated_member);
+        // The master's switch does not turn the member's on.
+        let master_only = parse(&format!(
+            "{MINIMAL_CONFIG}\n[ha]\nself_standdown_isolated_master = true\n"
+        ))
+        .unwrap();
+        assert!(!master_only.ha.self_standdown_isolated_member);
     }
 
     #[test]

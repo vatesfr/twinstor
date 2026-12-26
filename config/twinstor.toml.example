@@ -73,6 +73,13 @@ initiator_iqns = ["iqn.1993-08.org.debian:01:node-a", "iqn.1993-08.org.debian:01
 # self-fence, so this key is deliberately NOT `self_fence_isolated_master`.
 # self_standdown_isolated_master = true
 
+# Let an isolated pool MEMBER (arbitrated mode) stand its storage down so the
+# master restarts its VMs. Off by default: when a host loses its switch link,
+# pool HA resets one of the two hosts by a fixed host order about twice its
+# timeout later, before this stand-down can complete, so turning it on only
+# stops that member's VMs early. Leave it off unless told otherwise.
+# self_standdown_isolated_member = false
+
 # Once after the pool master boots, start the VMs marked auto_poweron that
 # XCP-ng's own autostart left halted. XCP-ng tries them once per host boot,
 # before the pool is whole, and HA refuses those starts while it cannot keep

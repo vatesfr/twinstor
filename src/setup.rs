@@ -69,9 +69,11 @@ two copies. If the whole switch dies, each host still sees the other over the
 cable and learns that it lost the gateway too; after 15 s both pause the
 automatic HA reboot (fencing) and keep their VMs running (unreachable by
 clients until the switch returns), then turn it back on. A router outage seen
-by both hosts is handled the same way. A host that loses only its own switch
-link is stopped after a confirmation window, so its VMs restart on the other
-host; a host that loses only its gateway while the other host still answers
+by both hosts is handled the same way. When a host loses only its own switch
+link, pool HA keeps one of the two hosts, in a fixed host order, and resets
+the other about twice its timeout later; the VMs then run on the host it
+kept, which clients may not reach until the link returns. A host that loses
+only its gateway while the other host still answers
 over the management network is not stopped. That check applies only when the
 other host's address is on that network. The direct link protects the storage
 path, not the VMs' network. How to choose the mode:

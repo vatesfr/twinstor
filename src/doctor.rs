@@ -814,9 +814,7 @@ async fn fix_ha_disagreement() -> Result<bool> {
 
     if let Err(e) = crate::cmd::run_cmd_for("xe", &["pool-ha-disable"], 90).await {
         println!("  pool-ha-disable failed: {e}");
-        println!(
-            "  Run the two commands above on the pool master instead (this host's xe is likely in emergency mode)."
-        );
+        println!("{}", ha_disable_unfinished_advice(&sr, timeout));
         return Ok(false);
     }
     tokio::time::sleep(Duration::from_secs(3)).await;
@@ -840,10 +838,40 @@ async fn fix_ha_disagreement() -> Result<bool> {
     Ok(true)
 }
 
+/// What to do when `doctor --fix`'s pool HA disable returned an error or no
+/// answer. A disable that got no answer is still pending on the master: it
+/// waits for a host's HA daemon that does not answer, and running it again
+/// does not help; a toolstack restart on the master ends it with pool HA off.
+/// A refusal from a host whose xe is in emergency mode needs the same steps
+/// run on the master.
+fn ha_disable_unfinished_advice(sr: &str, timeout: u32) -> String {
+    format!(
+        "  Do not run the disable again. If it got no answer, it is still pending on the pool \
+         master: run 'xe-toolstack-restart' on the pool master, which ends it and leaves pool \
+         HA off ('xe pool-list params=ha-enabled' reads false). If it was refused at once \
+         (this host's xe in emergency mode), run 'xe pool-ha-disable' on the pool master \
+         instead, with the same toolstack restart there if it does not return within 2 \
+         minutes. Then, on the pool master:\n    xe pool-ha-enable heartbeat-sr-uuids={sr} \
+         ha-config:timeout={timeout}"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::drbd::{Replication, Role};
+
+    #[test]
+    fn an_unfinished_pool_ha_disable_is_ended_by_a_toolstack_restart_on_the_master() {
+        let a = ha_disable_unfinished_advice("sr-1", 120);
+        assert!(a.contains("Do not run the disable again"), "{a}");
+        let r = a.find("'xe-toolstack-restart' on the pool master").unwrap();
+        let e = a
+            .find("xe pool-ha-enable heartbeat-sr-uuids=sr-1 ha-config:timeout=120")
+            .unwrap();
+        assert!(r < e, "{a}");
+        assert!(!a.contains("host-emergency-ha-disable"), "{a}");
+    }
 
     #[test]
     fn ha_peers_advice_names_the_remedy() {
