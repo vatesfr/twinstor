@@ -62,8 +62,9 @@ const DRBD_CONF_DIR: &str = "/etc/drbd.d";
 /// interactive wizard and the non-interactive CLI path so the operator makes
 /// this choice with the known scope in front of them.
 pub const ARBITRATED_MODE_NOTE: &str = "\
-Note: in arbitrated mode, replication runs over the direct cable, with the
-switched network as a fallback path, so a switch failure does not split the
+Note: in arbitrated mode, replication runs over the direct cable. The switched
+network carries the storage traffic (iSCSI) to the other host and is the
+fallback path for replication, so a switch failure does not split the
 two copies. If the whole switch dies, each host still sees the other over the
 cable and learns that it lost the gateway too; after 15 s both pause the
 automatic HA reboot (fencing) and keep their VMs running (unreachable by
@@ -92,6 +93,12 @@ pub struct SetupParams {
     /// connection on any path change). None means single-path fate-shared
     /// mode.
     pub direct_ip: Option<IpAddr>,
+    /// Keep fate-shared mode although the peer address is not on the
+    /// gateway's network. That network can then fail while both hosts still
+    /// reach the gateway, so both keep serving and one side's writes are
+    /// discarded at the reconnect. Only for sites where the two networks
+    /// cannot fail separately. Ignored in arbitrated mode.
+    pub allow_separate_replication_network: bool,
     /// Accept a deployment with no partition tiebreaker (no default gateway
     /// and no ping targets). The fence-peer handler then has nothing to
     /// probe, so any replication interruption, including a plain peer host
@@ -144,6 +151,8 @@ pub(crate) fn equivalent_command(p: &SetupParams) -> String {
     }
     if let Some(d) = p.direct_ip {
         cmd.push_str(&format!(" --direct-ip {d}"));
+    } else if p.allow_separate_replication_network {
+        cmd.push_str(&format!(" {}", crate::layout::SEPARATE_NETWORK_FLAG));
     }
     for t in &p.ping_targets {
         cmd.push_str(&format!(" --ping-target {t}"));
@@ -164,6 +173,54 @@ pub(crate) fn equivalent_command(p: &SetupParams) -> String {
     }
     cmd.push_str(" --yes");
     cmd
+}
+
+/// The command printed for the operator to run on the other host. It carries
+/// the choices that must match on both hosts, and every flag without which
+/// the other host would refuse a choice already made on this one. The
+/// direct-link address is this host's own end, which is the other host's
+/// peer. The fate-shared override means nothing next to a direct link.
+pub(crate) fn peer_setup_command(
+    local_ip: IpAddr,
+    chap_password: &str,
+    full_sync: bool,
+    ping_targets: &[IpAddr],
+    local_direct: Option<IpAddr>,
+    separate_network: bool,
+    no_tiebreaker: bool,
+) -> String {
+    let mut cmd = format!("twinstor setup --peer-ip {local_ip} --chap-password {chap_password}");
+    if full_sync {
+        cmd.push_str(" --full-sync");
+    }
+    for t in ping_targets {
+        cmd.push_str(&format!(" --ping-target {t}"));
+    }
+    if let Some(local_direct) = local_direct {
+        cmd.push_str(&format!(" --direct-ip {local_direct}"));
+    } else if separate_network {
+        cmd.push_str(&format!(" {}", crate::layout::SEPARATE_NETWORK_FLAG));
+    }
+    if no_tiebreaker {
+        cmd.push_str(" --allow-no-tiebreaker");
+    }
+    cmd
+}
+
+/// Who decided on fate-shared mode before this run, if anyone: the first
+/// host when its published choice is fate-shared (`inherited_arbitrated` is
+/// its mode, None when it published nothing), else the pool itself when it
+/// is already in service.
+pub(crate) fn layout_decided(
+    inherited_arbitrated: Option<bool>,
+    live: bool,
+    peer_name: &str,
+) -> Option<crate::layout::Decided> {
+    match inherited_arbitrated {
+        Some(false) => Some(crate::layout::Decided::FirstHost(peer_name.to_string())),
+        _ if live => Some(crate::layout::Decided::LivePool),
+        _ => None,
+    }
 }
 
 /// Set once `run_setup` starts changing this host (the config write), so a
@@ -293,6 +350,35 @@ pub async fn run_setup(params: SetupParams) -> Result<()> {
             .expect("a refusal")
             .into());
     }
+    // Fate-shared mode with the peer, or a ping target, on a network that
+    // can fail while another tiebreaker still answers lets both hosts keep
+    // serving through a split. Refused before anything is written, unless
+    // the operator chose it explicitly. Where the mode was decided before
+    // this run (the first host is set up and waiting, or the pool is in
+    // service), the refusal could not be acted on: warn and go on.
+    if params.direct_ip.is_none() {
+        let fate = crate::layout::observe_gateway_fate(params.peer_ip).await;
+        let bad_targets =
+            crate::layout::ping_target_objections(params.peer_ip, &params.ping_targets).await;
+        let decided = layout_decided(
+            inherited.as_ref().map(|inh| inh.arbitrated),
+            live,
+            &peer_name,
+        );
+        match crate::layout::fate_shared_gate(
+            params.peer_ip,
+            &fate,
+            &bad_targets,
+            params.allow_separate_replication_network,
+            decided.as_ref(),
+            // The wizard showed its own warning about the network.
+            params.from_wizard,
+        ) {
+            crate::layout::Gate::Proceed => {}
+            crate::layout::Gate::Print(text) => println!("{text}"),
+            crate::layout::Gate::Refuse(refusal) => return Err((*refusal).into()),
+        }
+    }
     let local_ip = match params.local_ip {
         Some(ip) => ip,
         None => detect_local_ip(params.peer_ip).await?,
@@ -316,6 +402,19 @@ pub async fn run_setup(params: SetupParams) -> Result<()> {
                      switched path ({local_ip}); the direct link is not a separate path. \
                      Configure a dedicated interface/subnet for the direct link."
                 );
+            }
+            // A cable has no gateway on it. An address on the gateway's
+            // network is the switched one, given in the wrong place: with
+            // it as the direct link, nothing would run on a separate path.
+            if let crate::layout::GatewayFate::Shared { dev } =
+                crate::layout::observe_gateway_fate(peer_direct).await
+            {
+                return Err(crate::layout::direct_link_on_gateway_network_refusal(
+                    peer_direct,
+                    params.peer_ip,
+                    &dev,
+                )
+                .into());
             }
             // The direct link is the default replication path and carries
             // every synchronous write, so a bad cable missed now becomes an
@@ -384,27 +483,15 @@ pub async fn run_setup(params: SetupParams) -> Result<()> {
     // carry --backing-device: that is per-host (this node's by-id path embeds
     // this node's serial and would be wrong on the peer), so the peer chooses
     // its own disk.
-    let peer_cmd = {
-        let mut cmd =
-            format!("twinstor setup --peer-ip {local_ip} --chap-password {chap_password}");
-        if params.full_sync {
-            cmd.push_str(" --full-sync");
-        }
-        for t in &params.ping_targets {
-            cmd.push_str(&format!(" --ping-target {t}"));
-        }
-        // The peer's direct-link peer is this node's direct-link address.
-        if let Some((local_direct, _)) = direct {
-            cmd.push_str(&format!(" --direct-ip {local_direct}"));
-        }
-        // The no-tiebreaker decision applies to both nodes: without this the
-        // printed command would fail on the peer over a choice this node
-        // already made explicitly.
-        if params.allow_no_tiebreaker {
-            cmd.push_str(" --allow-no-tiebreaker");
-        }
-        cmd
-    };
+    let peer_cmd = peer_setup_command(
+        local_ip,
+        &chap_password,
+        params.full_sync,
+        &params.ping_targets,
+        direct.map(|(local_direct, _)| local_direct),
+        params.allow_separate_replication_network,
+        params.allow_no_tiebreaker,
+    );
 
     println!("TwinStor setup");
     println!("  local:   {local_name} ({local_ip})");
@@ -5817,6 +5904,7 @@ mod setup_flow_tests {
             chap_password: chap.map(String::from),
             ping_targets: vec!["192.0.2.250".parse().unwrap()],
             direct_ip: direct.map(|d| d.parse().unwrap()),
+            allow_separate_replication_network: false,
             allow_no_tiebreaker: false,
             from_wizard: true,
             yes: true,
@@ -5845,5 +5933,61 @@ mod setup_flow_tests {
             !equivalent_command(&p).contains("Xy12"),
             "never the password itself"
         );
+        // A fate-shared layout kept by explicit choice is repeated too, and
+        // the flag means nothing next to a direct link.
+        let mut p = params(None, None);
+        p.allow_separate_replication_network = true;
+        assert!(equivalent_command(&p).contains(" --allow-separate-replication-network "));
+        let mut p = params(Some("10.99.99.2"), None);
+        p.allow_separate_replication_network = true;
+        assert!(!equivalent_command(&p).contains("--allow-separate"));
+    }
+
+    #[test]
+    fn the_second_host_command_carries_every_choice_it_would_refuse_without() {
+        let local: IpAddr = "192.0.2.11".parse().unwrap();
+        let targets: Vec<IpAddr> = vec!["192.0.2.250".parse().unwrap()];
+        // Fate-shared, nothing special.
+        assert_eq!(
+            peer_setup_command(local, "Xy12", false, &targets, None, false, false),
+            "twinstor setup --peer-ip 192.0.2.11 --chap-password Xy12 --ping-target 192.0.2.250"
+        );
+        // The override is repeated whenever it was given, whatever this
+        // host's routes said.
+        assert_eq!(
+            peer_setup_command(local, "Xy12", true, &targets, None, true, true),
+            "twinstor setup --peer-ip 192.0.2.11 --chap-password Xy12 --full-sync \
+             --ping-target 192.0.2.250 --allow-separate-replication-network \
+             --allow-no-tiebreaker"
+        );
+        // Arbitrated: this host's end of the direct link, and no override.
+        let direct: IpAddr = "10.99.99.1".parse().unwrap();
+        let cmd = peer_setup_command(local, "Xy12", false, &[], Some(direct), true, false);
+        assert_eq!(
+            cmd,
+            "twinstor setup --peer-ip 192.0.2.11 --chap-password Xy12 --direct-ip 10.99.99.1"
+        );
+    }
+
+    #[test]
+    fn a_mode_decided_before_this_run_is_followed() {
+        use crate::layout::Decided;
+        // The first host published fate-shared: this is the second host.
+        assert_eq!(
+            layout_decided(Some(false), false, "host-a"),
+            Some(Decided::FirstHost("host-a".to_string()))
+        );
+        assert_eq!(
+            layout_decided(Some(false), true, "host-a"),
+            Some(Decided::FirstHost("host-a".to_string()))
+        );
+        // A pool in service, rebuilt on one host.
+        assert_eq!(
+            layout_decided(None, true, "host-a"),
+            Some(Decided::LivePool)
+        );
+        // The first host of a new pool decides here.
+        assert_eq!(layout_decided(None, false, "host-a"), None);
+        assert_eq!(layout_decided(Some(true), false, "host-a"), None);
     }
 }

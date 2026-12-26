@@ -221,6 +221,16 @@ enum Command {
         /// https://docs.vates.tech/tech-preview/twinstor/installation/
         #[arg(long = "direct-ip")]
         direct_ip: Option<IpAddr>,
+        /// Keep fate-shared mode (no --direct-ip) although the peer address
+        /// is not on the default gateway's network, or a --ping-target is
+        /// not on the peer address's network. WARNING: if the network to the
+        /// peer fails alone, the two hosts lose each other while both still
+        /// reach the gateway or that target, both keep running, and one
+        /// side's recent writes are discarded when they reconnect. Only when
+        /// the networks cannot fail separately; otherwise use arbitrated
+        /// mode (--direct-ip).
+        #[arg(long = "allow-separate-replication-network", default_value_t = false)]
+        allow_separate_replication_network: bool,
         /// Accept a deployment with no partition tiebreaker (no default
         /// gateway, no ping targets). WARNING: the fence-peer handler then
         /// has nothing to probe, so any replication interruption, including
@@ -352,6 +362,7 @@ impl Cli {
                 chap_password,
                 ping_target,
                 direct_ip,
+                allow_separate_replication_network,
                 allow_no_tiebreaker,
                 yes,
                 force_device,
@@ -366,6 +377,7 @@ impl Cli {
                         chap_password,
                         ping_targets: ping_target,
                         direct_ip,
+                        allow_separate_replication_network,
                         allow_no_tiebreaker,
                         from_wizard: false,
                         yes,
@@ -379,6 +391,7 @@ impl Cli {
                             || chap_password.is_some()
                             || !ping_target.is_empty()
                             || direct_ip.is_some()
+                            || allow_separate_replication_network
                             || allow_no_tiebreaker
                             || yes
                             || force_device;

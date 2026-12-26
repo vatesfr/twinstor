@@ -31,8 +31,12 @@ When TwinStor cannot be sure what is safe, it does not guess: it keeps both copi
 
 TwinStor asks how your hosts are connected:
 
-- **Fate-shared** (default): the hosts and the gateway share the same network, one switch or a switch pair run as one. A host that loses its peer also loses the gateway, so it knows it is the one to step aside.
-- **Arbitrated**: replication runs on a separate network. A direct cable between the two hosts carries it, with the switched network as backup.
+The number of switches or network cards does not decide the mode. What decides is a direct cable between the two hosts:
+
+- **Without one, fate-shared** (default): replication runs on the gateway's network, one switch or a switch pair run as one. A host that loses its peer also loses the gateway, so it knows it is the one to step aside.
+- **With one, arbitrated**: replication runs on the cable, and the switched network takes over if the cable fails. One switch and the cable are enough; a second switch is optional.
+
+A separate storage network (its own switches, or a VLAN) is not enough alone: add a direct cable and choose arbitrated, or run replication on the gateway's network and choose fate-shared.
 
 The [installation guide](https://docs.vates.tech/tech-preview/twinstor/installation/#pick-your-topology) helps you choose.
 

@@ -1057,6 +1057,10 @@ struct PeerNetwork {
     /// A /30 or /31 netmask: a strong hint this is a point-to-point link (a
     /// likely back-to-back direct link) rather than a switched subnet.
     point_to_point: bool,
+    /// This host's device on the network, and the peer's PIF on it: what the
+    /// bridge's forwarding table is read with.
+    device: String,
+    peer_pif: String,
 }
 
 fn vlan_label(vlan: i32) -> String {
@@ -1202,18 +1206,20 @@ async fn detect_peer_networks() -> Vec<PeerNetwork> {
         )
         .await
         .unwrap_or_default();
-        let mut peer_ip = None;
+        let mut peer_end = None;
         for pp in peer_pifs
             .split(',')
             .map(str::trim)
             .filter(|p| !p.is_empty())
         {
             if let Ok(ip) = pif_param(pp, "IP").await.parse::<IpAddr>() {
-                peer_ip = Some(ip);
+                peer_end = Some((ip, pp.to_string()));
                 break;
             }
         }
-        let Some(peer_ip) = peer_ip else { continue };
+        let Some((peer_ip, peer_pif)) = peer_end else {
+            continue;
+        };
         let name = cmd_output(
             "xe",
             &[
@@ -1236,6 +1242,8 @@ async fn detect_peer_networks() -> Vec<PeerNetwork> {
                 .get("netmask")
                 .map(|s| is_point_to_point(s))
                 .unwrap_or(false),
+            device: p.get("device").cloned().unwrap_or_default(),
+            peer_pif,
         });
     }
     // Management first (the safe default), then by name.
@@ -1553,8 +1561,18 @@ async fn host_ipv4_addrs() -> Vec<Ipv4Addr> {
     v
 }
 
+/// The untagged PIF among `(uuid, VLAN)` pairs: the NIC itself, when the
+/// device also carries VLAN PIFs.
+fn untagged_pif(pifs: &[(String, String)]) -> Option<String> {
+    pifs.iter()
+        .find(|(_, vlan)| vlan == "-1")
+        .map(|(uuid, _)| uuid.clone())
+}
+
 /// The PIF uuid for `device` on this host (device names aren't unique across a
-/// pool, so the host filter is required).
+/// pool, so the host filter is required). A NIC that carries VLANs has one
+/// PIF per VLAN besides its own, all with the same device name: the
+/// untagged one is the NIC.
 async fn pif_uuid_for_device(device: &str) -> Option<String> {
     let (this_uuid, _) = two_host_pool().await?;
     let u = cmd_output(
@@ -1568,8 +1586,22 @@ async fn pif_uuid_for_device(device: &str) -> Option<String> {
     )
     .await
     .ok()?;
-    let u = u.trim();
-    (!u.is_empty()).then(|| u.to_string())
+    let uuids: Vec<&str> = u
+        .split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    match uuids.as_slice() {
+        [] => None,
+        [one] => Some(one.to_string()),
+        several => {
+            let mut pifs = Vec::new();
+            for pif in several {
+                pifs.push((pif.to_string(), pif_param(pif, "VLAN").await));
+            }
+            untagged_pif(&pifs)
+        }
+    }
 }
 
 /// `other-config` key the wizard sets on each PIF it configures as an end of
@@ -1878,10 +1910,31 @@ fn foreign_macs(fdb: &str, port: &str, allowed: &[String]) -> Vec<String> {
     out
 }
 
+/// Whether the bridge learned `mac` on `port` (same rows as `foreign_macs`).
+fn mac_on_port(fdb: &str, port: &str, mac: &str) -> bool {
+    fdb.lines().any(|line| {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        f.len() >= 3 && f[0] == port && f[2].eq_ignore_ascii_case(mac)
+    })
+}
+
+/// What this host's bridge has seen behind a device: whether the peer is
+/// there, and which other devices are.
+struct LinkEvidence {
+    peer_seen: bool,
+    foreign: Vec<String>,
+}
+
 /// The devices other than the peer that this host's bridge has seen behind
 /// `device`; None when the bridge cannot be read (a Linux-bridge network
 /// backend, or the tools fail), so no check is possible.
 async fn foreign_macs_on_link(device: &str, peer_pif: &str) -> Option<Vec<String>> {
+    link_evidence(device, peer_pif).await.map(|e| e.foreign)
+}
+
+/// Read the bridge's forwarding table for `device`; None when it cannot be
+/// read.
+async fn link_evidence(device: &str, peer_pif: &str) -> Option<LinkEvidence> {
     let local_pif = pif_uuid_for_device(device).await?;
     let net = pif_params(&local_pif).await.get("network-uuid").cloned()?;
     let bridge = cmd_output(
@@ -1905,7 +1958,75 @@ async fn foreign_macs_on_link(device: &str, peer_pif: &str) -> Option<Vec<String
         .get("MAC")
         .cloned()
         .unwrap_or_default();
-    Some(foreign_macs(&fdb, port.trim(), &[peer_mac]))
+    Some(LinkEvidence {
+        peer_seen: mac_on_port(&fdb, port.trim(), &peer_mac),
+        foreign: foreign_macs(&fdb, port.trim(), std::slice::from_ref(&peer_mac)),
+    })
+}
+
+/// What a network both hosts share looks like on the wire. The two kinds of
+/// evidence for a cable are kept apart, because they are not worth the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinkKind {
+    /// A point-to-point netmask: addressed as a cable between the two hosts.
+    Cable,
+    /// The bridge saw the peer behind the port and nothing else: a cable,
+    /// or a quiet switch with only the two hosts on it.
+    PeerOnly,
+    /// Other devices answer on it: it goes through a switch.
+    Switched,
+    /// Nothing tells.
+    Unknown,
+}
+
+/// Other devices behind the port mean a switch, whatever the netmask. A
+/// point-to-point netmask means a cable. A port behind which the bridge has
+/// seen the peer and nothing else is only a hint. `foreign` is the number
+/// of other devices, None when the bridge could not be read.
+fn link_kind(point_to_point: bool, peer_seen: bool, foreign: Option<usize>) -> LinkKind {
+    match foreign {
+        Some(n) if n > 0 => LinkKind::Switched,
+        _ if point_to_point => LinkKind::Cable,
+        Some(_) if peer_seen => LinkKind::PeerOnly,
+        _ => LinkKind::Unknown,
+    }
+}
+
+/// What a network is without looking at its bridge. The management network
+/// is the switched one by definition. A VLAN is not taken for a cable on
+/// its netmask, and it shares its bridge port with other networks.
+fn preset_link_kind(is_management: bool, vlan: i32) -> Option<LinkKind> {
+    if is_management {
+        Some(LinkKind::Switched)
+    } else if vlan >= 0 {
+        Some(LinkKind::Unknown)
+    } else {
+        None
+    }
+}
+
+/// Classify each shared network. A ping first makes the peer show up in
+/// the bridge's table.
+async fn classify_links(nets: &[PeerNetwork]) -> Vec<LinkKind> {
+    let mut kinds = Vec::with_capacity(nets.len());
+    for n in nets {
+        if let Some(kind) = preset_link_kind(n.is_management, n.vlan) {
+            kinds.push(kind);
+            continue;
+        }
+        let evidence = if n.device.is_empty() {
+            None
+        } else {
+            ping_once(&n.peer_ip.to_string()).await;
+            link_evidence(&n.device, &n.peer_pif).await
+        };
+        kinds.push(link_kind(
+            n.point_to_point,
+            evidence.as_ref().is_some_and(|e| e.peer_seen),
+            evidence.as_ref().map(|e| e.foreign.len()),
+        ));
+    }
+    kinds
 }
 
 /// A direct link this wizard configured on this host (tagged
@@ -1966,6 +2087,7 @@ fn default_local_dl(peer_ip: Option<Ipv4Addr>, peer_mask: Option<&str>) -> Ipv4A
 /// topology; the second host must follow the first).
 async fn resolve_direct_link(
     nets: &[PeerNetwork],
+    kinds: &[LinkKind],
     replication_peer_ip: IpAddr,
     peer: &str,
     allow_fate_shared: bool,
@@ -1973,13 +2095,32 @@ async fn resolve_direct_link(
     // A shared network whose peer endpoint is not the replication peer is a
     // candidate direct link. Matching on the peer IP (not the network name) is
     // robust when replication was entered as a manual IP, or when two networks
-    // share a name-label. Point-to-point links sort first as the best guess.
-    let mut ready: Vec<&PeerNetwork> = nets
-        .iter()
-        .filter(|n| n.peer_ip != replication_peer_ip)
-        .collect();
-    ready.sort_by_key(|n| std::cmp::Reverse(n.point_to_point));
-    let ready_ips: Vec<IpAddr> = ready.iter().map(|n| n.peer_ip).collect();
+    // share a name-label. A network that goes through a switch by its nature
+    // (the management one, the gateway's) is left out with the reason, so it
+    // is not refused later, after the disk questions.
+    let mut ready: Vec<(&PeerNetwork, LinkKind)> = Vec::new();
+    let mut left_out: Vec<(&str, &'static str)> = Vec::new();
+    for (i, n) in nets.iter().enumerate() {
+        let is_switched_pick = n.peer_ip == replication_peer_ip;
+        let on_gateway_network = !is_switched_pick
+            && !n.is_management
+            && matches!(
+                crate::layout::observe_gateway_fate(n.peer_ip).await,
+                crate::layout::GatewayFate::Shared { .. }
+            );
+        match not_a_direct_link(is_switched_pick, n.is_management, on_gateway_network) {
+            Some(why) => left_out.push((n.name.as_str(), why)),
+            None => ready.push((n, kinds.get(i).copied().unwrap_or(LinkKind::Unknown))),
+        }
+    }
+    // The likeliest cable first.
+    ready.sort_by_key(|(_, kind)| match kind {
+        LinkKind::Cable => 0,
+        LinkKind::PeerOnly => 1,
+        _ => 2,
+    });
+    let ready_ips: Vec<IpAddr> = ready.iter().map(|(n, _)| n.peer_ip).collect();
+    let ready_kinds: Vec<LinkKind> = ready.iter().map(|(_, kind)| *kind).collect();
     if ready.is_empty()
         && let Some((device, local_dl)) = half_configured_link().await
     {
@@ -2020,30 +2161,20 @@ async fn resolve_direct_link(
             // switched second path is not a valid direct link (it shares fate
             // with the first), so we can't auto-pick even when there's one.
             println!("Which network is the direct link (a cable between the two hosts, with no");
-            println!("switch on it)?");
-            for (i, n) in ready.iter().enumerate() {
-                let hint = if n.point_to_point {
-                    "  (looks point-to-point)"
-                } else {
-                    ""
-                };
-                println!(
-                    "  {}) {:<20} local {:<15} peer {}{}",
-                    i + 1,
-                    n.name,
-                    n.local_ip,
-                    n.peer_ip,
-                    hint
-                );
+            println!("switch on it)? Replication runs on it.");
+            for (i, (n, kind)) in ready.iter().enumerate() {
+                println!("{}", list_entry(i + 1, &network_entry(n, *kind)));
             }
             println!("  0) {none_choice}");
-            // A default only when the answer is not a guess: one network,
-            // addressed as a point-to-point link.
-            let default = (ready.len() == 1 && ready[0].point_to_point).then_some("1");
+            if let Some(note) = not_listed_note(&left_out) {
+                println!("{note}");
+            }
+            // A default only when the answer is not a guess.
+            let default = direct_link_default(&ready_kinds).map(|i| (i + 1).to_string());
             let chosen = loop {
-                match ask("Choice", default)?.parse::<usize>() {
+                match ask("Choice", default.as_deref())?.parse::<usize>() {
                     Ok(0) => return decline(),
-                    Ok(k) if k >= 1 && k <= ready.len() => break ready[k - 1],
+                    Ok(k) if k >= 1 && k <= ready.len() => break ready[k - 1].0,
                     _ => println!("  pick a number from the list"),
                 }
             };
@@ -2207,7 +2338,8 @@ async fn follow_inherited_direct_link(
         ),
         InheritedLink::ConfigureHere => {
             println!("This host has no address on the direct link yet; set up its end now.");
-            match resolve_direct_link(nets, peer_ip, peer, false).await? {
+            let kinds = classify_links(nets).await;
+            match resolve_direct_link(nets, &kinds, peer_ip, peer, false).await? {
                 Some(ip) if first_end.is_none_or(|f| f == ip) => Ok(ip),
                 Some(ip) => bail!(
                     "the link set up here reaches {ip}, but {peer}'s end of the direct link is \
@@ -2394,20 +2526,443 @@ fn ping_summary(targets: &[IpAddr], no_tiebreaker: bool) -> String {
     }
 }
 
-/// The topology question, in the docs' terms: a stacked or MLAG switch pair
-/// is one network (fate-shared); arbitrated is for replication on its own
-/// network, and needs a direct cable.
+/// The topology question, in the docs' terms. The number of switches does not
+/// decide the mode: a direct cable between the two hosts does, and it is
+/// what arbitrated mode means. A storage network alone is not. Leading with
+/// the cable keeps an operator who has one from reading "I have two paths"
+/// as fate-shared. It is asked before any network is picked, because what
+/// the picked network carries depends on the answer.
 const TOPOLOGY_QUESTION: &str = "\
-How are the two hosts and the gateway wired?
-  1) fate-shared: one network carries everything (one switch, or a stacked or
-     MLAG switch pair). A host that loses the other also loses the gateway,
-     so it knows it is the one cut off.                          [most setups]
-  2) arbitrated: replication has its own network, separate from the gateway
-     (storage switches or a storage VLAN). This needs a cable plugged
-     directly between the two hosts.
-If unsure, choose 1. Details:
+How are the two hosts wired? The number of switches or network cards does
+not decide the mode. What decides is a direct cable between the two hosts:
+  1) fate-shared: without one. Replication runs on the gateway's network,
+     which carries everything (one switch, or a stacked or MLAG switch
+     pair).
+  2) arbitrated: with one. Replication runs on the cable, and the switched
+     network takes over if the cable fails. One switch and the cable are
+     enough; a second switch is optional.
+Why: when the two hosts lose each other, each one pings the gateway to know
+whether it is the one cut off. That is enough only if a host that loses the
+other also loses the gateway.
+A storage network on its own switches or VLAN is not enough alone: add the
+direct cable and choose 2, or run replication on the gateway's network and
+choose 1. Details:
 https://docs.vates.tech/tech-preview/twinstor/installation/#pick-your-topology
 ";
+
+/// The two network modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    FateShared,
+    Arbitrated,
+}
+
+/// The answer to the topology question; None for anything that is not one
+/// of the two choices, so that a typo never picks a mode.
+fn parse_mode(answer: &str) -> Option<Mode> {
+    match answer.trim().to_lowercase().as_str() {
+        "1" | "f" | "fate-shared" => Some(Mode::FateShared),
+        "2" | "a" | "arbitrated" => Some(Mode::Arbitrated),
+        _ => None,
+    }
+}
+
+/// The default answer to the topology question. A network addressed as a
+/// cable makes arbitrated the default. One that only may be a cable leaves
+/// no default: the operator has to say which it is.
+fn default_mode(kinds: &[LinkKind]) -> Option<&'static str> {
+    if kinds.contains(&LinkKind::Cable) {
+        Some("2")
+    } else if kinds.contains(&LinkKind::PeerOnly) {
+        None
+    } else {
+        Some("1")
+    }
+}
+
+/// The line under the topology question about a network that is, or may
+/// be, a cable between the two hosts. A fact for a point-to-point netmask,
+/// a condition when only the bridge's table says so.
+fn wiring_hint(nets: &[PeerNetwork], kinds: &[LinkKind]) -> Option<String> {
+    let first = |wanted: LinkKind| {
+        nets.iter()
+            .zip(kinds)
+            .find(|(_, k)| **k == wanted)
+            .map(|(n, _)| n)
+    };
+    let text = if let Some(n) = first(LinkKind::Cable) {
+        format!(
+            "\"{}\" (local {}, peer {}) looks like a cable between the two hosts: with a \
+             cable, choose 2.",
+            n.name, n.local_ip, n.peer_ip
+        )
+    } else if let Some(n) = first(LinkKind::PeerOnly) {
+        format!(
+            "Only the other host was seen on \"{}\" (local {}, peer {}). If it is a cable \
+             between the two hosts, choose 2.",
+            n.name, n.local_ip, n.peer_ip
+        )
+    } else {
+        return None;
+    };
+    Some(crate::layout::wrap(&text, 80))
+}
+
+/// The network question, which names what the answer carries in each mode.
+fn network_question(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Arbitrated => {
+            "\
+Which switched network connects the two hosts? In arbitrated mode it carries
+the storage traffic (iSCSI) to the other host and is the fallback path for
+replication. The cable itself is the next question: do not pick it here.
+"
+        }
+        Mode::FateShared => {
+            "\
+Which network should carry the replication (every write is copied to the other
+host over it) and the storage traffic (iSCSI)? In fate-shared mode it must be
+the gateway's network.
+"
+        }
+    }
+}
+
+/// The same question when the two hosts share a single network.
+fn only_network_question(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Arbitrated => {
+            "Use it as the switched network (iSCSI, and the fallback for replication)?"
+        }
+        Mode::FateShared => "Use this network to reach the other node?",
+    }
+}
+
+/// The marker after a network in the lists.
+fn network_tag(is_management: bool, kind: LinkKind) -> &'static str {
+    match (is_management, kind) {
+        (true, _) => " [management]",
+        (false, LinkKind::Cable) => " (looks like a cable between the hosts)",
+        (false, LinkKind::PeerOnly) => " (only the other host was seen on it)",
+        (false, _) => "",
+    }
+}
+
+/// One network of a list, without its number.
+fn network_entry(n: &PeerNetwork, kind: LinkKind) -> String {
+    format!(
+        "{} ({}): local {}, peer {}{}",
+        n.name,
+        vlan_label(n.vlan),
+        n.local_ip,
+        n.peer_ip,
+        network_tag(n.is_management, kind)
+    )
+}
+
+/// A numbered list entry, wrapped under its text so that a long network
+/// name does not push the line past the screen.
+fn list_entry(number: usize, text: &str) -> String {
+    let prefix = format!("  {number}) ");
+    format!(
+        "{prefix}{}",
+        crate::layout::wrap_hanging(text, prefix.len(), 80)
+    )
+}
+
+/// Whether picking this network as the switched one asks for a
+/// confirmation: in arbitrated mode, a network that is or may be the cable
+/// belongs to the next question.
+fn switched_pick_needs_confirmation(mode: Mode, kind: LinkKind) -> bool {
+    mode == Mode::Arbitrated && matches!(kind, LinkKind::Cable | LinkKind::PeerOnly)
+}
+
+/// What the wizard says before that confirmation.
+fn switched_pick_caution(name: &str, kind: LinkKind) -> String {
+    let text = if kind == LinkKind::Cable {
+        format!(
+            "\"{name}\" looks like the cable between the two hosts. The cable is the next \
+             question; here, pick the network that goes through a switch."
+        )
+    } else {
+        format!(
+            "Only the other host was seen on \"{name}\". If it is the cable between the two \
+             hosts, it is the next question; here, pick the network that goes through a switch."
+        )
+    };
+    format!("  {}", crate::layout::wrap_hanging(&text, 2, 80))
+}
+
+/// Why a shared network is not offered as the direct link. A cable has no
+/// gateway on it and never carries the management traffic.
+fn not_a_direct_link(
+    is_switched_pick: bool,
+    is_management: bool,
+    on_gateway_network: bool,
+) -> Option<&'static str> {
+    if is_switched_pick {
+        Some("it is the switched network, which carries iSCSI and the fallback for replication")
+    } else if is_management {
+        Some("it is the management network, which goes through a switch")
+    } else if on_gateway_network {
+        Some("it is the gateway's network, which goes through a switch")
+    } else {
+        None
+    }
+}
+
+/// The lines under the direct-link list that say which networks are
+/// missing from it, and why.
+fn not_listed_note(left_out: &[(&str, &str)]) -> Option<String> {
+    let lines: Vec<String> = left_out
+        .iter()
+        .filter(|(name, _)| !name.is_empty())
+        .map(|(name, why)| {
+            format!(
+                "  {}",
+                crate::layout::wrap_hanging(&format!("(\"{name}\" is not listed: {why}.)"), 2, 80)
+            )
+        })
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// The default answer of the direct-link list: the only candidate addressed
+/// as a cable, when there is exactly one. Anything else would be a guess.
+fn direct_link_default(kinds: &[LinkKind]) -> Option<usize> {
+    let mut cables = kinds
+        .iter()
+        .enumerate()
+        .filter(|(_, k)| **k == LinkKind::Cable)
+        .map(|(i, _)| i);
+    match (cables.next(), cables.next()) {
+        (Some(i), None) => Some(i),
+        _ => None,
+    }
+}
+
+/// The name of the picked network when it is addressed as a cable. A
+/// network that only may be one is left to what the routes say.
+fn picked_cable<'a>(
+    picked: Option<usize>,
+    nets: &'a [PeerNetwork],
+    kinds: &[LinkKind],
+) -> Option<&'a str> {
+    let i = picked?;
+    (kinds.get(i) == Some(&LinkKind::Cable)).then(|| nets[i].name.as_str())
+}
+
+/// Whether the typed answer keeps fate-shared mode on a network that can
+/// fail alone. Anything else goes back to the wiring question.
+fn keeps_fate_shared(typed: &str) -> bool {
+    typed
+        .trim()
+        .eq_ignore_ascii_case(crate::layout::SEPARATE_NETWORK_CONFIRMATION)
+}
+
+/// Whether to tell an arbitrated pool that its switched network is not the
+/// gateway's, and offer another pick: with the cable down, replication
+/// falls back to a network that can fail while the gateway still answers.
+fn switched_network_off_gateway(
+    mode: Mode,
+    picked: Option<usize>,
+    fate: &crate::layout::GatewayFate,
+) -> bool {
+    mode == Mode::Arbitrated
+        && picked.is_some()
+        && matches!(fate, crate::layout::GatewayFate::Separate { .. })
+}
+
+const SWITCHED_NOT_GATEWAY_NOTE: &str = "\
+  note: this network is not the gateway's. If you can, pick the gateway's
+        network here: a host that loses both the cable and that network then
+        also loses the gateway, and knows it is the one cut off.";
+
+/// The note for a fate-shared pool with no default gateway: the ping targets
+/// decide alone, so they must sit on the replication network.
+const TARGETS_ONLY_NOTE: &str = "\
+  note: this pool has no default gateway, so the ping targets asked below are
+        the only tiebreaker. Give addresses on this network (a switch IP, for
+        example): a target on another network would let both hosts keep
+        running when this one fails.";
+
+/// The mode line of the summary.
+fn mode_summary(direct_ip: Option<IpAddr>, separate_network: bool) -> String {
+    match (direct_ip, separate_network) {
+        (Some(d), _) => format!(
+            "arbitrated: replication on the direct link to {d},\n\
+             \x20          iSCSI and the fallback on the peer address above"
+        ),
+        (None, false) => "fate-shared (one network)".to_string(),
+        (None, true) => "fate-shared, kept on a network separate from the gateway's".to_string(),
+    }
+}
+
+/// What a host is told when the other one already runs TwinStor.
+fn second_host_announcement(peer: &str, inherited: bool) -> String {
+    let what_next = if inherited {
+        format!(
+            "Shared settings are inherited from it; you only choose this host's disk\n\
+             and paste the CHAP password {peer} printed."
+        )
+    } else {
+        format!("Have the CHAP password {peer} printed ready to paste when asked below.")
+    };
+    format!(
+        "{peer} already runs TwinStor and is waiting for this host.\n\
+         This host joins it as the second host and creates the shared SR.\n\
+         {what_next}"
+    )
+}
+
+/// What the first host's operator chose for the networks between the hosts.
+struct NetworkChoices {
+    peer_ip: IpAddr,
+    local_ip: Option<IpAddr>,
+    direct_ip: Option<IpAddr>,
+    /// Fate-shared mode kept, by typed confirmation, on a network that can
+    /// fail while the gateway still answers.
+    separate_network: bool,
+}
+
+/// Ask which network reaches the other host. Returns the peer's address,
+/// this host's when known, and the index of the picked network in `nets`.
+fn ask_peer_network(
+    nets: &[PeerNetwork],
+    kinds: &[LinkKind],
+    mode: Mode,
+) -> Result<(IpAddr, Option<IpAddr>, Option<usize>)> {
+    if nets.len() >= 2 {
+        print!("{}", network_question(mode));
+        for (i, n) in nets.iter().enumerate() {
+            println!("{}", list_entry(i + 1, &network_entry(n, kinds[i])));
+        }
+        loop {
+            let a = ask("Choice", Some("1"))?; // management sorts first
+            let i = match a.parse::<usize>() {
+                Ok(k) if k >= 1 && k <= nets.len() => k - 1,
+                _ => {
+                    println!("  pick a number from the list");
+                    continue;
+                }
+            };
+            let n = &nets[i];
+            // The hint can be wrong on a quiet switched network, so the
+            // operator may insist.
+            if switched_pick_needs_confirmation(mode, kinds[i]) {
+                println!("{}", switched_pick_caution(&n.name, kinds[i]));
+                if !ask_yes_no(
+                    &format!("  Use \"{}\" as the switched network anyway?", n.name),
+                    false,
+                )? {
+                    continue;
+                }
+            }
+            return Ok((n.peer_ip, Some(n.local_ip), Some(i)));
+        }
+    } else if let Some(n) = nets.first() {
+        println!(
+            "Found the other host at {} on \"{}\" ({}).",
+            n.peer_ip,
+            n.name,
+            vlan_label(n.vlan)
+        );
+        if ask_yes_no(only_network_question(mode), true)? {
+            Ok((n.peer_ip, Some(n.local_ip), Some(0)))
+        } else {
+            Ok((ask_ip("Other node's IP address")?, None, None))
+        }
+    } else {
+        // No XAPI data (not a 2-host pool, or toolstack down): ask directly.
+        println!("Could not detect the other host automatically.");
+        Ok((ask_ip("Other node's IP address")?, None, None))
+    }
+}
+
+/// The first host's network questions: the wiring first, then the network
+/// that reaches the other host (whose role depends on the wiring), then the
+/// direct link in arbitrated mode. Fate-shared mode on a network that can
+/// fail while the gateway still answers needs a typed confirmation, whether
+/// it was chosen outright or as the way out of the direct-link question;
+/// without it the questions start again.
+async fn ask_first_host_networks(
+    nets: &[PeerNetwork],
+    kinds: &[LinkKind],
+    peer: &str,
+) -> Result<NetworkChoices> {
+    use crate::layout::{FateSharedCheck, SEPARATE_NETWORK_CONFIRMATION};
+    let hint = wiring_hint(nets, kinds);
+    loop {
+        print!("{TOPOLOGY_QUESTION}");
+        if let Some(hint) = &hint {
+            println!("{hint}");
+        }
+        let mode = loop {
+            match parse_mode(&ask("Choice", default_mode(kinds))?) {
+                Some(mode) => break mode,
+                None => println!("  answer 1 (fate-shared) or 2 (arbitrated)"),
+            }
+        };
+        if mode == Mode::Arbitrated {
+            println!("\n{ARBITRATED_MODE_NOTE}");
+        }
+        println!();
+        let (peer_ip, local_ip, picked, fate) = loop {
+            let (peer_ip, local_ip, picked) = ask_peer_network(nets, kinds, mode)?;
+            let fate = crate::layout::observe_gateway_fate(peer_ip).await;
+            if switched_network_off_gateway(mode, picked, &fate) {
+                println!("{SWITCHED_NOT_GATEWAY_NOTE}");
+                if nets.len() >= 2 && ask_yes_no("  Pick another network?", false)? {
+                    println!();
+                    continue;
+                }
+            }
+            break (peer_ip, local_ip, picked, fate);
+        };
+        if mode == Mode::Arbitrated {
+            println!();
+            if let Some(direct_ip) = resolve_direct_link(nets, kinds, peer_ip, peer, true).await? {
+                return Ok(NetworkChoices {
+                    peer_ip,
+                    local_ip,
+                    direct_ip: Some(direct_ip),
+                    separate_network: false,
+                });
+            }
+            // The operator left arbitrated mode for fate-shared.
+        }
+        let cable = picked_cable(picked, nets, kinds);
+        let mut separate_network = false;
+        match crate::layout::fate_shared_check(&fate, cable.is_some()) {
+            FateSharedCheck::NeedsOverride => {
+                println!(
+                    "\n{}",
+                    crate::layout::separate_network_warning(peer_ip, &fate, cable)
+                );
+                let typed = ask(
+                    &format!(
+                        "Type '{SEPARATE_NETWORK_CONFIRMATION}' to keep fate-shared mode on this \
+                         network (anything else\ngoes back to the wiring question)"
+                    ),
+                    None,
+                )?;
+                if !keeps_fate_shared(&typed) {
+                    println!("\nBack to the wiring question.\n");
+                    continue;
+                }
+                separate_network = true;
+            }
+            FateSharedCheck::TargetsOnly => println!("{TARGETS_ONLY_NOTE}"),
+            FateSharedCheck::Fits | FateSharedCheck::Unchecked => {}
+        }
+        return Ok(NetworkChoices {
+            peer_ip,
+            local_ip,
+            direct_ip: None,
+            separate_network,
+        });
+    }
+}
 
 /// Run the interactive wizard. Returns `Some(params)` when a (re)install
 /// should proceed, `None` when the session was handled in place (status
@@ -2489,6 +3044,12 @@ pub async fn run() -> Result<Option<SetupParams>> {
     // them, so the operator only picks this host's own backing device (+ pastes
     // the CHAP password). None = first node / no handoff: ask everything.
     let inherited = crate::setup::inherited_shared_setup().await;
+    // What the first host's operator answers; a second host follows it.
+    let mut first_direct_ip: Option<IpAddr> = None;
+    let mut separate_network = false;
+    // Whether the operator was told that the other host already runs
+    // TwinStor: once, and before the first question.
+    let mut peer_announced = false;
 
     let (peer_ip, local_ip): (IpAddr, Option<IpAddr>) = if let Some(inh) = &inherited {
         // Match the same replication network the first node chose, keyed by the
@@ -2508,53 +3069,27 @@ pub async fn run() -> Result<Option<SetupParams>> {
             );
             (inh.peer_ip, None)
         }
-    } else if nets.len() >= 2 {
-        println!("Which network should carry the replication (every write is copied to the other");
-        println!("host over it) and the storage traffic (iSCSI)?");
-        for (i, n) in nets.iter().enumerate() {
-            println!(
-                "  {}) {:<20} {:<9}  local {:<15} peer {}{}",
-                i + 1,
-                n.name,
-                vlan_label(n.vlan),
-                n.local_ip,
-                n.peer_ip,
-                if n.is_management {
-                    "  [management]"
-                } else {
-                    ""
-                }
-            );
-        }
-        let chosen = loop {
-            let a = ask("Choice", Some("1"))?; // management sorts first
-            match a.parse::<usize>() {
-                Ok(k) if k >= 1 && k <= nets.len() => break &nets[k - 1],
-                _ => println!("  pick a number from the list"),
-            }
-        };
-        if !chosen.is_management {
-            println!("  note: replication will run on a non-management network. When asked");
-            println!("        for ping targets below, add one on this network (its gateway or");
-            println!("        a switch IP) so a partition of just this network is detected.");
-        }
-        (chosen.peer_ip, Some(chosen.local_ip))
-    } else if let Some(n) = nets.first() {
-        println!(
-            "Found the other host at {} on \"{}\" ({}).",
-            n.peer_ip,
-            n.name,
-            vlan_label(n.vlan)
-        );
-        if ask_yes_no("Use this network to reach the other node?", true)? {
-            (n.peer_ip, Some(n.local_ip))
-        } else {
-            (ask_ip("Other node's IP address")?, None)
-        }
     } else {
-        // No XAPI data (not a 2-host pool, or toolstack down): ask directly.
-        println!("Could not detect the other host automatically.");
-        (ask_ip("Other node's IP address")?, None)
+        // The bridge reads, the pings and the port probes below take a
+        // few seconds with nothing else on the screen.
+        println!("Checking how the two hosts are wired...");
+        // No handoff record, yet the other host may already run TwinStor
+        // (the record is cleared once both hosts are set up): its DRBD port
+        // answers on one of the shared networks.
+        for n in &nets {
+            if peer_drbd_listening(n.peer_ip).await {
+                println!("{}\n", second_host_announcement(&peer_label, false));
+                peer_announced = true;
+                break;
+            }
+        }
+        let kinds = classify_links(&nets).await;
+        // The first host: the wiring question comes before the network one,
+        // because what the picked network carries depends on the mode.
+        let first = ask_first_host_networks(&nets, &kinds, &peer_label).await?;
+        first_direct_ip = first.direct_ip;
+        separate_network = first.separate_network;
+        (first.peer_ip, first.local_ip)
     };
     println!();
 
@@ -2562,24 +3097,20 @@ pub async fn run() -> Result<Option<SetupParams>> {
     // already up and creates the shared SR, and just needs node A's CHAP
     // password. An inherited handoff is the strong signal; fall back to a live
     // DRBD-port probe when there is none (e.g. the key was already cleared).
-    let peer_already_up = inherited.is_some() || peer_drbd_listening(peer_ip).await;
+    let peer_already_up =
+        inherited.is_some() || peer_announced || peer_drbd_listening(peer_ip).await;
     let peer_name = peer_label;
-    if peer_already_up {
-        println!("{peer_name} already runs TwinStor and is waiting for this host.");
-        println!("This host joins it as the second host and creates the shared SR.");
-        if inherited.is_some() {
-            println!("Shared settings are inherited from it; you only choose this host's disk");
-            println!("and paste the CHAP password {peer_name} printed.");
-        } else {
-            println!("Have the CHAP password {peer_name} printed ready to paste when asked below.");
-        }
-        println!();
+    if peer_already_up && !peer_announced {
+        println!(
+            "{}\n",
+            second_host_announcement(&peer_name, inherited.is_some())
+        );
     }
 
     // 1b. Topology mode. Inherited from the first node when this is the second
-    // node (it must match), otherwise asked: fate-shared (one network, which
-    // includes a stacked or MLAG switch pair) is the default; arbitrated is for
-    // replication on a network separate from the gateway, plus a direct cable.
+    // node (it must match), otherwise asked above: fate-shared (one network,
+    // which includes a stacked or MLAG switch pair) is the default; arbitrated
+    // is for a cable between the two hosts.
     let direct_ip: Option<IpAddr> = if let Some(inh) = &inherited {
         if inh.arbitrated {
             println!(
@@ -2591,19 +3122,32 @@ pub async fn run() -> Result<Option<SetupParams>> {
             println!(
                 "Topology: fate-shared, chosen on {peer_name}: one network carries everything."
             );
+            // The mode was decided on the first host. Where it sits on a
+            // network that can fail while the gateway still answers, say so
+            // and follow, instead of failing this host on a choice already
+            // made.
+            let fate = crate::layout::observe_gateway_fate(peer_ip).await;
+            if crate::layout::fate_shared_check(&fate, false)
+                == crate::layout::FateSharedCheck::NeedsOverride
+            {
+                println!(
+                    "\n{}",
+                    crate::layout::followed_separate_network_warning(
+                        peer_ip,
+                        &fate,
+                        &crate::layout::Decided::FirstHost(peer_name.clone()),
+                    )
+                );
+                separate_network = true;
+            }
             None
         }
     } else {
-        print!("{TOPOLOGY_QUESTION}");
-        let mode = ask("Choice", Some("1"))?.trim().to_lowercase();
-        if matches!(mode.as_str(), "2" | "a" | "arbitrated") {
-            println!("\n{ARBITRATED_MODE_NOTE}\n");
-            resolve_direct_link(&nets, peer_ip, &peer_name, true).await?
-        } else {
-            None
-        }
+        first_direct_ip
     };
-    println!();
+    if inherited.is_some() {
+        println!();
+    }
 
     // 2. Backing device: a free whole disk or a free partition (on the system
     // disk, only a TwinStor-labeled one or the carve below). Partition contents
@@ -2855,10 +3399,7 @@ pub async fn run() -> Result<Option<SetupParams>> {
     // 4. Summary + explicit destructive confirmation
     println!("\nSummary:");
     println!("  peer:    {peer_ip}");
-    match direct_ip {
-        Some(d) => println!("  mode:    arbitrated (direct link to {d})"),
-        None => println!("  mode:    fate-shared (one network)"),
-    }
+    println!("  mode:    {}", mode_summary(direct_ip, separate_network));
     println!("  device:  {} (will be wiped)", backing_device.display());
     println!(
         "  sync:    {}",
@@ -2889,6 +3430,7 @@ pub async fn run() -> Result<Option<SetupParams>> {
         chap_password,
         ping_targets,
         direct_ip,
+        allow_separate_replication_network: separate_network,
         allow_no_tiebreaker,
         from_wizard: true,
         yes: true,
@@ -2911,6 +3453,12 @@ mod tests {
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    /// The text on one line, so that a check does not depend on where a
+    /// wrapped sentence breaks.
+    fn flat(text: &str) -> String {
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
     #[test]
@@ -3031,11 +3579,413 @@ mod tests {
 
     #[test]
     fn the_topology_question_matches_the_docs() {
-        // A stacked or MLAG pair is one network: fate-shared, the default.
-        assert!(TOPOLOGY_QUESTION.contains("MLAG"));
-        assert!(!TOPOLOGY_QUESTION.contains("redundant networks"));
-        assert!(TOPOLOGY_QUESTION.contains("#pick-your-topology"));
-        assert!(TOPOLOGY_QUESTION.lines().all(|l| l.len() <= 80));
+        let q = TOPOLOGY_QUESTION;
+        // A stacked or MLAG pair is one network: fate-shared.
+        assert!(q.contains("MLAG"));
+        assert!(!q.contains("redundant networks"));
+        assert!(q.contains("#pick-your-topology"));
+        assert!(q.lines().all(|l| l.len() <= 80));
+        // The docs' lead: the cable decides, not the number of switches.
+        assert!(q.contains(
+            "The number of switches or network cards does\n\
+             not decide the mode. What decides is a direct cable between the two hosts:"
+        ));
+        assert!(
+            q.contains("  1) fate-shared: without one. Replication runs on the gateway's network,")
+        );
+        assert!(q.contains("  2) arbitrated: with one. Replication runs on the cable,"));
+        // The bare question made an operator with a switch and a cable
+        // answer "no": it does not label the choices.
+        assert!(!q.contains("no, because") && !q.contains("yes, because"));
+        // The reason follows, in the docs' words.
+        assert!(q.contains("each one pings the gateway to know\nwhether it is the one cut off"));
+        assert!(q.contains("only if a host that loses the\nother also loses the gateway"));
+        // Arbitrated is defined by the direct cable, never by a storage
+        // network: its option says one switch is enough and names neither.
+        let start = q.find("  2) arbitrated").unwrap();
+        let end = start + q[start..].find("\nWhy:").unwrap();
+        let arbitrated = &q[start..end];
+        assert!(arbitrated.contains("One switch and the cable are\n     enough"));
+        assert!(arbitrated.contains("a second switch is optional"));
+        for word in ["storage", "VLAN", "its own network", "separate"] {
+            assert!(!arbitrated.contains(word), "{word}");
+        }
+        assert!(!q.contains("storage switches or a storage VLAN"));
+        assert!(q.contains(
+            "A storage network on its own switches or VLAN is not enough alone: add the\n\
+             direct cable and choose 2"
+        ));
+        // Nothing steers a pool that has a cable to fate-shared.
+        assert!(!q.contains("most setups") && !q.contains("If unsure"));
+    }
+
+    #[test]
+    fn only_the_two_choices_answer_the_topology_question() {
+        for a in ["1", " 1 ", "f", "F", "fate-shared", "Fate-Shared"] {
+            assert_eq!(parse_mode(a), Some(Mode::FateShared), "{a}");
+        }
+        for a in ["2", " 2 ", "a", "A", "arbitrated", "Arbitrated"] {
+            assert_eq!(parse_mode(a), Some(Mode::Arbitrated), "{a}");
+        }
+        // A typo, or Enter with no default, never picks a mode.
+        for a in ["", "yes", "y", "n", "2)", "2.", "two", "22", "12", "0", "3"] {
+            assert_eq!(parse_mode(a), None, "{a}");
+        }
+    }
+
+    #[test]
+    fn the_default_mode_follows_what_the_networks_look_like() {
+        use LinkKind::*;
+        // Nothing looks like a cable: fate-shared.
+        assert_eq!(default_mode(&[]), Some("1"));
+        assert_eq!(default_mode(&[Switched, Unknown]), Some("1"));
+        // A network addressed as a cable: arbitrated.
+        assert_eq!(default_mode(&[Switched, Cable]), Some("2"));
+        assert_eq!(default_mode(&[PeerOnly, Cable]), Some("2"));
+        // A network that only may be one: the operator has to say.
+        assert_eq!(default_mode(&[Switched, PeerOnly]), None);
+    }
+
+    fn net(name: &str, peer: &str, management: bool) -> PeerNetwork {
+        PeerNetwork {
+            name: name.to_string(),
+            vlan: -1,
+            local_ip: ip("198.51.100.1"),
+            peer_ip: ip(peer),
+            is_management: management,
+            point_to_point: false,
+            device: "eth3".to_string(),
+            peer_pif: String::new(),
+        }
+    }
+
+    #[test]
+    fn the_wiring_hint_is_a_fact_only_for_a_point_to_point_link() {
+        use LinkKind::*;
+        let nets = [
+            net("Pool-wide network associated with eth0", "192.0.2.12", true),
+            net(
+                "Pool-wide network associated with eth3",
+                "198.51.100.2",
+                false,
+            ),
+        ];
+        let fact = wiring_hint(&nets, &[Switched, Cable]).unwrap();
+        assert!(flat(&fact).contains("eth3\" (local 198.51.100.1, peer 198.51.100.2) looks like"));
+        assert!(flat(&fact).ends_with("with a cable, choose 2."));
+        // The bridge's table alone: a condition, not a statement.
+        let hedged = wiring_hint(&nets, &[Switched, PeerOnly]).unwrap();
+        assert!(flat(&hedged).starts_with("Only the other host was seen on \"Pool-wide"));
+        assert!(flat(&hedged).ends_with("If it is a cable between the two hosts, choose 2."));
+        assert!(!flat(&hedged).contains("looks like a cable"));
+        for hint in [&fact, &hedged] {
+            assert!(hint.lines().all(|l| l.len() <= 80), "{hint}");
+        }
+        // The netmask wins over the table when both are there.
+        let both = [
+            net("net-a", "198.51.100.2", false),
+            net("net-b", "203.0.113.2", false),
+        ];
+        assert!(
+            wiring_hint(&both, &[PeerOnly, Cable])
+                .unwrap()
+                .contains("\"net-b\"")
+        );
+        assert_eq!(wiring_hint(&nets, &[Switched, Unknown]), None);
+    }
+
+    #[test]
+    fn the_arbitrated_note_says_which_network_carries_what() {
+        let note = ARBITRATED_MODE_NOTE;
+        assert!(note.contains("replication runs over the direct cable"));
+        assert!(note.contains("storage traffic (iSCSI) to the other host"));
+        assert!(note.contains("fallback path for replication"));
+        assert!(note.lines().all(|l| l.len() <= 80));
+    }
+
+    #[test]
+    fn the_network_question_names_what_the_answer_carries() {
+        let arbitrated = network_question(Mode::Arbitrated);
+        assert!(arbitrated.contains("switched network"));
+        assert!(arbitrated.contains("(iSCSI)") && arbitrated.contains("fallback path"));
+        assert!(arbitrated.contains("do not pick it here"));
+        let fate_shared = network_question(Mode::FateShared);
+        assert!(fate_shared.contains("replication") && fate_shared.contains("(iSCSI)"));
+        assert!(fate_shared.contains("gateway's network"));
+        for text in [
+            arbitrated,
+            fate_shared,
+            SWITCHED_NOT_GATEWAY_NOTE,
+            TARGETS_ONLY_NOTE,
+        ] {
+            assert!(text.lines().all(|l| l.len() <= 80), "{text}");
+        }
+        assert!(only_network_question(Mode::Arbitrated).contains("switched network"));
+        assert!(!only_network_question(Mode::FateShared).contains("switched"));
+        // No note tells the operator to put a ping target on a cable.
+        assert!(!SWITCHED_NOT_GATEWAY_NOTE.contains("ping target"));
+    }
+
+    #[test]
+    fn a_cable_is_told_from_a_switched_network() {
+        // Other devices behind the port: a switch, even with a /30.
+        assert_eq!(link_kind(false, true, Some(2)), LinkKind::Switched);
+        assert_eq!(link_kind(true, true, Some(1)), LinkKind::Switched);
+        // A point-to-point netmask, readable bridge or not.
+        assert_eq!(link_kind(true, false, None), LinkKind::Cable);
+        assert_eq!(link_kind(true, false, Some(0)), LinkKind::Cable);
+        assert_eq!(link_kind(true, true, Some(0)), LinkKind::Cable);
+        // Only the peer behind the port: a cable, or a switch with only
+        // the two hosts on it. A weaker kind of evidence.
+        assert_eq!(link_kind(false, true, Some(0)), LinkKind::PeerOnly);
+        // An empty table proves nothing, and neither does an unreadable one.
+        assert_eq!(link_kind(false, false, Some(0)), LinkKind::Unknown);
+        assert_eq!(link_kind(false, false, None), LinkKind::Unknown);
+        assert_eq!(link_kind(false, true, None), LinkKind::Unknown);
+
+        // The management network is the switched one, and a VLAN is never
+        // taken for a cable, whatever its netmask: neither is probed.
+        assert_eq!(preset_link_kind(true, -1), Some(LinkKind::Switched));
+        assert_eq!(preset_link_kind(true, 12), Some(LinkKind::Switched));
+        assert_eq!(preset_link_kind(false, 12), Some(LinkKind::Unknown));
+        assert_eq!(preset_link_kind(false, 0), Some(LinkKind::Unknown));
+        assert_eq!(preset_link_kind(false, -1), None);
+
+        let fdb = " port  VLAN  MAC                Age\n\
+                   \x20   1     0  aa:bb:cc:00:00:01    3\n\
+                   \x20   2     0  aa:bb:cc:00:00:02    1\n";
+        assert!(mac_on_port(fdb, "1", "AA:BB:CC:00:00:01"));
+        assert!(!mac_on_port(fdb, "2", "aa:bb:cc:00:00:01"));
+        assert!(!mac_on_port("", "1", "aa:bb:cc:00:00:01"));
+        assert!(!mac_on_port(fdb, "1", ""));
+    }
+
+    #[test]
+    fn a_nic_with_vlans_resolves_to_its_untagged_pif() {
+        let pifs = [
+            ("uuid-vlan".to_string(), "12".to_string()),
+            ("uuid-nic".to_string(), "-1".to_string()),
+        ];
+        assert_eq!(untagged_pif(&pifs).as_deref(), Some("uuid-nic"));
+        assert_eq!(untagged_pif(&pifs[..1]), None);
+        assert_eq!(untagged_pif(&[]), None);
+    }
+
+    #[test]
+    fn the_lists_say_what_a_network_is_and_stay_on_the_screen() {
+        use LinkKind::*;
+        assert_eq!(network_tag(true, Switched), " [management]");
+        assert!(network_tag(false, Cable).contains("looks like a cable"));
+        // The hedged tag states what was seen, not what the network is.
+        assert_eq!(
+            network_tag(false, PeerOnly),
+            " (only the other host was seen on it)"
+        );
+        assert_eq!(network_tag(false, Switched), "");
+        assert_eq!(network_tag(false, Unknown), "");
+
+        let short = list_entry(
+            2,
+            &network_entry(&net("net-A", "198.51.100.2", false), Cable),
+        );
+        assert_eq!(
+            short,
+            "  2) net-A (untagged): local 198.51.100.1, peer 198.51.100.2 (looks like a cable\n\
+             \x20    between the hosts)"
+        );
+        // XCP-ng's default network names, with the longest tag.
+        let mut long = net(
+            "Pool-wide network associated with eth3",
+            "198.51.100.2",
+            false,
+        );
+        long.local_ip = ip("192.168.100.101");
+        long.peer_ip = ip("192.168.100.102");
+        long.vlan = 1234;
+        for kind in [Cable, PeerOnly, Switched] {
+            let entry = list_entry(10, &network_entry(&long, kind));
+            assert!(entry.lines().all(|l| l.len() <= 80), "{entry}");
+            assert!(
+                entry.lines().skip(1).all(|l| l.starts_with("      ")),
+                "{entry}"
+            );
+        }
+        long.is_management = true;
+        let entry = list_entry(1, &network_entry(&long, Switched));
+        assert!(entry.ends_with("[management]") && entry.contains("(VLAN 1234)"));
+        assert!(entry.lines().all(|l| l.len() <= 80), "{entry}");
+    }
+
+    #[test]
+    fn a_likely_cable_picked_as_the_switched_network_is_questioned() {
+        use LinkKind::*;
+        for kind in [Cable, PeerOnly] {
+            assert!(switched_pick_needs_confirmation(Mode::Arbitrated, kind));
+            // In fate-shared mode the routes decide, after the pick.
+            assert!(!switched_pick_needs_confirmation(Mode::FateShared, kind));
+        }
+        for kind in [Switched, Unknown] {
+            assert!(!switched_pick_needs_confirmation(Mode::Arbitrated, kind));
+        }
+        let fact = switched_pick_caution("net-A", Cable);
+        assert!(flat(&fact).starts_with("\"net-A\" looks like the cable between the two hosts."));
+        let hedged = switched_pick_caution("Pool-wide network associated with eth3", PeerOnly);
+        assert!(flat(&hedged).starts_with("Only the other host was seen on \"Pool-wide"));
+        assert!(flat(&hedged).contains("If it is the cable"));
+        for text in [&fact, &hedged] {
+            assert!(flat(text).contains("pick the network that goes through a switch"));
+            assert!(
+                text.lines().all(|l| l.len() <= 80 && l.starts_with("  ")),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_direct_link_list_leaves_out_what_goes_through_a_switch() {
+        // The network picked as the switched one.
+        assert!(
+            not_a_direct_link(true, true, false)
+                .unwrap()
+                .contains("switched network")
+        );
+        // The management network and the gateway's network: never a cable.
+        assert!(
+            not_a_direct_link(false, true, false)
+                .unwrap()
+                .contains("management network")
+        );
+        assert!(
+            not_a_direct_link(false, false, true)
+                .unwrap()
+                .contains("gateway's network")
+        );
+        assert_eq!(not_a_direct_link(false, false, false), None);
+
+        let note = not_listed_note(&[
+            ("net-LAN", not_a_direct_link(true, true, false).unwrap()),
+            (
+                "Pool-wide network associated with eth1",
+                not_a_direct_link(false, false, true).unwrap(),
+            ),
+        ])
+        .unwrap();
+        assert!(flat(&note).starts_with("(\"net-LAN\" is not listed: it is the switched network,"));
+        assert!(flat(&note).contains("eth1\" is not listed: it is the gateway's network"));
+        assert!(
+            note.lines().all(|l| l.len() <= 80 && l.starts_with("  ")),
+            "{note}"
+        );
+        // A peer address typed by hand matches no network: nothing to explain.
+        assert_eq!(not_listed_note(&[]), None);
+    }
+
+    #[test]
+    fn the_direct_link_default_is_the_only_network_addressed_as_a_cable() {
+        use LinkKind::*;
+        assert_eq!(direct_link_default(&[Cable]), Some(0));
+        assert_eq!(direct_link_default(&[Cable, PeerOnly, Unknown]), Some(0));
+        // Two of them, or none: a guess.
+        assert_eq!(direct_link_default(&[Cable, Cable]), None);
+        assert_eq!(direct_link_default(&[PeerOnly]), None);
+        assert_eq!(direct_link_default(&[Unknown, Switched]), None);
+        assert_eq!(direct_link_default(&[]), None);
+    }
+
+    #[test]
+    fn fate_shared_on_a_cable_is_kept_only_by_the_typed_phrase() {
+        use LinkKind::*;
+        let nets = [
+            net("net-LAN", "192.0.2.12", true),
+            net("net-cable", "198.51.100.2", false),
+        ];
+        // Only a network addressed as a cable is called one.
+        assert_eq!(
+            picked_cable(Some(1), &nets, &[Switched, Cable]),
+            Some("net-cable")
+        );
+        assert_eq!(picked_cable(Some(1), &nets, &[Switched, PeerOnly]), None);
+        assert_eq!(picked_cable(Some(0), &nets, &[Switched, Cable]), None);
+        // An address typed by hand.
+        assert_eq!(picked_cable(None, &nets, &[Switched, Cable]), None);
+
+        for typed in ["fate-shared", " Fate-Shared "] {
+            assert!(keeps_fate_shared(typed), "{typed}");
+        }
+        // Anything else goes back to the wiring question.
+        for typed in ["", "yes", "y", "1", "fate shared", "arbitrated"] {
+            assert!(!keeps_fate_shared(typed), "{typed}");
+        }
+    }
+
+    #[test]
+    fn an_arbitrated_pool_is_told_when_its_switched_network_is_not_the_gateways() {
+        use crate::layout::GatewayFate;
+        let separate = GatewayFate::Separate {
+            how: "is on xenbr2, and the gateway is on xenbr0".to_string(),
+        };
+        let shared = GatewayFate::Shared {
+            dev: "xenbr0".to_string(),
+        };
+        assert!(switched_network_off_gateway(
+            Mode::Arbitrated,
+            Some(1),
+            &separate
+        ));
+        assert!(!switched_network_off_gateway(
+            Mode::Arbitrated,
+            Some(0),
+            &shared
+        ));
+        // No gateway, or unreadable routes: nothing to prefer.
+        assert!(!switched_network_off_gateway(
+            Mode::Arbitrated,
+            Some(1),
+            &GatewayFate::NoGateway
+        ));
+        // An address typed by hand has no other network to offer.
+        assert!(!switched_network_off_gateway(
+            Mode::Arbitrated,
+            None,
+            &separate
+        ));
+        // Fate-shared mode has its own check.
+        assert!(!switched_network_off_gateway(
+            Mode::FateShared,
+            Some(1),
+            &separate
+        ));
+    }
+
+    #[test]
+    fn the_summary_says_what_each_network_carries() {
+        let arbitrated = mode_summary(Some(ip("192.168.100.102")), false);
+        assert!(
+            arbitrated.starts_with("arbitrated: replication on the direct link to 192.168.100.102")
+        );
+        assert!(arbitrated.contains("iSCSI and the fallback on the peer address above"));
+        // As printed, after the "  mode:    " label.
+        let printed = format!("  mode:    {arbitrated}");
+        assert!(printed.lines().all(|l| l.len() <= 80), "{printed}");
+        assert!(
+            printed
+                .lines()
+                .nth(1)
+                .unwrap()
+                .starts_with("           iSCSI")
+        );
+        assert_eq!(mode_summary(None, false), "fate-shared (one network)");
+        assert!(mode_summary(None, true).contains("separate from the gateway"));
+    }
+
+    #[test]
+    fn a_host_that_finds_the_other_one_running_is_told_so() {
+        let inherited = second_host_announcement("host-a", true);
+        assert!(inherited.starts_with("host-a already runs TwinStor and is waiting"));
+        assert!(inherited.contains("Shared settings are inherited from it"));
+        let bare = second_host_announcement("host-a", false);
+        assert!(bare.contains("Have the CHAP password host-a printed ready"));
+        assert!(!bare.contains("inherited"));
     }
 
     #[test]

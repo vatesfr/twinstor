@@ -66,6 +66,9 @@ struct Diagnosis {
     freeze_engaged: bool,
     // local.db ha_peers names the peer (None = unreadable)
     ha_peers_names_peer: Option<bool>,
+    // fate-shared only: whether the peer address is on the gateway's network
+    // (None = arbitrated, or nothing to compare)
+    network_line: Option<String>,
 }
 
 impl Diagnosis {
@@ -160,7 +163,17 @@ async fn diagnose(config: &Config) -> Diagnosis {
             .and_then(|db| crate::mgmt_reach::ha_peers_names(&db, &peer_uuid)),
         None => None,
     };
+    // Fate-shared mode is safe only where the peer and the gateway share a
+    // network; a pool set up otherwise keeps running, so say it here.
+    let network_line = if arbitrated {
+        None
+    } else {
+        let peer = config.network.peer_address;
+        let fate = crate::layout::observe_gateway_fate(peer).await;
+        crate::layout::doctor_line(peer, &fate, WARN)
+    };
     Diagnosis {
+        network_line,
         ha_peers_names_peer,
         storage,
         heal,
@@ -357,6 +370,10 @@ fn print_report(d: &Diagnosis) {
                 "reboot guard: not armed; arm it with: systemctl enable --now twinstor-reboot-drain.service\n"
             ),
         },
+    }
+
+    if let Some(line) = &d.network_line {
+        println!("{line}\n");
     }
 
     // HA timeout advice: a fate-shared split that does not heal within the XHA
@@ -809,6 +826,7 @@ mod tests {
     #[test]
     fn fix_blocked_while_healing_or_mid_episode() {
         let base = Diagnosis {
+            network_line: None,
             ha_peers_names_peer: None,
             storage: Some(healthy()),
             heal: None,
@@ -864,6 +882,7 @@ mod tests {
     // DrbdStatus/HealState aren't Clone; rebuild the parts the tests vary.
     fn cloneish(b: &Diagnosis) -> Diagnosis {
         Diagnosis {
+            network_line: b.network_line.clone(),
             ha_peers_names_peer: b.ha_peers_names_peer,
             storage: b.storage.as_ref().map(|_| healthy()),
             heal: None,

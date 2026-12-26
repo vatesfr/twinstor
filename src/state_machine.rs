@@ -1625,7 +1625,7 @@ struct SwitchProbe {
 /// The `dev` of the first line of an `ip route get <addr>` reply, when that
 /// route is directly connected: an answer through a gateway (`via`) or a
 /// local or non-unicast route says nothing about the switch.
-fn route_get_direct_dev(text: &str) -> Result<String, String> {
+pub(crate) fn route_get_direct_dev(text: &str) -> Result<String, String> {
     let line = text.lines().map(str::trim).find(|l| !l.is_empty());
     let Some(line) = line else {
         return Err("no route to the peer address".to_string());
@@ -1652,7 +1652,7 @@ fn route_get_direct_dev(text: &str) -> Result<String, String> {
 }
 
 /// The `dev` of the default route in `ip route show default` text.
-fn default_route_dev(text: &str) -> Option<String> {
+pub(crate) fn default_route_dev(text: &str) -> Option<String> {
     text.lines()
         .map(str::trim)
         .find(|l| l.starts_with("default"))?
