@@ -1899,12 +1899,28 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
     // fence time. With nothing reachable a partition freezes this node
     // instead of letting it serve, so surface the state before it matters.
     let mut tb_targets: Vec<String> = Vec::new();
-    if let Some(gw) = crate::setup::detect_default_gateway().await {
+    let default_gateway = crate::setup::detect_default_gateway().await;
+    if let Some(gw) = &default_gateway {
         tb_targets.push(format!("{gw} (gateway)"));
     }
     if let Ok(text) = tokio::fs::read_to_string(crate::setup::PING_TARGETS_PATH).await {
         tb_targets.extend(crate::setup::parse_ping_targets(&text));
     }
+
+    // What the daemon pings to tell whether this host still reaches the
+    // client network. A gateway that has not answered since boot impairs the
+    // isolation checks for as long as it lasts, like pool HA being off: it
+    // degrades the verdict under its own reason, and is never shown as an
+    // auto-heal stage, since nothing is healing.
+    let gateway_silent =
+        std::fs::read_to_string(crate::state_machine::CLIENT_NET_STATUS_PATH.as_str())
+            .ok()
+            .and_then(|t| {
+                crate::state_machine::client_net_silent_since_boot(
+                    &t,
+                    crate::heal_state::unix_now(),
+                )
+            });
 
     // Kernel/module coverage: warn before a reboot into a kernel that has no
     // DRBD module (a host that boots without storage after a kernel update).
@@ -2037,6 +2053,7 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
         || worst_cache > Sev::Good
         || mp_sev > Sev::Good
         || tb_sev > Sev::Good
+        || gateway_silent.is_some()
         || on_fallback
         || config_stale
         || cap_sev > Sev::Good
@@ -2085,6 +2102,11 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
                 "volatile write cache on a backing disk (not durable)".to_string()
             } else if tb_targets.is_empty() {
                 "no partition tiebreaker configured".to_string()
+            } else if let Some(gw) = &gateway_silent {
+                format!(
+                    "the default gateway ({gw}) has not answered ping since this host booted \
+                     (see client net)"
+                )
             } else if let Some(r) = path_degraded
                 .as_ref()
                 .filter(|_| single_path_expected.is_none() && (!copying || mp_sev == Sev::Bad))
@@ -2246,6 +2268,17 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
                 tb_targets.join(", ")
             }
         );
+        if let Some(gw) = gateway_silent.as_ref().or(default_gateway.as_ref()) {
+            println!("client_network\t{gw} (gateway)");
+            println!(
+                "client_network_state\t{}",
+                if gateway_silent.is_some() {
+                    "silent-since-boot"
+                } else {
+                    "ok"
+                }
+            );
+        }
         if !missing_kernels.is_empty() {
             println!("kernels_missing_drbd\t{}", missing_kernels.join(", "));
         }
@@ -2614,6 +2647,31 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
             "{}tiebreaker:  {}",
             st.marker(Sev::Good),
             st.paint(Sev::Good, &tb_targets.join(", "))
+        );
+    }
+    if let Some(gw) = &gateway_silent {
+        let cont = format!("{g}             ");
+        println!(
+            "{}client net:  {}",
+            st.marker(Sev::Warn),
+            st.paint(
+                Sev::Warn,
+                &format!(
+                    "{gw} (gateway): no answer to ping since this host booted (it is down, or \
+                     it drops ICMP echo from this host)"
+                )
+            )
+        );
+        println!(
+            "{cont}the checks for a host cut off from the client network are impaired; \
+             `twinstor doctor` says what that costs"
+        );
+        println!("{cont}fix: {}", crate::setup::GATEWAY_SILENT_REMEDY);
+    } else if let Some(gw) = &default_gateway {
+        println!(
+            "{}client net:  {}",
+            st.marker(Sev::Good),
+            st.paint(Sev::Good, &format!("{gw} (gateway)"))
         );
     }
 

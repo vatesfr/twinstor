@@ -1582,36 +1582,48 @@ const DEFER_REJOIN_GRACE: Duration = Duration::from_secs(90);
 const DEFER_REJOIN_RETRY_AFTER: Duration = Duration::from_secs(180);
 const DEFER_REJOIN_CAP: u32 = 3;
 
-/// Bounded default-gateway ping (the "my own network is fine" signal for
-/// the yield-hold watch).
-async fn ping_default_gateway() -> bool {
-    let Ok(out) = crate::cmd::cmd_output_for(
-        "sh",
-        &[
-            "-c",
-            "ip route show default | awk '/default/{print $3; exit}'",
-        ],
-        5,
-    )
-    .await
-    else {
-        return false;
+/// The gateway (`via`) of the default route in `ip route show default` text.
+fn default_route_gateway(text: &str) -> Option<String> {
+    text.lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("default"))?
+        .split_whitespace()
+        .skip_while(|w| *w != "via")
+        .nth(1)
+        .map(str::to_string)
+}
+
+/// One reading of "this host still reaches the client network": the
+/// address pinged for it and whether it answered.
+struct ClientNetReading {
+    gateway: Option<String>,
+    ok: bool,
+}
+
+/// Bounded ping of the default gateway. Loss-tolerant (3 packets): a single
+/// dropped packet must not read as "gateway down", which would reset the
+/// isolated-master maturity clock. 200 ms apart, so an answered probe costs
+/// 0.4 s of the serial tick.
+async fn client_net_reading() -> ClientNetReading {
+    let gateway = match crate::cmd::cmd_output_for("ip", &["route", "show", "default"], 5).await {
+        Ok(out) => default_route_gateway(&out),
+        Err(_) => None,
     };
-    let gw = out.trim().to_string();
-    if gw.is_empty() {
-        return false;
-    }
-    // Loss-tolerant (3 packets): a single dropped packet must not read as
-    // "gateway down", which would reset the isolated-master maturity clock.
-    // 200 ms apart, so an answered probe costs 0.4 s of the serial tick.
-    matches!(
-        tokio::time::timeout(
-            Duration::from_secs(6),
-            tokio::process::Command::new("ping")
-                .args(["-c", "3", "-i", "0.2", "-W", "1", &gw]).kill_on_drop(true).status(),
-        ).await,
-        Ok(Ok(st)) if st.success()
-    )
+    let ok = match &gateway {
+        Some(gw) => matches!(
+            crate::cmd::cmd_status_for("ping", &["-c", "3", "-i", "0.2", "-W", "1", gw], 6).await,
+            Ok((true, _, _))
+        ),
+        None => false,
+    };
+    ClientNetReading { gateway, ok }
+}
+
+/// Whether this host still reaches the client network (`client_net_reading`).
+/// Every isolation check, the whole-switch hold, the yield-hold watch and the
+/// host auto-enable read it here.
+async fn ping_default_gateway() -> bool {
+    client_net_reading().await.ok
 }
 
 /// Where to ping for "the peer answers over the switched network": the
@@ -1883,6 +1895,118 @@ fn gateway_outage_stage_step(was_answering: bool, answered: bool) -> GatewayOuta
         (true, false) => GatewayOutageStage::Clear,
         (false, false) => GatewayOutageStage::Nothing,
     }
+}
+
+/// Whether the client network (the default gateway) has answered since this
+/// host booted. Until it has, a silent gateway does not show an outage: it
+/// may simply drop ICMP echo from this host, which is a configuration to
+/// report, not a router to wait for. Latched by the client-network watch.
+static CLIENT_NET_ANSWERED_SINCE_BOOT: AtomicBool = AtomicBool::new(false);
+
+/// When (unix seconds) this daemon started watching the client network; 0
+/// before the watch starts.
+static CLIENT_NET_WATCH_SINCE: AtomicU64 = AtomicU64::new(0);
+
+/// Kept in tmpfs once the client network has answered: a daemon restart (a
+/// binary upgrade) in the middle of an outage must neither advertise
+/// `unknown` on the beacon, which would defeat the peer's whole-switch hold,
+/// nor take the outage for a gateway that never answers. A reboot clears it.
+const CLIENT_NET_MARKER: &str = "/run/twinstor-gateway-confirmed-up";
+
+/// Where the client-network watch publishes its reading for `twinstor
+/// status`.
+pub static CLIENT_NET_STATUS_PATH: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| crate::heal_state::state_path("/run/twinstor/client-network"));
+
+/// When (unix seconds) the silent-gateway alert was last raised this boot.
+static CLIENT_NET_ALERTED_PATH: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    crate::heal_state::state_path("/run/twinstor/client-net-silent-alerted")
+});
+
+/// A gateway silent since boot is shown by `twinstor status` once the daemon
+/// has watched it this long (the network may come up after the daemon), and
+/// alerted after the longer window, which rides out a router that boots
+/// with the hosts.
+const CLIENT_NET_SILENT_SHOWN_AFTER_SECS: u64 = 60;
+const CLIENT_NET_SILENT_ALERT_AFTER_SECS: u64 = 600;
+
+fn client_net_answered_since_boot() -> bool {
+    CLIENT_NET_ANSWERED_SINCE_BOOT.load(Ordering::Relaxed)
+}
+
+/// The client-network watch: its own task in both modes, so a stalled tick
+/// never ages the reading. It pings the default gateway every `every`, feeds
+/// the direct-link beacon when given one (arbitrated mode), latches "answered
+/// since boot" and publishes the reading.
+fn spawn_client_net_watch(beacon: Option<crate::peer_signal::PeerBeacon>, every: Duration) {
+    // Restored before the first tick reads it.
+    if std::path::Path::new(CLIENT_NET_MARKER).exists() {
+        CLIENT_NET_ANSWERED_SINCE_BOOT.store(true, Ordering::Relaxed);
+        if let Some(b) = &beacon {
+            b.note_confirmed_up_since_boot();
+        }
+    }
+    let since = crate::heal_state::unix_now();
+    CLIENT_NET_WATCH_SINCE.store(since, Ordering::Relaxed);
+    tokio::spawn(async move {
+        loop {
+            let reading = client_net_reading().await;
+            if let Some(b) = &beacon {
+                b.set_gateway(reading.ok);
+            }
+            if reading.ok {
+                CLIENT_NET_ANSWERED_SINCE_BOOT.store(true, Ordering::Relaxed);
+                if !std::path::Path::new(CLIENT_NET_MARKER).exists() {
+                    let _ = std::fs::write(CLIENT_NET_MARKER, b"1");
+                }
+            }
+            let flag = |b: bool| if b { "1" } else { "0" };
+            crate::arbitration::write_status(
+                CLIENT_NET_STATUS_PATH.as_str(),
+                &[
+                    ("gateway", reading.gateway.as_deref().unwrap_or("")),
+                    ("answers", flag(reading.ok)),
+                    (
+                        "answered_since_boot",
+                        flag(client_net_answered_since_boot()),
+                    ),
+                    ("watching_since", &since.to_string()),
+                ],
+            );
+            tokio::time::sleep(every).await;
+        }
+    });
+}
+
+/// The gateway that `twinstor status` reports as silent since boot, from the
+/// watch's status file: the file is fresh, names a gateway that has not
+/// answered since this host booted, and the daemon has watched it long
+/// enough. `None` otherwise, and whenever a key is missing or unreadable.
+pub(crate) fn client_net_silent_since_boot(status: &str, now_unix: u64) -> Option<String> {
+    let value = |k: &str| crate::arbitration::status_value(status, k);
+    let updated: u64 = value("updated_unix")?.parse().ok()?;
+    let since: u64 = value("watching_since")?.parse().ok()?;
+    let gateway = value("gateway").filter(|g| !g.is_empty())?;
+    (now_unix.saturating_sub(updated) <= 60
+        && value("answered_since_boot")? == "0"
+        && now_unix.saturating_sub(since) >= CLIENT_NET_SILENT_SHOWN_AFTER_SECS)
+        .then_some(gateway)
+}
+
+/// Whether to raise the silent-gateway alert now: the gateway has not
+/// answered since boot, the daemon has watched it past the alert window, and
+/// no alert was raised this boot within the re-alert period. The last alert
+/// is kept in tmpfs, so a daemon restart does not raise it again.
+fn client_net_silent_alert_due(
+    answered_since_boot: bool,
+    watched_secs: u64,
+    last_alert_unix: Option<u64>,
+    now_unix: u64,
+) -> bool {
+    !answered_since_boot
+        && watched_secs >= CLIENT_NET_SILENT_ALERT_AFTER_SECS
+        && last_alert_unix
+            .is_none_or(|t| now_unix.saturating_sub(t) >= DEGRADED_REALERT_AFTER.as_secs())
 }
 
 /// Whether `addr` is one of this host's own addresses. Binding a UDP socket
@@ -11257,6 +11381,8 @@ pub struct StateMachine {
     last_tiebreaker_check: Option<std::time::Instant>,
     tiebreaker_bad_streak: u32,
     tiebreaker_alert_at: Option<std::time::Instant>,
+    /// When the silent-gateway check last ran (once a minute).
+    client_net_silent_checked_at: Option<std::time::Instant>,
     // Monotonic time of the last check, the view probe's (answered, probes)
     // counters then, and the failing window (see `tiebreaker_observe`).
     tiebreaker_last_check: u64,
@@ -12352,6 +12478,7 @@ impl StateMachine {
             last_tiebreaker_check: None,
             tiebreaker_bad_streak: 0,
             tiebreaker_alert_at: None,
+            client_net_silent_checked_at: None,
             tiebreaker_last_check: 0,
             tiebreaker_counts_at_check: (0, 0),
             tiebreaker_outage: None,
@@ -13112,39 +13239,31 @@ impl StateMachine {
                 self.hold_view_flag.clone(),
             );
         }
+        // The client-network watch runs in both modes. In arbitrated mode with
+        // a readable direct-link peer it also keeps the beacon's gateway state
+        // fresh; otherwise the beacon keeps serving "unknown".
+        if !cfg!(test) {
+            let (beacon, every) = if self.arbitrated && read_first_direct_peer().await.is_some() {
+                (Some(self.beacon.clone()), Duration::from_secs(3))
+            } else {
+                (None, Duration::from_secs(10))
+            };
+            spawn_client_net_watch(beacon, every);
+        }
         // Direct-link gateway beacon (arbitrated only). Serve our own gateway_ok
         // over the direct link so an isolated peer can tell single-host isolation
-        // from a whole-switch outage. A background updater keeps the value fresh;
-        // the responder binds our direct-link address.
+        // from a whole-switch outage. The client-network watch keeps the value
+        // fresh; the responder binds our direct-link address.
         if !cfg!(test)
             && self.arbitrated
             && let Some(peer_dl) = read_first_direct_peer().await
         {
             {
                 // Firewall and responder for the direct link are set up by the unified
-                // beacon block above (same port, same beacon); only the gateway updater and
-                // the whole-switch fence-guard remain here.
+                // beacon block above (same port, same beacon); only the whole-switch
+                // fence-guard remains here.
                 let guard_peer_dl = peer_dl.clone();
                 self.peer_dl_ip = Some(peer_dl);
-                let beacon = self.beacon.clone();
-                tokio::spawn(async move {
-                    // Persist "gateway was up this boot" across a daemon restart: a binary
-                    // upgrade must not make us advertise `unknown` mid-outage and defeat the
-                    // peer's whole-switch hold. The marker is in tmpfs (/run), so a reboot
-                    // clears it and a fresh boot starts with ever_up=false.
-                    const MARKER: &str = "/run/twinstor-gateway-confirmed-up";
-                    if std::path::Path::new(MARKER).exists() {
-                        beacon.note_confirmed_up_since_boot();
-                    }
-                    loop {
-                        let ok = ping_default_gateway().await;
-                        beacon.set_gateway(ok);
-                        if ok && !std::path::Path::new(MARKER).exists() {
-                            let _ = std::fs::write(MARKER, b"1");
-                        }
-                        tokio::time::sleep(Duration::from_secs(3)).await;
-                    }
-                });
                 // Fast whole-switch fence-guard: a dedicated task, decoupled from the
                 // serial tick, that emergency-disarms local XHA fencing as soon as it
                 // positively confirms a whole-switch outage. A tick stalled on inert
@@ -13497,6 +13616,11 @@ impl StateMachine {
                     self,
                     "check_tiebreaker_health",
                     self.check_tiebreaker_health().await
+                );
+                step!(
+                    self,
+                    "check_client_net_silent",
+                    self.check_client_net_silent().await
                 );
             }
             if fwd && !sb_pending && !sb_fresh && !self.xapi_quiet().await {
@@ -19288,18 +19412,30 @@ impl StateMachine {
         match gateway_outage_stage_step(self.switch_probe_answering, ok) {
             GatewayOutageStage::Set => {
                 let (peer, dev) = probe.map(|p| (p.ip, p.dev)).unwrap_or_default();
-                warn!(
-                    heal_event = "gateway_outage_peer_reachable",
-                    peer = peer.as_str(),
-                    dev = dev.as_str(),
-                    "the default gateway does not answer, but the peer answers over the \
-                       switch on the gateway network: a gateway or router outage, not a host \
-                       isolation. No isolated stand-down while the peer answers (a whole-switch \
-                       hold still forms if the peer's gateway is down too)"
-                );
-                self.gateway_outage_stage_write();
+                if client_net_answered_since_boot() {
+                    warn!(
+                        heal_event = "gateway_outage_peer_reachable",
+                        peer = peer.as_str(),
+                        dev = dev.as_str(),
+                        "the default gateway does not answer, but the peer answers over the \
+                           switch on the gateway network: a gateway or router outage, not a host \
+                           isolation. No isolated stand-down while the peer answers (a whole-switch \
+                           hold still forms if the peer's gateway is down too)"
+                    );
+                } else {
+                    info!(
+                        heal_event = "gateway_silent_peer_reachable",
+                        peer = peer.as_str(),
+                        dev = dev.as_str(),
+                        "the default gateway has not answered since this host booted, and the \
+                           peer answers over the switch on the gateway network: not a host \
+                           isolation, and not shown as a router outage (the gateway may drop \
+                           ICMP echo). No isolated stand-down while the peer answers"
+                    );
+                }
+                self.gateway_outage_stage_show();
             }
-            GatewayOutageStage::Refresh => self.gateway_outage_stage_write(),
+            GatewayOutageStage::Refresh => self.gateway_outage_stage_show(),
             GatewayOutageStage::Clear => {
                 info!(
                     heal_event = "gateway_outage_peer_unreachable",
@@ -19329,6 +19465,16 @@ impl StateMachine {
         self.switch_probe_answering = false;
         self.switch_probe_logged_outcome = None;
         self.gateway_outage_stage_clear();
+    }
+
+    /// Show the router-outage stage, unless the gateway has not answered
+    /// since this host booted: nothing says it is an outage then, and status
+    /// reports the silent gateway itself. The stage appears as soon as the
+    /// gateway has answered once and is lost again.
+    fn gateway_outage_stage_show(&mut self) {
+        if client_net_answered_since_boot() {
+            self.gateway_outage_stage_write();
+        }
     }
 
     /// Write the router-outage stage for `twinstor status`. Status only: it
@@ -22126,6 +22272,62 @@ impl StateMachine {
               "fence-peer tiebreaker unhealthy; alerting");
         if xapi::send_no_tiebreaker_alert(&body).await {
             self.tiebreaker_alert_at = Some(now);
+        }
+    }
+
+    /// Silent-gateway alert (checked once a minute): the default gateway has
+    /// not answered since this host booted, so every check that reads the
+    /// client network from it is impaired, and nothing else says so. Raised
+    /// once per boot, then daily (`client_net_silent_alert_due`).
+    ///
+    /// Alert-only, like the tiebreaker-health monitor: it never feeds a
+    /// fencing or stand-down decision.
+    async fn check_client_net_silent(&mut self) {
+        if cfg!(test) {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if self
+            .client_net_silent_checked_at
+            .is_some_and(|t| now.duration_since(t) < Duration::from_secs(60))
+        {
+            return;
+        }
+        self.client_net_silent_checked_at = Some(now);
+        let since = CLIENT_NET_WATCH_SINCE.load(Ordering::Relaxed);
+        if since == 0 {
+            return;
+        }
+        let now_unix = crate::heal_state::unix_now();
+        let last_alert = std::fs::read_to_string(CLIENT_NET_ALERTED_PATH.as_str())
+            .ok()
+            .and_then(|t| t.trim().parse::<u64>().ok());
+        if !client_net_silent_alert_due(
+            client_net_answered_since_boot(),
+            now_unix.saturating_sub(since),
+            last_alert,
+            now_unix,
+        ) {
+            return;
+        }
+        // No default route at all is the tiebreaker monitor's case.
+        let Some(gw) = crate::setup::detect_default_gateway().await else {
+            return;
+        };
+        let extra_targets = std::fs::read_to_string(crate::setup::PING_TARGETS_PATH)
+            .is_ok_and(|t| !crate::setup::parse_ping_targets(&t).is_empty());
+        let body = format!(
+            "TwinStor: {} {}",
+            crate::setup::gateway_silent_since_boot_text(&gw, self.arbitrated, !extra_targets),
+            crate::setup::GATEWAY_SILENT_REMEDY
+        );
+        warn!(
+            heal_event = "gateway_silent_since_boot",
+            gateway = gw.as_str(),
+            "the default gateway has not answered ping since this host booted; alerting"
+        );
+        if xapi::send_gateway_silent_alert(&body).await {
+            let _ = std::fs::write(CLIENT_NET_ALERTED_PATH.as_str(), now_unix.to_string());
         }
     }
 
@@ -42435,6 +42637,123 @@ poll_interval_ms = 10
         assert!(sm.heal_episode_started.is_none());
         assert!(sm.heal_stage_logged.is_none());
         assert!(sm.episode.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_gateway_silent_since_boot_is_not_shown_as_a_router_outage() {
+        // The only test that touches the latch.
+        let (mut sm, _) = StateMachine::new(
+            test_config(),
+            Box::new(MockDrbd::new(connecting_secondary())),
+            Box::new(MockIscsi::new()),
+        );
+        CLIENT_NET_ANSWERED_SINCE_BOOT.store(false, Ordering::Relaxed);
+        sm.gateway_outage_stage_show();
+        assert!(sm.gateway_outage_stage_started.is_none());
+        // It answered once this boot: a later silence is an outage.
+        CLIENT_NET_ANSWERED_SINCE_BOOT.store(true, Ordering::Relaxed);
+        sm.gateway_outage_stage_show();
+        assert!(sm.gateway_outage_stage_started.is_some());
+        CLIENT_NET_ANSWERED_SINCE_BOOT.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn client_net_status_reports_a_gateway_silent_since_boot() {
+        let file = |answered: &str, since: u64, updated: u64, gw: &str| {
+            format!(
+                "gateway={gw}\nanswers=0\nanswered_since_boot={answered}\n\
+                 watching_since={since}\nupdated_unix={updated}\n"
+            )
+        };
+        let now = 10_000;
+        // Silent since boot, watched for two minutes, fresh file.
+        assert_eq!(
+            client_net_silent_since_boot(&file("0", now - 120, now - 3, "192.0.2.1"), now),
+            Some("192.0.2.1".to_string())
+        );
+        // It answered since boot: an outage, not a configuration problem.
+        assert_eq!(
+            client_net_silent_since_boot(&file("1", now - 120, now - 3, "192.0.2.1"), now),
+            Option::None
+        );
+        // The daemon has only just started watching: the network may not be up.
+        assert_eq!(
+            client_net_silent_since_boot(&file("0", now - 20, now - 3, "192.0.2.1"), now),
+            Option::None
+        );
+        // A stale file (daemon stopped) and a host with no default route say nothing.
+        assert_eq!(
+            client_net_silent_since_boot(&file("0", now - 900, now - 300, "192.0.2.1"), now),
+            Option::None
+        );
+        assert_eq!(
+            client_net_silent_since_boot(&file("0", now - 120, now - 3, ""), now),
+            Option::None
+        );
+        assert_eq!(client_net_silent_since_boot("", now), Option::None);
+        assert_eq!(
+            client_net_silent_since_boot("gateway=192.0.2.1\n", now),
+            Option::None
+        );
+    }
+
+    #[test]
+    fn client_net_silent_alert_is_raised_once_per_boot_then_daily() {
+        let day = DEGRADED_REALERT_AFTER.as_secs();
+        let now = 1_000_000;
+        // Not before the window: a router that boots with the hosts.
+        assert!(!client_net_silent_alert_due(false, 599, Option::None, now));
+        assert!(client_net_silent_alert_due(false, 600, Option::None, now));
+        // It answered since boot: never.
+        assert!(!client_net_silent_alert_due(
+            true,
+            86_400,
+            Option::None,
+            now
+        ));
+        // Raised this boot (the record survives a daemon restart): not again
+        // until a day has passed.
+        assert!(!client_net_silent_alert_due(
+            false,
+            700,
+            Some(now - 60),
+            now
+        ));
+        assert!(!client_net_silent_alert_due(
+            false,
+            700,
+            Some(now - day + 1),
+            now
+        ));
+        assert!(client_net_silent_alert_due(
+            false,
+            700,
+            Some(now - day),
+            now
+        ));
+    }
+
+    #[test]
+    fn default_route_gateway_is_the_via_of_the_default_line() {
+        assert_eq!(
+            default_route_gateway("default via 192.0.2.1 dev xenbr1 proto static\n").as_deref(),
+            Some("192.0.2.1")
+        );
+        assert_eq!(
+            default_route_gateway("192.0.2.0/24 dev xenbr1\ndefault via 192.0.2.254 dev xenbr1\n")
+                .as_deref(),
+            Some("192.0.2.254")
+        );
+        // A default route with no next hop, and no default route.
+        assert_eq!(
+            default_route_gateway("default dev tun0 scope link\n"),
+            Option::None
+        );
+        assert_eq!(
+            default_route_gateway("192.0.2.0/24 dev xenbr1\n"),
+            Option::None
+        );
+        assert_eq!(default_route_gateway(""), Option::None);
     }
 
     #[test]

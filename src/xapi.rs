@@ -1401,6 +1401,14 @@ pub async fn send_no_tiebreaker_alert(body: &str) -> bool {
     send_alert("twinstor_no_tiebreaker", body).await
 }
 
+/// Raise the silent-gateway alert: the default gateway has not answered ping
+/// since this host booted, so the checks that read the client network from
+/// it cannot tell a cut-off host from a healthy one. Advisory only. Returns
+/// whether it was delivered.
+pub async fn send_gateway_silent_alert(body: &str) -> bool {
+    send_alert("twinstor_gateway_silent", body).await
+}
+
 /// Raise the peer-daemon-down alert: the peer host is alive per XAPI but its
 /// TwinStor daemon has not stamped its liveness for a sustained period, so
 /// the peer's whole safety layer (readiness gating, split-brain resolution,

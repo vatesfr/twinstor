@@ -55,6 +55,7 @@ struct Diagnosis {
     sr_recorded: bool, // true = from the recorded state file, false = name-label fallback
     sr_exists: bool,   // the resolved uuid actually resolves to an SR in XAPI
     peer_version: Option<String>, // peer daemon's advertised version (None = unreachable/unknown)
+    client_net: ClientNet,
     reboot_guard: crate::reboot_drain::GuardState, // reboot-safety guard arming
     reboot_guard_unit_ok: Option<bool>, // installed unit is the correct one (None = unit file absent)
     arbitrated: bool,
@@ -140,6 +141,7 @@ async fn diagnose(config: &Config) -> Diagnosis {
         _ => Vec::new(),
     };
     let (_, _, peer_version) = crate::xapi::peer_daemon_alive(&config.node.peer).await;
+    let client_net = client_net().await;
     let reboot_guard = crate::reboot_drain::reboot_guard_state(config).await;
     let reboot_guard_unit_ok = crate::reboot_drain::reboot_guard_unit_ok();
     let arbitrated = is_arbitrated().await;
@@ -185,6 +187,7 @@ async fn diagnose(config: &Config) -> Diagnosis {
         sr_recorded,
         sr_exists,
         peer_version,
+        client_net,
         reboot_guard,
         reboot_guard_unit_ok,
         arbitrated,
@@ -198,6 +201,46 @@ async fn diagnose(config: &Config) -> Diagnosis {
 /// XAPI's built-in HA timeout, used by an enable without `ha-config:timeout`
 /// when the pool has no `default_ha_timeout`.
 const XAPI_BUILTIN_HA_TIMEOUT: u32 = 60;
+
+/// What this host pings to tell whether it still reaches the client network,
+/// and whether it answers now.
+#[derive(Clone, Default)]
+struct ClientNet {
+    gateway: Option<String>,
+    gateway_answers: bool,
+    /// Other fence-peer ping targets are configured.
+    extra_targets: bool,
+}
+
+async fn client_net() -> ClientNet {
+    let gateway = crate::setup::detect_default_gateway().await;
+    let gateway_answers = match &gateway {
+        Some(gw) => crate::setup::answers_ping(gw).await,
+        None => false,
+    };
+    let extra_targets = tokio::fs::read_to_string(crate::setup::PING_TARGETS_PATH)
+        .await
+        .is_ok_and(|t| !crate::setup::parse_ping_targets(&t).is_empty());
+    ClientNet {
+        gateway,
+        gateway_answers,
+        extra_targets,
+    }
+}
+
+/// The doctor line for the default gateway: a silent one is a warning, with
+/// what it costs in this mode and the remedy.
+fn client_net_advice(c: &ClientNet, arbitrated: bool) -> String {
+    match &c.gateway {
+        None => "gateway:     no default route on this host".to_string(),
+        Some(gw) if c.gateway_answers => format!("gateway:     {gw} answers ping"),
+        Some(gw) => format!(
+            "gateway:     {WARN} {} {}",
+            crate::setup::gateway_silent_text(gw, arbitrated, !c.extra_targets),
+            crate::setup::GATEWAY_SILENT_REMEDY
+        ),
+    }
+}
 
 /// The doctor line for the pool's `other-config:default_ha_timeout`, which a
 /// `pool-ha-enable` without `ha-config:timeout` uses (else XAPI's 60 s).
@@ -348,6 +391,8 @@ fn print_report(d: &Diagnosis) {
             println!("versions:    local {local_ver}, peer unknown (peer daemon unreachable)\n")
         }
     }
+
+    println!("{}\n", client_net_advice(&d.client_net, d.arbitrated));
 
     // Reboot-safety guard: arming, and whether the installed unit is the correct one
     // (a stale unit from a partial upgrade can look "armed" yet not fire at reboot).
@@ -782,6 +827,27 @@ mod tests {
         assert!(ha_timeout_line(None, 90, None).contains("unknown"));
     }
 
+    #[test]
+    fn client_net_advice_warns_on_a_silent_gateway() {
+        let mut c = ClientNet {
+            gateway: Some("192.0.2.1".into()),
+            gateway_answers: true,
+            extra_targets: false,
+        };
+        assert_eq!(
+            client_net_advice(&c, true),
+            "gateway:     192.0.2.1 answers ping"
+        );
+        c.gateway_answers = false;
+        let arb = client_net_advice(&c, true);
+        assert!(arb.contains(WARN) && arb.contains("switch outage"), "{arb}");
+        assert!(arb.contains("Allow ICMP echo from both hosts"), "{arb}");
+        let fs = client_net_advice(&c, false);
+        assert!(fs.contains(WARN) && !fs.contains("switch outage"), "{fs}");
+        c.gateway = None;
+        assert!(!client_net_advice(&c, true).contains(WARN));
+    }
+
     fn healthy() -> DrbdStatus {
         DrbdStatus {
             role: Role::Primary,
@@ -838,6 +904,7 @@ mod tests {
             sr_recorded: false,
             sr_exists: false,
             peer_version: None,
+            client_net: ClientNet::default(),
             reboot_guard: crate::reboot_drain::GuardState::Armed,
             reboot_guard_unit_ok: Some(true),
             arbitrated: false,
@@ -894,6 +961,7 @@ mod tests {
             sr_recorded: b.sr_recorded,
             sr_exists: b.sr_exists,
             peer_version: b.peer_version.clone(),
+            client_net: b.client_net.clone(),
             reboot_guard: b.reboot_guard,
             reboot_guard_unit_ok: b.reboot_guard_unit_ok,
             arbitrated: b.arbitrated,

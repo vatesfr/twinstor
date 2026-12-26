@@ -596,6 +596,7 @@ initiator_iqns = [{iqn_list}]
     let _ = std::fs::remove_file(crate::xapi::sr_uuid_path());
 
     write_ping_targets(&params.ping_targets).await?;
+    report_gateway_answer(direct.is_some(), !params.ping_targets.is_empty()).await;
 
     // Arbitrated mode: record the peer's direct-link IP so the fence-peer
     // handler can tell a switch loss (peer still alive on the cable) from real
@@ -1383,21 +1384,6 @@ async fn write_ping_targets(targets: &[IpAddr]) -> Result<()> {
                      \x20       used as the partition tiebreaker. Recommended: add a local always-on\n\
                      \x20       IP (e.g. your switch) with --ping-target, or edit {PING_TARGETS_PATH}."
                 );
-                // The gateway is the only tiebreaker here: report an
-                // unreachable one now, not at the first partition.
-                let ok = tokio::process::Command::new("ping")
-                    .args(["-c", "1", "-W", "2", gw])
-                    .output()
-                    .await
-                    .map(|o| o.status.success())
-                    .unwrap_or(false);
-                if !ok {
-                    println!(
-                        "  WARNING: the default gateway ({gw}) does not answer ping right now. \
-                         As the only tiebreaker, an unreachable gateway means the fence-peer \
-                         handler freezes this node on any replication interruption."
-                    );
-                }
             }
             None => println!(
                 "  warning: no extra ping targets set and no default gateway detected \
@@ -1929,6 +1915,84 @@ pub(crate) async fn detect_default_gateway() -> Option<String> {
         .skip_while(|w| *w != "via")
         .nth(1)
         .map(|s| s.to_string())
+}
+
+/// Whether `addr` answers ICMP echo: three packets 200 ms apart, any reply
+/// counts, so one lost packet does not read as silence.
+pub(crate) async fn answers_ping(addr: &str) -> bool {
+    matches!(
+        crate::cmd::cmd_status_for("ping", &["-c", "3", "-i", "0.2", "-W", "1", addr], 6).await,
+        Ok((true, _, _))
+    )
+}
+
+/// How to make the client network readable again when the gateway stays
+/// silent.
+pub(crate) const GATEWAY_SILENT_REMEDY: &str = "Allow ICMP echo from both hosts on the gateway.";
+
+/// What a silent default gateway costs in each mode: the daemon reads "this
+/// host still reaches the client network" from it, and the fence-peer
+/// handler probes it first. `only_tiebreaker`: no other ping target is
+/// configured.
+pub(crate) fn gateway_silent_cost(arbitrated: bool, only_tiebreaker: bool) -> String {
+    let mode = if arbitrated {
+        "While it stays silent: the two hosts cannot hold their VMs through a switch outage \
+         (pool HA may reboot both), a pool member that loses its switch link is not stopped (its \
+         VMs are not restarted on the other host), and if the other host's address is not on \
+         the gateway network the pool master is taken for isolated and stopped after 10 minutes."
+    } else {
+        "While it stays silent: a host that comes back disabled after a failure is not enabled \
+         again automatically, and the pool master is reported as isolated from its clients."
+    };
+    let tiebreaker = if only_tiebreaker {
+        "It is also the only tiebreaker target: on any replication loss both hosts freeze their \
+         storage."
+    } else {
+        "After a replication loss each host also waits a few seconds on it before it tries the \
+         other ping targets."
+    };
+    format!("{mode} {tiebreaker}")
+}
+
+/// A default gateway that does not answer ping now, with its cost. One text
+/// for setup and doctor.
+pub(crate) fn gateway_silent_text(gw: &str, arbitrated: bool, only_tiebreaker: bool) -> String {
+    format!(
+        "the default gateway ({gw}) does not answer ping from this host. TwinStor pings it to \
+         tell whether a host still reaches the client network. {}",
+        gateway_silent_cost(arbitrated, only_tiebreaker)
+    )
+}
+
+/// A default gateway that has not answered ping since the host booted, with
+/// its cost: the text of the daemon's alert.
+pub(crate) fn gateway_silent_since_boot_text(
+    gw: &str,
+    arbitrated: bool,
+    only_tiebreaker: bool,
+) -> String {
+    format!(
+        "the default gateway ({gw}) has not answered ping since this host booted: it is down, \
+         or it drops ICMP echo from this host. TwinStor pings it to tell whether a host still \
+         reaches the client network. {}",
+        gateway_silent_cost(arbitrated, only_tiebreaker)
+    )
+}
+
+/// Ping the default gateway and say what a silent one costs in the chosen
+/// mode: many gateways drop ICMP from servers, and nothing else reports it
+/// before the first incident.
+async fn report_gateway_answer(arbitrated: bool, extra_targets: bool) {
+    let Some(gw) = detect_default_gateway().await else {
+        return;
+    };
+    if answers_ping(&gw).await {
+        return;
+    }
+    println!(
+        "  WARNING: {} {GATEWAY_SILENT_REMEDY}",
+        gateway_silent_text(&gw, arbitrated, !extra_targets)
+    );
 }
 
 /// How many times to probe the peer's iSCSI target for the LUN before giving
@@ -5121,6 +5185,30 @@ mod tests {
     fn peer_none_when_local_uuid_unknown() {
         let all = uuids(&["a", "b"]);
         assert_eq!(peer_uuid_from_pool(None, &all), None);
+    }
+
+    #[test]
+    fn gateway_silent_text_names_the_cost_of_each_mode() {
+        let arb = super::gateway_silent_text("192.0.2.1", true, false);
+        assert!(arb.starts_with("the default gateway (192.0.2.1) does not answer ping"));
+        assert!(
+            arb.contains("switch outage") && arb.contains("pool member"),
+            "{arb}"
+        );
+        assert!(arb.contains("other ping targets") && !arb.contains("only tiebreaker"));
+        let fs = super::gateway_silent_text("192.0.2.1", false, true);
+        assert!(fs.contains("not enabled again automatically"), "{fs}");
+        assert!(!fs.contains("switch outage"), "{fs}");
+        assert!(
+            fs.contains("only tiebreaker target") && fs.contains("freeze"),
+            "{fs}"
+        );
+        for t in [&arb, &fs] {
+            assert!(
+                !t.contains('\n') && !t.contains("  "),
+                "one plain paragraph: {t}"
+            );
+        }
     }
 
     #[test]

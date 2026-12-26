@@ -239,7 +239,21 @@ pub(crate) async fn run(interactive: bool) -> Result<()> {
         println!("         Plug them (xe pbd-plug), or forget the SRs no longer in use.");
     }
 
-    // 4. What software cannot check.
+    // 4. A gateway that answers ping. A note, never a refusal: setup works
+    // without it, and says what it costs once the mode is chosen.
+    if let Some(gw) = crate::setup::detect_default_gateway().await {
+        if crate::setup::answers_ping(&gw).await {
+            println!("  [ok]   the default gateway ({gw}) answers ping");
+        } else {
+            println!(
+                "  [info] the default gateway ({gw}) does not answer ping from this host. TwinStor"
+            );
+            println!("         pings it to tell whether a host still reaches the client network.");
+            println!("         {}", crate::setup::GATEWAY_SILENT_REMEDY);
+        }
+    }
+
+    // 5. What software cannot check.
     println!("  [info] set \"Restore on AC power loss\" to Power On in both hosts' BIOS, so the");
     println!("         pool comes back by itself after a power cut (not checkable from here).");
 
