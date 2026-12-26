@@ -14776,6 +14776,7 @@ impl StateMachine {
                 self.config.iscsi.portal_port,
                 chap,
                 peer_login,
+                self.config.iscsi.target_iqn.clone(),
             )));
         }
 
@@ -23380,6 +23381,7 @@ impl StateMachine {
                     port,
                     chap_owned.clone(),
                     true,
+                    self.config.iscsi.target_iqn.clone(),
                 )
                 .await;
                 tokio::time::sleep(Duration::from_secs(3)).await;

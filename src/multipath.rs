@@ -214,6 +214,11 @@ fn consensus_wwid(devices: &[PathDevice]) -> Option<String> {
 /// `peer_login` false keeps the peer's portal logged out (a fate-shared
 /// Primary whose copy is disconnected from the peer's: its guests must not
 /// reach the peer's copy, see the fence-peer handler).
+///
+/// A TwinStor session already logged in but carrying no SCSI disk (a login
+/// that raced the LUN rebuild: the target answered LUN-less, and nothing scans
+/// the session again once the LUN is back) gets a rate-limited rescan (see
+/// `rescan_due`). Only sessions seen before this heal's own logins count.
 pub async fn self_heal(
     health: PathHealth,
     local_ip: String,
@@ -221,12 +226,20 @@ pub async fn self_heal(
     port: u16,
     chap: Option<(String, String)>,
     peer_login: bool,
+    iqn: String,
 ) {
     if health.wwid_registered == Some(false)
         && let Some(wwid) = &health.wwid
     {
         register_wwid(wwid).await;
     }
+    // Observed before any login below, so a session this heal logs in (whose
+    // own scan may still be running) is never rescanned in the same pass.
+    let diskless = if health.session_paths < 2 {
+        diskless_sessions(&local_ip, &peer_ip, &iqn)
+    } else {
+        Vec::new()
+    };
     if health.session_paths < 2 {
         // A missing session is usually a failed discovery/login (e.g. the
         // CHAP race against a target still starting up): retry it.
@@ -241,6 +254,7 @@ pub async fn self_heal(
                 crate::iscsi::discover_and_login(&portal, chap_ref).await;
             }
         }
+        rescan_diskless_sessions(&diskless, peer_login).await;
     }
     // A short retry count is restored only with both paths up: a reconfigure
     // with one missing is what shortens it (callers never self-heal while
@@ -259,6 +273,201 @@ pub async fn self_heal(
         // already holds raw; that case persists and reaches the alert with
         // the manual fix.
         configure_local_prio(Some(&local_ip), &peer_ip).await;
+    }
+}
+
+/// A TwinStor iSCSI session as sysfs shows it, for the rescan decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SessionView {
+    /// sysfs name, `session<SID>`.
+    pub name: String,
+    /// The session's portal is this host's own (loopback) one.
+    pub local: bool,
+    /// sysfs session state is `LOGGED_IN` (not in recovery or failed).
+    pub logged_in: bool,
+    /// A TwinStor LUN disk is attached through the session.
+    pub has_disk: bool,
+    /// Whether the target behind the portal exports the LUN: `Some` for the
+    /// local portal (this host's LIO configfs), `None` when not knowable
+    /// locally (the peer's portal).
+    pub lun_present: Option<bool>,
+}
+
+/// What the rescan limiter remembers per session.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RescanRecord {
+    pub last: std::time::Instant,
+    pub attempts: u32,
+}
+
+/// Minimum spacing of two rescans of one session for its first
+/// `RESCAN_FAST_ATTEMPTS` rescans, then the slower spacing. The path
+/// watchdog runs about once a minute, so in practice one rescan per round
+/// while the path is missing, then one every five minutes.
+const RESCAN_FAST_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+const RESCAN_FAST_ATTEMPTS: u32 = 5;
+const RESCAN_SLOW_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Whether to rescan `s` now. Only a logged-in TwinStor session with no disk,
+/// whose target is not known to lack the LUN, and never the peer's portal
+/// while its logins are withheld (`peer_login` false: the guests must not
+/// reach the peer's copy). Rate-limited per session by `rec`. Pure.
+pub(crate) fn rescan_due(
+    s: &SessionView,
+    rec: Option<&RescanRecord>,
+    now: std::time::Instant,
+    peer_login: bool,
+) -> bool {
+    if s.has_disk || !s.logged_in || s.lun_present == Some(false) {
+        return false;
+    }
+    if !s.local && !peer_login {
+        return false;
+    }
+    match rec {
+        None => true,
+        Some(r) => {
+            let every = if r.attempts < RESCAN_FAST_ATTEMPTS {
+                RESCAN_FAST_EVERY
+            } else {
+                RESCAN_SLOW_EVERY
+            };
+            now.saturating_duration_since(r.last) >= every
+        }
+    }
+}
+
+/// Per-session rescan records, kept across heals (each heal is its own task).
+static RESCANS: std::sync::Mutex<Option<std::collections::HashMap<String, RescanRecord>>> =
+    std::sync::Mutex::new(None);
+
+/// Rescan the sessions `rescan_due` picks, one bounded `iscsiadm` call each,
+/// logged. Records of sessions no longer diskless are dropped, so a session
+/// that loses its disk again starts over at the fast spacing.
+async fn rescan_diskless_sessions(sessions: &[SessionView], peer_login: bool) {
+    let now = std::time::Instant::now();
+    let mut due: Vec<(SessionView, u32)> = Vec::new();
+    {
+        let mut guard = RESCANS.lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.get_or_insert_with(Default::default);
+        map.retain(|name, _| sessions.iter().any(|s| &s.name == name && !s.has_disk));
+        for s in sessions {
+            if !rescan_due(s, map.get(&s.name), now, peer_login) {
+                continue;
+            }
+            let rec = map.entry(s.name.clone()).or_insert(RescanRecord {
+                last: now,
+                attempts: 0,
+            });
+            rec.last = now;
+            rec.attempts += 1;
+            due.push((s.clone(), rec.attempts));
+        }
+    }
+    for (s, attempt) in due {
+        let Some(sid) = s.name.strip_prefix("session") else {
+            continue;
+        };
+        info!(
+            heal_event = "path_session_rescan",
+            session = %s.name,
+            local = s.local,
+            attempt,
+            "path self-heal: TwinStor iSCSI session is logged in with no disk; rescanning it"
+        );
+        if let Err(e) = crate::cmd::run_cmd_for(
+            "iscsiadm",
+            &["-m", "session", "-r", sid, "--rescan"],
+            RESCAN_CMD_SECS,
+        )
+        .await
+        {
+            warn!(session = %s.name, error = %e, "path self-heal: session rescan failed");
+        }
+    }
+}
+
+/// Bound on one session rescan. A rescan over a logged-in session answers in
+/// well under a second; anything longer means the target stopped answering.
+const RESCAN_CMD_SECS: u64 = 15;
+
+/// The TwinStor sessions (target `iqn`, portal `local_ip` or `peer_ip`) that
+/// carry no TwinStor disk, from sysfs only (no command). Each software iSCSI
+/// session has its own SCSI host, so a session has a disk when a TwinStor LUN
+/// disk sits on its host.
+fn diskless_sessions(local_ip: &str, peer_ip: &str, iqn: &str) -> Vec<SessionView> {
+    let with_disk = twinstor_disk_hosts();
+    let lun_present = local_lun_present(iqn);
+    let mut v = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/sys/class/iscsi_host") else {
+        return v;
+    };
+    for entry in entries.flatten() {
+        let host_id = entry.file_name().to_string_lossy().to_string();
+        let device_dir = format!("/sys/class/iscsi_host/{host_id}/device");
+        let Some(ip) = find_session_target_ip(&device_dir) else {
+            continue;
+        };
+        if ip != local_ip && ip != peer_ip {
+            continue;
+        }
+        let host = host_id.trim_start_matches("host").to_string();
+        let Ok(sessions) = std::fs::read_dir(&device_dir) else {
+            continue;
+        };
+        for session in sessions.flatten() {
+            let name = session.file_name().to_string_lossy().to_string();
+            if !name.starts_with("session") {
+                continue;
+            }
+            let dir = format!("/sys/class/iscsi_session/{name}");
+            let read = |f: &str| {
+                std::fs::read_to_string(format!("{dir}/{f}"))
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default()
+            };
+            if read("targetname") != iqn {
+                continue;
+            }
+            let local = ip == local_ip;
+            let view = SessionView {
+                name,
+                local,
+                logged_in: read("state") == "LOGGED_IN",
+                has_disk: with_disk.contains(&host),
+                lun_present: if local { lun_present } else { None },
+            };
+            if !view.has_disk {
+                v.push(view);
+            }
+        }
+    }
+    v
+}
+
+/// SCSI host numbers carrying a TwinStor LUN disk (any portal).
+fn twinstor_disk_hosts() -> Vec<String> {
+    twinstor_disks().into_iter().map(|(host, _)| host).collect()
+}
+
+/// Whether this host's LIO exports a LUN on the TwinStor target, from
+/// configfs. `None` when the target's LUN directory is unreadable.
+fn local_lun_present(iqn: &str) -> Option<bool> {
+    let dir = format!("/sys/kernel/config/target/iscsi/{iqn}/tpgt_1/lun");
+    match std::fs::read_dir(dir) {
+        Ok(entries) => Some(
+            entries
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with("lun_")),
+        ),
+        // LIO is loaded but exports no such target: no LUN.
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && std::path::Path::new("/sys/kernel/config/target/iscsi").is_dir() =>
+        {
+            Some(false)
+        }
+        Err(_) => None,
     }
 }
 
@@ -401,6 +610,15 @@ struct PathDevice {
 /// sessions), from sysfs. Sees the paths whether or not multipath has
 /// claimed them, because the broken state to detect is "sessions up, no map".
 fn twinstor_path_devices(allowed_hosts: &[&str]) -> Vec<PathDevice> {
+    twinstor_disks()
+        .into_iter()
+        .filter(|(host, _)| allowed_hosts.contains(&host.as_str()))
+        .map(|(_, wwid)| PathDevice { wwid })
+        .collect()
+}
+
+/// Every TwinStor LUN disk visible in sysfs, as `(SCSI host number, WWID)`.
+fn twinstor_disks() -> Vec<(String, String)> {
     let mut v = Vec::new();
     let Ok(entries) = std::fs::read_dir("/sys/block") else {
         return v;
@@ -423,17 +641,12 @@ fn twinstor_path_devices(allowed_hosts: &[&str]) -> Vec<PathDevice> {
             .and_then(|p| p.file_name().map(|s| s.to_string_lossy().to_string()))
             .and_then(|hctl| hctl.split(':').next().map(|h| h.to_string()))
             .unwrap_or_default();
-        if !allowed_hosts.contains(&host.as_str()) {
-            continue;
-        }
         if read("vendor") != "LIO-ORG" || !read("model").starts_with("twinstor") {
             continue;
         }
         // sysfs reports "naa.6001405..."; multipath names it "36001405...".
         if let Some(naa) = read("wwid").strip_prefix("naa.") {
-            v.push(PathDevice {
-                wwid: format!("3{naa}"),
-            });
+            v.push((host, format!("3{naa}")));
         }
     }
     v
@@ -714,6 +927,88 @@ mod tests {
         for ha in [None, Some(30), Some(89)] {
             assert_eq!(recovery_secs(true, true, ha), 5);
         }
+    }
+
+    fn diskless_local() -> SessionView {
+        SessionView {
+            name: "session41".into(),
+            local: true,
+            logged_in: true,
+            has_disk: false,
+            lun_present: Some(true),
+        }
+    }
+
+    #[test]
+    fn a_logged_in_session_without_a_disk_is_rescanned_once_the_lun_is_back() {
+        let now = std::time::Instant::now();
+        // The rig case: local session logged in before the LUN rebuild.
+        assert!(rescan_due(&diskless_local(), None, now, true));
+        // LUN still absent on this host's target: nothing to find yet.
+        let absent = SessionView {
+            lun_present: Some(false),
+            ..diskless_local()
+        };
+        assert!(!rescan_due(&absent, None, now, true));
+        // A session with its disk, or one in recovery, is left alone.
+        let with_disk = SessionView {
+            has_disk: true,
+            ..diskless_local()
+        };
+        assert!(!rescan_due(&with_disk, None, now, true));
+        let recovering = SessionView {
+            logged_in: false,
+            ..diskless_local()
+        };
+        assert!(!rescan_due(&recovering, None, now, true));
+    }
+
+    #[test]
+    fn the_peer_session_is_rescanned_only_while_its_logins_are_allowed() {
+        let now = std::time::Instant::now();
+        let peer = SessionView {
+            name: "session9".into(),
+            local: false,
+            lun_present: None,
+            ..diskless_local()
+        };
+        assert!(rescan_due(&peer, None, now, true));
+        // A fate-shared fence withholds the peer's portal: never rescan it.
+        assert!(!rescan_due(&peer, None, now, false));
+        // peer_login does not gate the local session.
+        assert!(rescan_due(&diskless_local(), None, now, false));
+    }
+
+    #[test]
+    fn session_rescans_are_rate_limited() {
+        let t0 = std::time::Instant::now();
+        let s = diskless_local();
+        let rec = |attempts, last| RescanRecord { last, attempts };
+        let secs = std::time::Duration::from_secs;
+        // Fast spacing for the first attempts.
+        assert!(!rescan_due(&s, Some(&rec(1, t0)), t0 + secs(29), true));
+        assert!(rescan_due(&s, Some(&rec(1, t0)), t0 + secs(30), true));
+        assert!(rescan_due(
+            &s,
+            Some(&rec(RESCAN_FAST_ATTEMPTS - 1, t0)),
+            t0 + secs(30),
+            true
+        ));
+        // Then the slow spacing.
+        assert!(!rescan_due(
+            &s,
+            Some(&rec(RESCAN_FAST_ATTEMPTS, t0)),
+            t0 + secs(299),
+            true
+        ));
+        assert!(rescan_due(
+            &s,
+            Some(&rec(RESCAN_FAST_ATTEMPTS, t0)),
+            t0 + secs(300),
+            true
+        ));
+        // A clock read before the record never fires early.
+        assert!(!rescan_due(&s, Some(&rec(1, t0 + secs(5))), t0, true));
     }
 
     #[test]
