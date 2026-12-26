@@ -763,6 +763,12 @@ async fn run_discard_and_resync(
     // best-effort (refused with pool HA armed on a two-host pool); the fresh
     // local scan is the authority. Only a host that was enabled is recorded:
     // one an operator had already disabled stays as it is.
+    // A disk handle the sweep below would refuse to close (a VM being built
+    // here, a dom0 export or backup) refuses now, before anything is changed:
+    // once the request is armed there is no way back but a re-run.
+    if let Err((what, next)) = crate::loser_boundary::discard_precheck(&guests).await {
+        return Err(crate::render::CliError::new(what, next).into());
+    }
     // A suspended copy must be liftable before anything is changed: a refusal
     // here leaves the host, the marker and the copy as they were.
     let suspended_now = drbd
@@ -779,7 +785,8 @@ async fn run_discard_and_resync(
     // Only the enabled flag: a failed maintenance-marker read must not lose it.
     let was_enabled = crate::xapi::is_host_enabled().await;
     let store = crate::loser_boundary::Store::new(crate::loser_boundary::default_record_path());
-    if crate::xapi::disable_local_host().await {
+    let disabled_here = crate::xapi::disable_local_host().await;
+    if disabled_here {
         println!("this host is disabled in XAPI (nothing new is placed on it)");
         if was_enabled == Some(true) {
             // The daemon enables it again once the pair has converged; nothing
@@ -792,7 +799,18 @@ async fn run_discard_and_resync(
             }
         }
     }
-    check().await?;
+    if let Err(e) = check().await {
+        return Err(if disabled_here {
+            e.explain(
+                "this command has disabled this host in XAPI (nothing else was changed); the \
+                 daemon enables it again once the pair has converged, or re-run this command once \
+                 the cause is fixed",
+            )
+        } else {
+            e
+        }
+        .into());
+    }
     // The other hosts' initiators lose this host's portal before anything here
     // can complete a write: the resume below completes the writes the suspend
     // held, and with this copy not Connected every write it completes is
@@ -808,9 +826,9 @@ async fn run_discard_and_resync(
         // portal's sessions.
         let _ = crate::iscsi::unblock_portal_logins(config.iscsi.portal_port).await;
         return Err(crate::render::CliError::new(
-            "could not cut this host's iSCSI portal off from the other hosts' initiators; \
-             nothing was changed",
-            "check iptables on this host (iptables -S INPUT; iptables -S OUTPUT), then retry",
+            "could not cut this host's iSCSI portal off from the other hosts' initiators; not \
+             discarding",
+            portal_cut_refusal_next(disabled_here),
         )
         .into());
     }
@@ -843,17 +861,11 @@ async fn run_discard_and_resync(
         &marker_line,
     )
     .map_err(|e| {
-        crate::render::CliError::new(
-            format!("could not record the discard request durably ({e})"),
-            "check that /var/lib/twinstor is writable, then retry; nothing was changed",
-        )
+        let (what, next) = marker_write_refusal(&e.to_string(), had_win, had_latch);
+        crate::render::CliError::new(what, next)
     })?;
 
-    let armed = format!(
-        "the discard request stays armed ({m}): the daemon keeps this node down and finishes \
-         it once the cause is fixed; to cancel it instead, delete {m}",
-        m = crate::state_machine::operator_discard_marker()
-    );
+    let armed = discard_armed_note(&crate::state_machine::operator_discard_marker());
     // Disk handles left on the SR by guests destroyed earlier (a crash
     // boundary, a manual `xl destroy`): XAPI's storage layer keeps their
     // datapaths activated and their tapdisks keep the old VHD metadata cached.
@@ -905,6 +917,7 @@ async fn run_discard_and_resync(
         &known_leaked,
         crate::loser_boundary::Side::Loser,
         None,
+        crate::loser_boundary::Dom0Context::closed(),
     )
     .await
     {
@@ -936,29 +949,7 @@ async fn run_discard_and_resync(
             if was_suspended && let Err(se) = drbd.suspend_io().await {
                 println!("WARNING: could not suspend this copy's I/O again ({se})");
             }
-            let fix = if e.to_string().contains("storage path") {
-                // Nothing re-creates this node's own path while the daemon is
-                // stopped: the operator decides, knowing where a close lands.
-                format!(
-                    "a close goes through this host's multipath map, and its own path to this copy is \
-                     not active (its loopback session or target is down), so it would write the stale \
-                     disk metadata onto the peer's copy, the one that is kept. Bring this node's target \
-                     and loopback session back (start the daemon without the discard request: delete \
-                     {m}), then retry. Release a handle as it is (`{}`) only if it was opened on the \
-                     peer's history and every VM using that disk is halted on every host of the pool \
-                     (`xe vm-list power-state=running` shows none of them): a VM started again on the \
-                     peer would have its disk metadata overwritten; {armed}",
-                    crate::xapi_storage::destroy_command("vbd/<domid>/<device>"),
-                    m = crate::state_machine::operator_discard_marker()
-                )
-            } else {
-                format!(
-                    "find the datapath of each with the storage layer's DP.diagnostics and release it \
-                     with `{}`; only if that fails, `tap-ctl destroy -p <pid> -m <minor>` (see \
-                     `tap-ctl list`) followed by the same release; then retry; {armed}",
-                    crate::xapi_storage::destroy_command("vbd/<domid>/<device>")
-                )
-            };
+            let fix = sweep_refusal_fix(e.to_string().contains("storage path"), &armed);
             return Err(crate::render::CliError::new(
                 format!(
                     "could not release the disk handles left open on the SR ({e}); not discarding"
@@ -977,7 +968,7 @@ async fn run_discard_and_resync(
     // (an operator, or pool HA: with HA armed the host stays enabled) would
     // read this copy through the loopback path and run on across the
     // discard. After the logout a new start only reaches the peer's copy.
-    if let Err(e) = crate::loser_boundary::confirm_clear(&guests).await {
+    if let Err(e) = crate::loser_boundary::confirm_clear(&guests, &[]).await {
         if was_suspended && let Err(se) = drbd.suspend_io().await {
             println!("WARNING: could not suspend this copy's I/O again ({se})");
         }
@@ -1023,7 +1014,13 @@ async fn run_discard_and_resync(
         .caused_by(e)
     })?;
     let _ = drbd.disconnect().await;
-    drbd.connect_discard().await?;
+    drbd.connect_discard().await.map_err(|e| {
+        crate::render::CliError::new(
+            "could not reconnect this node discarding its copy (drbdadm connect --discard-my-data)",
+            format!("check `drbdadm status` on this host, then re-run; {armed}"),
+        )
+        .caused_by(e)
+    })?;
     // Owed restarts of a crash boundary that held: this node is discarding now,
     // so the daemon starts them on the peer once it runs again.
     if store.exists() {
@@ -1058,8 +1055,7 @@ async fn run_discard_and_resync(
         "\nnot connected yet: the discard is armed and the resync starts as soon as {} accepts \
          the connection (if its daemon holds it StandAlone, run `drbdadm connect {}` there). \
          Start the daemon again: systemctl start twinstor. It keeps this node down (Secondary, \
-         no target) and re-arms the discard until the resync has started{}. To cancel instead, \
-         delete {}.",
+         no target) and re-arms the discard until the resync has started{}.",
         config.node.peer,
         format_args!("twinstor-{}", config.storage.drbd_resource),
         if store.load().ok().flatten().is_some_and(|r| r.host_disabled) {
@@ -1067,9 +1063,79 @@ async fn run_discard_and_resync(
         } else {
             ""
         },
-        crate::state_machine::operator_discard_marker()
     );
     Ok(())
+}
+
+/// Appended to every refusal once the discard request is armed: there is no
+/// cancel, only a re-run once the cause is gone.
+fn discard_armed_note(marker: &str) -> String {
+    format!(
+        "the discard request is armed ({marker}) and cannot be cancelled: deleting that file does \
+         not restore this host (it stays disabled in XAPI with its portal cut, and the daemon does \
+         not reconnect it). Remove the cause and re-run `twinstor discard-and-resync`"
+    )
+}
+
+/// The next step after the armed disk-handle sweep refused. `storage_path`:
+/// it refused because this host's own path to its copy is not the active one.
+fn sweep_refusal_fix(storage_path: bool, armed: &str) -> String {
+    if storage_path {
+        format!(
+            "a close goes through this host's multipath map, and its own path to this copy is not \
+             active, so it would write the stale disk metadata onto the peer's copy, the one that \
+             is kept. Wait for multipathd to reinstate this host's own path (`multipath -ll`: the \
+             path through this host's own portal shows active ready; if its session is gone, log it \
+             in with `iscsiadm -m node -p <this host's storage IP>:<port> --login`). Release a \
+             handle as it is (`{}`) only if it was opened on the peer's history and every VM using \
+             that disk is halted on every host of the pool (`xe vm-list power-state=running` shows \
+             none of them): a VM started again on the peer would have its disk metadata \
+             overwritten; {armed}",
+            crate::xapi_storage::destroy_command("vbd/<domid>/<device>")
+        )
+    } else {
+        format!(
+            "a dom0 job (export, backup, copy) holding a VDI: stop it. Otherwise find the datapath \
+             of each with the storage layer's DP.diagnostics and release it with `{}`; only if \
+             that fails, `tap-ctl destroy -p <pid> -m <minor>` (see `tap-ctl list`) followed by the \
+             same release; {armed}",
+            crate::xapi_storage::destroy_command("vbd/<domid>/<device>")
+        )
+    }
+}
+
+/// The next step when the portal cut could not be put in place. Only the host
+/// disable may have happened by then.
+fn portal_cut_refusal_next(disabled_here: bool) -> String {
+    let changed = if disabled_here {
+        "this command disabled this host in XAPI and changed nothing else (the daemon enables \
+         it again once the pair has converged, or enable it with `xe host-enable uuid=<host>`)"
+    } else {
+        "nothing was changed"
+    };
+    format!(
+        "{changed}; check iptables on this host (iptables -S INPUT; iptables -S OUTPUT), then \
+         re-run this command"
+    )
+}
+
+/// The refusal when the discard request could not be written: the host
+/// disable and the portal cut are already in place, and the win record and
+/// yield latch (when there were any) already removed.
+fn marker_write_refusal(err: &str, had_win: bool, had_latch: bool) -> (String, String) {
+    let removed = match (had_win, had_latch) {
+        (true, true) => ", its split-brain win record and its yield latch removed",
+        (true, false) => ", its split-brain win record removed",
+        (false, true) => ", its yield latch removed",
+        (false, false) => "",
+    };
+    (
+        format!("could not record the discard request durably ({err}); not discarding"),
+        format!(
+            "this host is already disabled in XAPI with its iSCSI portal cut{removed}; nothing was \
+             discarded. Check that /var/lib/twinstor is writable, then re-run this command"
+        ),
+    )
 }
 
 /// Whether `systemctl is-active twinstor` leaves any chance the daemon runs:
@@ -3867,6 +3933,64 @@ mod tests {
         };
         let w = super::mgmt_reach_line(&warming, 1005);
         assert!(w.contains("warming up") && w.contains("2 of 6"), "{w}");
+    }
+
+    #[test]
+    fn an_armed_discard_has_no_cancel_only_a_rerun() {
+        let m = "/var/lib/twinstor/discard-requested";
+        let armed = super::discard_armed_note(m);
+        assert!(
+            armed.contains(m) && armed.contains("cannot be cancelled"),
+            "{armed}"
+        );
+        assert!(
+            armed.contains("re-run `twinstor discard-and-resync`"),
+            "{armed}"
+        );
+        assert!(!armed.contains("to cancel"), "{armed}");
+        // Every post-arm next step carries it, and none says to delete the
+        // request.
+        for fix in [
+            super::sweep_refusal_fix(true, &armed),
+            super::sweep_refusal_fix(false, &armed),
+        ] {
+            assert!(fix.ends_with(&armed), "{fix}");
+            assert!(!fix.contains(&format!("delete {m}")), "{fix}");
+            assert!(!fix.contains("without the discard request"), "{fix}");
+        }
+        assert!(super::sweep_refusal_fix(true, &armed).contains("reinstate this host's own path"));
+        assert!(super::sweep_refusal_fix(false, &armed).contains("dom0 job"));
+    }
+
+    #[test]
+    fn a_failed_portal_cut_says_whether_the_host_was_disabled() {
+        let next = super::portal_cut_refusal_next(true);
+        assert!(next.contains("disabled this host") && !next.contains("nothing was changed"));
+        assert!(super::portal_cut_refusal_next(false).contains("nothing was changed"));
+    }
+
+    #[test]
+    fn a_failed_marker_write_says_what_was_changed() {
+        let (what, next) = super::marker_write_refusal("EROFS", true, true);
+        assert!(
+            what.contains("EROFS") && what.contains("not discarding"),
+            "{what}"
+        );
+        assert!(!next.contains("nothing was changed"), "{next}");
+        assert!(
+            next.contains("disabled") && next.contains("portal cut"),
+            "{next}"
+        );
+        assert!(
+            next.contains("win record") && next.contains("yield latch"),
+            "{next}"
+        );
+        let (_, next) = super::marker_write_refusal("EROFS", false, false);
+        assert!(
+            !next.contains("win record") && !next.contains("latch"),
+            "{next}"
+        );
+        assert!(next.contains("nothing was discarded"), "{next}");
     }
 
     #[test]

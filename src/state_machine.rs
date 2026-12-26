@@ -11910,6 +11910,10 @@ pub struct StateMachine {
     /// When this host cut its own target off as a split-brain loser
     /// (`cut_own_target`); cleared once the teardown has released the device.
     own_target_cut_at: Option<std::time::Instant>,
+    /// `(episode key, every loser-boundary pass of it in this daemon run
+    /// started with this host's own target cut)`: the proof the dom0-job
+    /// gate needs that no lift ran without the cut (`boundary_cut_proof_step`).
+    boundary_cut_proof: Option<(String, bool)>,
     /// Arbitrated: when the guarded lift of a leftover fence-peer suspend cut
     /// this host's portal (`guarded_leftover_lift`); cleared when it lifts
     /// the cut. Set while the released writes have not all completed.
@@ -12311,6 +12315,7 @@ impl StateMachine {
             ),
             arb_keep_retry_at: None,
             own_target_cut_at: None,
+            boundary_cut_proof: None,
             guarded_cut_at: None,
             mutual_hold_since: None,
             mutual_intent: None,
@@ -30926,6 +30931,51 @@ impl StateMachine {
                (live, closing: portal sockets left when it was lifted, None if ss could not tell)");
     }
 
+    /// The dom0 jobs the boundary record says were left on the kept copy
+    /// (empty when there is none or it cannot be read).
+    fn boundary_on_winner(&self) -> Vec<crate::loser_boundary::OnWinner> {
+        crate::loser_boundary::Store::new(&self.boundary_path)
+            .load()
+            .ok()
+            .flatten()
+            .map(|r| r.on_winner)
+            .unwrap_or_default()
+    }
+
+    /// What the loser boundary may know about this episode for a dom0 job
+    /// (`loser_boundary::dom0_job_on_winner`): the mode, the evidence, and
+    /// whether this host's portal has been fully cut since before the first
+    /// lift (every pass of the episode in this run started with the cut, and
+    /// the full cut is in place now).
+    async fn loser_dom0_context(
+        &mut self,
+        evidence: crate::loser_boundary::ForkEvidence,
+        key: &str,
+    ) -> crate::loser_boundary::Dom0Context {
+        let prior_key = crate::loser_boundary::Store::new(&self.boundary_path)
+            .load()
+            .ok()
+            .flatten()
+            .map(|r| r.key);
+        let proof = boundary_cut_proof_step(
+            self.boundary_cut_proof.take(),
+            key,
+            self.own_target_cut_at.is_some(),
+            prior_key.as_deref(),
+        );
+        let held = proof.1;
+        self.boundary_cut_proof = Some(proof);
+        let cut_held = self.arbitrated
+            && held
+            && crate::iscsi::full_portal_cut_present(self.config.iscsi.portal_port).await
+                == Some(true);
+        crate::loser_boundary::Dom0Context {
+            arbitrated: self.arbitrated,
+            evidence,
+            cut_held,
+        }
+    }
+
     /// Split-brain loser: cut this host's target off from every initiator
     /// (`block_portal_logins`), once per episode. Not in tests.
     async fn cut_own_target(&mut self) {
@@ -33302,7 +33352,12 @@ impl StateMachine {
         if stopped.is_some() {
             // Last check before the first admission change: no guest domain
             // using the SR may have appeared here since the boundary cleared.
-            if let Err(detail) = crate::loser_boundary::confirm_clear(self.guests.as_ref()).await {
+            if let Err(detail) = crate::loser_boundary::confirm_clear(
+                self.guests.as_ref(),
+                &self.boundary_on_winner(),
+            )
+            .await
+            {
                 // Most likely a guest the toolstack rebuilt in place after a
                 // direct destroy. It runs on this (doomed) copy and nothing has
                 // been withdrawn yet: stop it again at once (the same
@@ -33318,8 +33373,10 @@ impl StateMachine {
                 };
                 let store = crate::loser_boundary::Store::new(&self.boundary_path);
                 let latched_before = self.begin_latched_resume().await;
+                let ctx = self.loser_dom0_context(evidence, &key).await;
                 let outcome =
-                    crate::loser_boundary::establish(self.guests.as_ref(), &store, &key).await;
+                    crate::loser_boundary::establish_loser(self.guests.as_ref(), &store, &key, ctx)
+                        .await;
                 let cleared = matches!(
                     outcome,
                     crate::loser_boundary::BoundaryOutcome::Clear { .. }
@@ -33344,8 +33401,11 @@ impl StateMachine {
                         return;
                     }
                 }
-                if let Err(detail) =
-                    crate::loser_boundary::confirm_clear(self.guests.as_ref()).await
+                if let Err(detail) = crate::loser_boundary::confirm_clear(
+                    self.guests.as_ref(),
+                    &self.boundary_on_winner(),
+                )
+                .await
                 {
                     self.boundary_hold(
                         crate::loser_boundary::Step::ConfirmStopped,
@@ -33469,7 +33529,7 @@ impl StateMachine {
         &mut self,
         evidence: crate::loser_boundary::ForkEvidence,
     ) -> BoundaryGate {
-        use crate::loser_boundary::{BoundaryOutcome, Store, boundary_required, establish};
+        use crate::loser_boundary::{BoundaryOutcome, Store, boundary_required};
         let exported = self.guests.local_target_exported().await;
         if !boundary_required(evidence, exported) {
             info!(heal_event = "loser_crash_boundary", step = "not_required",
@@ -33503,7 +33563,9 @@ impl StateMachine {
         // The generation a latched yield is bound to, before the boundary's
         // lift bracket can move it (see `relatch_yield_after_lift`).
         let latched_before = self.begin_latched_resume().await;
-        let outcome = establish(self.guests.as_ref(), &store, &key).await;
+        let ctx = self.loser_dom0_context(evidence, &key).await;
+        let outcome =
+            crate::loser_boundary::establish_loser(self.guests.as_ref(), &store, &key, ctx).await;
         // After a hold, only while no guest on the SR runs here: a domain
         // xenopsd rebuilt in place during the lift may have written on the
         // new generation, and the yield must not cover it.
@@ -33748,6 +33810,9 @@ impl StateMachine {
                     crate::loser_boundary::Step::ConfirmStopped => {
                         "stop the listed VMs on this host (it then completes by itself), or stop the daemon and run `twinstor discard-and-resync` here"
                     }
+                    crate::loser_boundary::Step::Dom0Job => {
+                        "stop the job in this host's control domain that holds a disk on the SR; the host steps down once it has ended"
+                    }
                     _ => "see the alert for what blocks it, or stop the daemon and run `twinstor discard-and-resync` here",
                 }),
             ),
@@ -33767,6 +33832,10 @@ impl StateMachine {
                         "restore the local guest listing (xenstored, `xl list -v`; it then completes by \
                          itself); never run `twinstor discard-and-resync` here, this node holds the copy \
                          that is kept"
+                    }
+                    crate::loser_boundary::Step::Dom0Job => {
+                        "stop the job in this host's control domain that holds a disk on the SR; never \
+                         run `twinstor discard-and-resync` here, this node holds the copy that is kept"
                     }
                     _ => {
                         "stop the listed VMs on this host (it then completes by itself); never run \
@@ -35028,6 +35097,27 @@ enum BoundaryGate {
 const BOUNDARY_RESTART_SETTLE: std::time::Duration = std::time::Duration::from_secs(5);
 /// Pace of the crash-boundary retries while it holds.
 const LOSER_BOUNDARY_RETRY: Duration = Duration::from_secs(60);
+
+/// The cut proof after one more loser-boundary pass of episode `key` (see
+/// `boundary_cut_proof`): `cut_now` = this host's own target was cut when the
+/// pass started, before its lift. A pass of a new episode (or the first one
+/// in this daemon run) starts a new proof, unless the boundary record already
+/// carries this episode's key: an earlier daemon run then ran passes this
+/// one cannot vouch for. An unknown episode key proves nothing. Pure.
+fn boundary_cut_proof_step(
+    prev: Option<(String, bool)>,
+    key: &str,
+    cut_now: bool,
+    record_key: Option<&str>,
+) -> (String, bool) {
+    if key.is_empty() || key == "unknown" {
+        return (key.to_string(), false);
+    }
+    match prev {
+        Some((k, held)) if k == key => (k, held && cut_now),
+        _ => (key.to_string(), cut_now && record_key != Some(key)),
+    }
+}
 /// Pace of the owed-restart pump while restarts are not yet due.
 const BOUNDARY_RESTART_POLL: Duration = Duration::from_secs(15);
 /// Pace of the owed-restart retries after a failed start. Short: the first
@@ -35142,6 +35232,11 @@ fn boundary_hold_reason(step: crate::loser_boundary::Step) -> (&'static str, &'s
              only if that fails, close the tapdisk with `tap-ctl destroy -p <pid> -m <minor>` (see \
              `tap-ctl list`) and release the datapath again. It then completes by itself.",
         ),
+        Step::Dom0Job => (
+            "waits for a job in this host's control domain (dom0) that holds a disk on the SR",
+            "This host's copy stays frozen until that job ends or is stopped; stop it to let the \
+             host step down. If the wait outlasts the pool HA timeout, pool HA can fence this host.",
+        ),
         Step::Record => (
             "could not record the VMs it stops durably",
             "It retries every minute and completes by itself once /var/lib/twinstor is writable \
@@ -35156,6 +35251,15 @@ fn boundary_hold_alert_body(
     stopped: &[crate::loser_boundary::GuestRef],
     lineage: bool,
 ) -> String {
+    if step == crate::loser_boundary::Step::Dom0Job {
+        return format!(
+            "TwinStor split-brain: this host lost the resolution, but a job in its control domain \
+             (dom0: an export, a backup, a copy or an import) holds a disk on the SR ({detail}). \
+             Nothing was discarded. This host's copy stays frozen and the host waits until that \
+             job ends or is stopped: stop the job to let the host step down. If the wait outlasts \
+             the pool HA timeout, pool HA can fence this host."
+        );
+    }
     let (blocked, completes) = boundary_hold_reason(step);
     let already = if stopped.is_empty() {
         String::from("No VM was stopped.")
@@ -35196,6 +35300,16 @@ fn winner_boundary_hold_alert_body(
     detail: &str,
     stopped: &[crate::loser_boundary::GuestRef],
 ) -> String {
+    if step == crate::loser_boundary::Step::Dom0Job {
+        return format!(
+            "TwinStor split-brain: this node won the resolution at bring-up and holds the copy that \
+             is kept, but a job in its control domain (dom0: an export, a backup, a copy or an \
+             import) holds a disk on the SR through the peer's portal, on the copy that is \
+             replaced ({detail}). The peer's resync from this node waits until that job ends or is \
+             stopped: stop the job. Never run `twinstor discard-and-resync` here: this node holds \
+             the copy that is kept."
+        );
+    }
     let (blocked, completes) = boundary_hold_reason(step);
     let already = if stopped.is_empty() {
         String::from("No VM was stopped yet.")
@@ -41917,6 +42031,31 @@ poll_interval_ms = 10
     }
 
     #[test]
+    fn the_dom0_cut_proof_needs_every_pass_of_the_episode_cut() {
+        // First pass in this run, cut, no record of the episode yet: proven.
+        assert_eq!(
+            boundary_cut_proof_step(None, "K", true, None),
+            ("K".to_string(), true)
+        );
+        // A pass that started uncut voids it for the rest of the episode.
+        let p = boundary_cut_proof_step(None, "K", false, None);
+        assert_eq!(p, ("K".to_string(), false));
+        assert_eq!(
+            boundary_cut_proof_step(Some(p), "K", true, Some("K")),
+            ("K".to_string(), false)
+        );
+        // Later passes of a proven episode stay proven while cut.
+        assert!(boundary_cut_proof_step(Some(("K".into(), true)), "K", true, Some("K")).1);
+        // An earlier daemon run already ran passes of this episode: unproven.
+        assert!(!boundary_cut_proof_step(None, "K", true, Some("K")).1);
+        // A new episode starts over; another episode's record does not count.
+        assert!(boundary_cut_proof_step(Some(("J".into(), false)), "K", true, Some("J")).1);
+        // An unknown episode key proves nothing.
+        assert!(!boundary_cut_proof_step(None, "unknown", true, None).1);
+        assert!(!boundary_cut_proof_step(None, "", true, None).1);
+    }
+
+    #[test]
     fn isolated_slave_no_standdown_when_master_reachable_over_switch() {
         let now = std::time::Instant::now();
         let after = Duration::from_secs(120);
@@ -47052,6 +47191,7 @@ Domain-0-clone                               9  1024     1     -b----      10.0
             host_disabled: false,
             owed: Vec::new(),
             leaked: Vec::new(),
+            on_winner: Vec::new(),
         };
         store.save(&r).unwrap();
         assert!(!boundary_owns_host_enable(&path), "nothing owned");
@@ -52244,6 +52384,7 @@ poll_interval_ms = 10
                     start_tries: 0,
                 }],
                 leaked: Vec::new(),
+                on_winner: Vec::new(),
             })
             .unwrap();
         sm.boundary_restart_pending = std::path::Path::new(&sm.boundary_path).exists();
@@ -52380,6 +52521,7 @@ poll_interval_ms = 10
                     start_tries: 0,
                 }],
                 leaked: Vec::new(),
+                on_winner: Vec::new(),
             })
             .unwrap();
         sm.boundary_defer_restarts();
@@ -52416,6 +52558,44 @@ poll_interval_ms = 10
         sm.exposure_check_at_episode_end().await;
         assert!(!sm.path_unconfirmed_since_redundant);
         let _ = std::fs::remove_file(&marker);
+    }
+
+    #[test]
+    fn a_dom0_job_hold_says_what_holds_and_what_it_risks() {
+        use crate::loser_boundary::Step;
+        let detail = "VDI(s) 0b1c2d3e-0000-0000-0000-000000000005 are held by a job in the control \
+                      domain (dom0: an export, a backup, a copy or an import; pid 1 minor 4 (x))";
+        let stopped = vec![crate::loser_boundary::GuestRef {
+            uuid: "00000001-0000-4000-8000-000000000000".into(),
+            name: "db".into(),
+        }];
+        let h = boundary_hold_alert_body(Step::Dom0Job, detail, &stopped, false);
+        assert!(h.contains("0b1c2d3e-0000-0000-0000-000000000005"), "{h}");
+        assert!(
+            h.contains("control domain") && h.contains("stays frozen"),
+            "{h}"
+        );
+        assert!(
+            h.contains("ends or is stopped") && h.contains("fence this host"),
+            "{h}"
+        );
+        for wrong in [
+            "stopped VMs",
+            "keeps serving",
+            "by itself",
+            "Already stopped",
+        ] {
+            assert!(!h.contains(wrong), "{wrong}: {h}");
+        }
+        let (blocked, completes) = boundary_hold_reason(Step::Dom0Job);
+        assert!(blocked.contains("control domain"), "{blocked}");
+        assert!(!completes.contains("by itself"), "{completes}");
+        let w = winner_boundary_hold_alert_body(Step::Dom0Job, detail, &stopped);
+        assert!(
+            w.contains("control domain") && w.contains("Never run"),
+            "{w}"
+        );
+        assert!(!w.contains("force-shutdown"), "{w}");
     }
 
     #[test]

@@ -746,6 +746,20 @@ pub async fn block_portal_logins(port: u16, spare_loopback: bool) -> bool {
     ok
 }
 
+/// Whether the full cut of this host's portal (its own loopback session
+/// included, both chains) is in place: `None` when iptables cannot tell.
+pub async fn full_portal_cut_present(port: u16) -> Option<bool> {
+    let mut all = true;
+    for chain in ["INPUT", "OUTPUT"] {
+        match iptables_portal_block("-C", chain, port, true).await {
+            Some(true) => {}
+            Some(false) => all = false,
+            None => return None,
+        }
+    }
+    Some(all)
+}
+
 /// Whether a cut of this host's portal is in place: `Some(true)` when any of
 /// its rules is (either form, either chain), `Some(false)` when none is,
 /// `None` when iptables cannot tell.

@@ -169,6 +169,38 @@ pub struct Record {
     /// guest using one happens here until a re-check proves it released; the
     /// record is kept until then.
     pub leaked: Vec<String>,
+    /// Dom0 jobs left open on the SR because their disk handle follows the
+    /// kept copy through the peer's portal (see [`dom0_job_on_winner`]). They
+    /// never block a start; the boundary's later checks tolerate exactly
+    /// these tapdisks, and an entry goes once its tapdisk is gone, or with
+    /// the whole record when it retires at convergence.
+    pub on_winner: Vec<OnWinner>,
+}
+
+/// A dom0 consumer's tapdisk the loser boundary left open on the winner's
+/// copy: its VDI and the tapdisk's identity, so that only this very tapdisk
+/// is tolerated later.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnWinner {
+    pub vdi: String,
+    pub pid: u32,
+    pub minor: u32,
+}
+
+impl OnWinner {
+    fn of(t: &Tapdisk) -> Option<Self> {
+        Some(Self {
+            vdi: vdi_in_path(&t.path)?,
+            pid: t.pid,
+            minor: t.minor,
+        })
+    }
+    /// Whether `t` is this very tapdisk.
+    fn is(&self, t: &Tapdisk) -> bool {
+        t.pid == self.pid
+            && t.minor == self.minor
+            && vdi_in_path(&t.path).is_some_and(|v| same_uuid(&v, &self.vdi))
+    }
 }
 
 impl Record {
@@ -191,6 +223,9 @@ impl Record {
         for v in &self.leaked {
             s.push_str(&format!("leaked={v}\n"));
         }
+        for o in &self.on_winner {
+            s.push_str(&format!("onwinner={} {} {}\n", o.vdi, o.pid, o.minor));
+        }
         s
     }
 
@@ -211,9 +246,24 @@ impl Record {
         let (mut open, mut agent, mut disabled) = (true, false, false);
         let mut owed = Vec::new();
         let mut leaked = Vec::new();
+        let mut on_winner = Vec::new();
         for line in text.lines().filter(|l| !l.trim().is_empty()) {
             let (k, v) = line.split_once('=')?;
             match k {
+                "onwinner" => {
+                    let mut it = v.split(' ');
+                    let vdi = it.next()?;
+                    let pid = it.next()?.parse().ok()?;
+                    let minor = it.next()?.parse().ok()?;
+                    if !looks_like_uuid(vdi) || it.next().is_some() {
+                        return None;
+                    }
+                    on_winner.push(OnWinner {
+                        vdi: vdi.to_ascii_lowercase(),
+                        pid,
+                        minor,
+                    });
+                }
                 "leaked" => {
                     if !looks_like_uuid(v) {
                         return None;
@@ -269,6 +319,7 @@ impl Record {
             host_disabled: disabled,
             owed,
             leaked,
+            on_winner,
         })
     }
 
@@ -436,6 +487,7 @@ impl Store {
             host_disabled: false,
             owed: Vec::new(),
             leaked: Vec::new(),
+            on_winner: Vec::new(),
         });
         for v in vdis {
             if !rec.leaked.iter().any(|x| same_uuid(x, v)) {
@@ -463,6 +515,7 @@ impl Store {
             host_disabled: false,
             owed: Vec::new(),
             leaked: Vec::new(),
+            on_winner: Vec::new(),
         });
         rec.host_disabled = true;
         self.save_unlocked(&rec)
@@ -768,6 +821,8 @@ pub enum Step {
     LocalScan,
     ConfirmStopped,
     Tapdisks,
+    /// A job in the control domain (dom0) holds a disk on the SR.
+    Dom0Job,
 }
 
 impl Step {
@@ -781,6 +836,7 @@ impl Step {
             Step::Tapdisks => {
                 "release the disk handles (datapaths, tapdisks) this host still holds on the SR"
             }
+            Step::Dom0Job => "wait for the job in the control domain that holds a disk on the SR",
         }
     }
 }
@@ -1039,8 +1095,23 @@ const TAP_DESTROY_BOUND_SECS: u64 = 20;
 /// fenced.
 /// XAPI records left `running` by a local destroy are reconciled after the
 /// discard, before the owed restarts.
+///
+/// `ctx` is what the daemon knows about the episode, for a dom0 consumer
+/// whose handle may follow the kept copy ([`dom0_job_on_winner`]).
+pub async fn establish_loser(
+    ctl: &dyn GuestControl,
+    store: &Store,
+    key: &str,
+    ctx: Dom0Context,
+) -> BoundaryOutcome {
+    establish_with(ctl, store, key, Side::Loser, ctx).await
+}
+
+/// [`establish_loser`] with nothing known about the episode (the dom0-job
+/// gate closed).
+#[cfg(test)]
 pub async fn establish(ctl: &dyn GuestControl, store: &Store, key: &str) -> BoundaryOutcome {
-    establish_as(ctl, store, key, Side::Loser).await
+    establish_loser(ctl, store, key, Dom0Context::closed()).await
 }
 
 /// Which side of the resolution runs the boundary: the loser before its
@@ -1082,7 +1153,7 @@ pub async fn refreeze_yielded(ctl: &dyn GuestControl) {
     }
 }
 
-/// [`establish`] for either side (see [`Side`]).
+/// [`establish_loser`] for either side, nothing known about the episode (see [`Side`]).
 ///
 /// On the loser, a copy whose I/O is suspended (a fence-peer yield) may get
 /// its suspend lifted inside, so the stopped guests' frozen writes drain and
@@ -1097,9 +1168,19 @@ pub async fn establish_as(
     key: &str,
     side: Side,
 ) -> BoundaryOutcome {
+    establish_with(ctl, store, key, side, Dom0Context::closed()).await
+}
+
+async fn establish_with(
+    ctl: &dyn GuestControl,
+    store: &Store,
+    key: &str,
+    side: Side,
+    ctx: Dom0Context,
+) -> BoundaryOutcome {
     let bracket = LiftBracket::default();
     let lift = (side == Side::Loser).then_some(&bracket);
-    let out = establish_inner(ctl, store, key, side, lift).await;
+    let out = establish_inner(ctl, store, key, side, lift, ctx).await;
     bracket.close(ctl).await;
     out
 }
@@ -1111,12 +1192,29 @@ pub async fn establish_as(
 /// storage layer does not refuse: the local scan is the evidence the
 /// direct-close fallback already trusts, and refusing would leave the
 /// stopped guests' handles frozen for good.
-pub async fn quiet_to_lift(ctl: &dyn GuestControl) -> bool {
+///
+/// Any live datapath refuses (a guest being built, or a non-guest consumer
+/// such as a dom0 export, backup or copy), except the non-guest consumers on
+/// `on_winner`: the dom0 jobs the loser boundary leaves on the kept copy
+/// (`dom0_job_on_winner`). That copy is fully cut, its own loopback
+/// included, so nobody is served from it, and those jobs' I/O goes to the
+/// peer's copy. Every other caller passes none. A guest's live datapath
+/// always refuses.
+pub async fn quiet_to_lift(ctl: &dyn GuestControl, on_winner: &[String]) -> bool {
     match ctl.local_scan().await {
         Ok(scan) if scan.on_sr.is_empty() => {}
         _ => return false,
     }
-    !matches!(ctl.datapaths(None).await, Ok(dps) if !dps.live_vdis.is_empty())
+    match ctl.datapaths(None).await {
+        Ok(dps) => {
+            dps.guest_live_vdis.is_empty()
+                && dps
+                    .live_vdis
+                    .iter()
+                    .all(|v| on_winner.iter().any(|f| same_uuid(f, v)))
+        }
+        Err(_) => true,
+    }
 }
 
 /// The operator's (`discard-and-resync`) version of [`quiet_to_lift`], with the
@@ -1148,6 +1246,72 @@ pub async fn operator_lift_check(ctl: &dyn GuestControl) -> Result<Vec<String>, 
     }
 }
 
+/// The read-only part of [`sweep_disk_handles`] that `discard-and-resync`
+/// runs before it changes anything (host disable, portal cut, request
+/// marker): a tapdisk on the SR that the sweep would refuse to close, as
+/// `(what, next step)`. The sweep itself still runs after arming (a consumer
+/// can appear in between); this only moves the common refusals to before the
+/// point of no return. An unreadable storage layer does not refuse here (the
+/// sweep then falls back to the direct close).
+pub async fn discard_precheck(ctl: &dyn GuestControl) -> Result<(), (String, String)> {
+    let left = ctl.leftover_tapdisks().await.map_err(|e| {
+        (
+            format!("this host's tapdisks on the SR cannot be read ({e})"),
+            "check `tap-ctl list` on this host, then re-run".to_string(),
+        )
+    })?;
+    if left.is_empty() {
+        return Ok(());
+    }
+    let state = ctl.datapaths(None).await.ok();
+    discard_precheck_verdict(&left, state.as_ref())
+}
+
+/// [`discard_precheck`]'s decision over what it read: `left` the tapdisks on
+/// the SR with no block backend, `state` the storage layer (`None`:
+/// unreadable). Pure.
+pub fn discard_precheck_verdict(
+    left: &[Tapdisk],
+    state: Option<&DpState>,
+) -> Result<(), (String, String)> {
+    let Some(state) = state else {
+        return Ok(());
+    };
+    let starting: Vec<Tapdisk> = left
+        .iter()
+        .filter(|t| {
+            vdi_in_path(&t.path).is_some_and(|v| state.live_vdis.iter().any(|x| same_uuid(x, &v)))
+        })
+        .cloned()
+        .collect();
+    let (guest, other) = classify_starting(&starting, state);
+    if !guest.is_empty() {
+        return Err((
+            format!(
+                "a VM is being started on this host with a disk on the SR (VDI {}; {})",
+                tapdisk_vdis(&guest).join(", "),
+                tapdisk_labels(&guest)
+            ),
+            "wait for its start to finish and stop it (xe vm-shutdown --force uuid=<vm>), then \
+             re-run this command; nothing was changed"
+                .to_string(),
+        ));
+    }
+    if !other.is_empty() {
+        return Err((
+            format!(
+                "VDI(s) {} are held open by a non-guest consumer on this host (a dom0 export, \
+                 backup, copy or import; {})",
+                tapdisk_vdis(&other).join(", "),
+                tapdisk_labels(&other)
+            ),
+            "stop that job (or let it finish), then re-run this command; nothing was changed"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// The loser's suspend bracket. A suspended copy blocks the close of the
 /// stopped guests' disk handles on their frozen writes. The boundary lifts it
 /// only while nothing can acknowledge a write on it (no guest domain on the
@@ -1165,11 +1329,17 @@ impl LiftBracket {
     /// Lift a suspend now, if there is one and nothing can acknowledge a
     /// write on this copy (see the type). A failed check never lifts.
     pub async fn lift_if_safe(&self, ctl: &dyn GuestControl) {
+        self.lift_if_safe_except(ctl, &[]).await
+    }
+
+    /// [`Self::lift_if_safe`], not counting the dom0 jobs left on the kept
+    /// copy (`on_winner`, see [`quiet_to_lift`]).
+    async fn lift_if_safe_except(&self, ctl: &dyn GuestControl, on_winner: &[String]) {
         use std::sync::atomic::Ordering;
         if self.lifted.load(Ordering::SeqCst) || ctl.io_suspended().await != Some(true) {
             return;
         }
-        if !quiet_to_lift(ctl).await {
+        if !quiet_to_lift(ctl, on_winner).await {
             info!(
                 heal_event = "loser_crash_boundary",
                 step = "resume_io",
@@ -1230,6 +1400,7 @@ async fn establish_inner(
     key: &str,
     side: Side,
     loser_lift: Lift<'_>,
+    ctx: Dom0Context,
 ) -> BoundaryOutcome {
     let who = side.label();
     let hold = |step: Step, detail: String, stopped: Vec<GuestRef>| {
@@ -1264,6 +1435,7 @@ async fn establish_inner(
                     .map(|o| Owed { stop_tries: 0, ..o })
                     .collect(),
                 leaked: p.leaked,
+                on_winner: Vec::new(),
             }
         }
         None => Record {
@@ -1275,6 +1447,7 @@ async fn establish_inner(
             host_disabled: false,
             owed: Vec::new(),
             leaked: Vec::new(),
+            on_winner: Vec::new(),
         },
     };
     // The advisory XAPI calls run alongside the local scan and are cut off at
@@ -1468,9 +1641,19 @@ async fn establish_inner(
         // place, the next start of such a disk here would reuse the stale
         // attachment (a stale block map, or a backend node naming a blktap
         // minor another tapdisk now owns).
-        match sweep_disk_handles(ctl, &rec.leaked, side, loser_lift).await {
+        let ctx = if side == Side::Loser {
+            ctx
+        } else {
+            Dom0Context::closed()
+        };
+        match sweep_disk_handles(ctl, &rec.leaked, side, loser_lift, ctx).await {
             Ok(sweep) => {
                 rec.leaked = sweep.leaked;
+                for o in sweep.on_winner {
+                    if !rec.on_winner.contains(&o) {
+                        rec.on_winner.push(o);
+                    }
+                }
                 break;
             }
             Err(f) if f.starting && round == 0 => {
@@ -1495,7 +1678,12 @@ async fn establish_inner(
             }
             Err(f) => {
                 let _ = store.save(&rec);
-                return hold(Step::Tapdisks, f.detail, rec.guests());
+                let step = if f.dom0 {
+                    Step::Dom0Job
+                } else {
+                    Step::Tapdisks
+                };
+                return hold(step, f.detail, rec.guests());
             }
         }
     }
@@ -1544,11 +1732,20 @@ fn owe_unlisted(rec: &mut Record, on_sr: &[(u32, String)], who: &str) {
 }
 
 /// The last check before the first admission change: the local scan must
-/// still find no guest domain with a disk on the SR. `Err` names what runs.
-pub async fn confirm_clear(ctl: &dyn GuestControl) -> Result<(), String> {
+/// still find no guest domain with a disk on the SR, and no tapdisk on the SR
+/// may be left but the dom0 jobs the boundary left on the kept copy
+/// (`on_winner`: those very tapdisks, nothing else). `Err` names what runs.
+pub async fn confirm_clear(ctl: &dyn GuestControl, on_winner: &[OnWinner]) -> Result<(), String> {
     let scan = ctl.local_scan().await?;
     if scan.on_sr.is_empty() {
-        let left = ctl.leftover_tapdisks().await?;
+        // The dom0 jobs the boundary left on the kept copy, these very
+        // tapdisks and nothing else.
+        let left: Vec<Tapdisk> = ctl
+            .leftover_tapdisks()
+            .await?
+            .into_iter()
+            .filter(|t| !on_winner.iter().any(|o| o.is(t)))
+            .collect();
         if left.is_empty() {
             return Ok(());
         }
@@ -1814,6 +2011,10 @@ pub struct DpState {
     /// unlike a dom0 or other non-guest consumer, such a guest could
     /// acknowledge new writes on a lifted copy.
     pub guest_live_vdis: Vec<String>,
+    /// The datapaths behind the non-guest part of `live_vdis` (a dom0 VBD,
+    /// an export, a copy): read by the dom0-job gate
+    /// ([`dom0_job_on_winner`]).
+    pub other_live: Vec<Datapath>,
 }
 
 impl DpState {
@@ -1825,6 +2026,12 @@ impl DpState {
         self.stopping.retain(|d| !mine(&d.vdi));
         self.live_vdis.retain(|v| !mine(v));
         self.guest_live_vdis.retain(|v| !mine(v));
+        self.other_live.retain(|d| !mine(&d.vdi));
+        for d in more.other_live {
+            if !self.other_live.contains(&d) {
+                self.other_live.push(d);
+            }
+        }
         for d in more.stale {
             if !self.stale.contains(&d) {
                 self.stale.push(d);
@@ -1867,9 +2074,26 @@ pub fn classify_datapaths(
                 push_vdi(&mut out.guest_live_vdis, vdi);
                 push_vdi(&mut out.live_vdis, vdi);
             }
-            _ => push_vdi(&mut out.live_vdis, vdi),
+            _ => {
+                push_vdi(&mut out.live_vdis, vdi);
+                out.other_live.push(Datapath {
+                    dp: dp.clone(),
+                    vdi: vdi.to_string(),
+                });
+            }
         }
     }
+}
+
+/// Split the tapdisks the sweep found serving a VDI with a live datapath
+/// (`starting`) into `(guest, non_guest)`: a guest domain being built here
+/// (its VDI in [`DpState::guest_live_vdis`]), and every other consumer (a
+/// dom0 VBD: an export, a backup, a copy). A VDI a guest holds stays on the
+/// guest side whatever else holds it too. Pure.
+pub fn classify_starting(starting: &[Tapdisk], state: &DpState) -> (Vec<Tapdisk>, Vec<Tapdisk>) {
+    starting.iter().cloned().partition(|t| {
+        vdi_in_path(&t.path).is_none_or(|v| state.guest_live_vdis.iter().any(|x| same_uuid(x, &v)))
+    })
 }
 
 /// What a pre-discard sweep of this host's disk handles on the SR did.
@@ -1883,6 +2107,69 @@ pub struct Sweep {
     /// VDIs whose datapath could not be released (or not confirmed released):
     /// no guest using one is started here until a re-check proves it gone.
     pub leaked: Vec<String>,
+    /// Dom0 consumers left open because their disk handle follows the kept
+    /// copy (see [`dom0_job_on_winner`]).
+    pub on_winner: Vec<OnWinner>,
+}
+
+/// What the loser boundary knows about the episode, for
+/// [`dom0_job_on_winner`]. Only the daemon's loser boundary passes a context
+/// that can open the gate; everywhere else ([`Dom0Context::closed`]) a
+/// non-guest (dom0) consumer holding an SR VDI makes the sweep fail, and the
+/// copy is never lifted while it holds one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dom0Context {
+    pub arbitrated: bool,
+    pub evidence: ForkEvidence,
+    /// This host's iSCSI portal has been fully cut (its own loopback session
+    /// included) since before the first lift of this copy in the episode,
+    /// and the cut is in place now.
+    pub cut_held: bool,
+}
+
+impl Dom0Context {
+    /// Nothing known: the gate stays closed.
+    pub fn closed() -> Self {
+        Self {
+            arbitrated: false,
+            evidence: ForkEvidence::Unknown,
+            cut_held: false,
+        }
+    }
+}
+
+/// The inputs of [`dom0_job_on_winner`], each read at the sweep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OnWinnerInputs {
+    pub ctx: Dom0Context,
+    /// This host's active storage path is its own portal (`None`: no map,
+    /// or it cannot be read).
+    pub own_path_active: Option<bool>,
+    /// Guest domains on the SR here (`None`: the scan cannot be read).
+    pub sr_domains: Option<usize>,
+    /// VDIs a guest domain holds through a live datapath.
+    pub guest_live: usize,
+    /// Every consumer in question holds its VDI through a non-guest
+    /// datapath, and no guest holds those VDIs.
+    pub consumers_non_guest: bool,
+}
+
+/// Whether the loser boundary may leave a dom0 consumer open: its disk
+/// handle provably follows the kept copy. In arbitrated mode a yielded loser
+/// froze its I/O at the disconnect and served nobody, so every write anyone
+/// was told was done is on the winner's copy. With this host's portal fully
+/// cut since before the first lift, every read and write of the consumer
+/// since then went to the winner's copy through the peer's portal, and its
+/// cached VHD metadata is the winner's: it continues there, and its result
+/// is valid. Any condition false or unknown keeps the gate closed. Pure.
+pub fn dom0_job_on_winner(i: &OnWinnerInputs) -> bool {
+    i.ctx.arbitrated
+        && i.ctx.evidence == ForkEvidence::Yielded
+        && i.ctx.cut_held
+        && i.own_path_active == Some(false)
+        && i.sr_domains == Some(0)
+        && i.guest_live == 0
+        && i.consumers_non_guest
 }
 
 /// Overall bound on [`sweep_disk_handles`]. It runs before the discard, on the
@@ -1903,6 +2190,9 @@ pub struct SweepFail {
     /// datapath is live, its block backend not written yet): its disk handle
     /// is never closed. Stop that guest, then sweep again.
     pub starting: bool,
+    /// What holds is a non-guest (dom0) consumer only, no guest: a job in
+    /// the control domain the host waits for.
+    pub dom0: bool,
 }
 
 impl SweepFail {
@@ -1910,6 +2200,7 @@ impl SweepFail {
         Self {
             detail: detail.into(),
             starting: false,
+            dom0: false,
         }
     }
 }
@@ -1945,8 +2236,14 @@ pub async fn sweep_disk_handles(
     known_leaked: &[String],
     side: Side,
     lift: Lift<'_>,
+    ctx: Dom0Context,
 ) -> Result<Sweep, SweepFail> {
-    match tokio::time::timeout(SWEEP_DEADLINE, sweep_inner(ctl, known_leaked, side, lift)).await {
+    match tokio::time::timeout(
+        SWEEP_DEADLINE,
+        sweep_inner(ctl, known_leaked, side, lift, ctx),
+    )
+    .await
+    {
         Ok(r) => r,
         Err(_) => Err(SweepFail::other(format!(
             "releasing the disk handles on the SR did not finish within {} s (the storage layer or \
@@ -1961,6 +2258,7 @@ async fn sweep_inner(
     known_leaked: &[String],
     side: Side,
     lift: Lift<'_>,
+    ctx: Dom0Context,
 ) -> Result<Sweep, SweepFail> {
     let mut sweep = Sweep::default();
     let mut candidates: Vec<String> = known_leaked.to_vec();
@@ -2037,23 +2335,77 @@ async fn sweep_inner(
         })
         .cloned()
         .collect();
-    if !starting.is_empty() {
-        return Err(SweepFail {
-            detail: format!(
-                "a guest domain is being started on this host with disks on the SR ({}); its disk \
-                 handles are never closed",
-                tapdisk_labels(&starting)
-            ),
-            starting: true,
+    let (guest_starting, non_guest) = classify_starting(&starting, &state);
+    // Arbitrated, yielded, fully cut (`dom0_job_on_winner`): the dom0
+    // consumers' handles follow the kept copy, so they are left open, never
+    // closed here, and no longer hold the boundary. Never while a guest is
+    // being started here: that guest is stopped first, as before.
+    let mut on_winner_vdis: Vec<String> = Vec::new();
+    let ctx_may_open = ctx.arbitrated && ctx.evidence == ForkEvidence::Yielded && ctx.cut_held;
+    if !non_guest.is_empty() && guest_starting.is_empty() && ctx_may_open {
+        let inputs = OnWinnerInputs {
+            ctx,
+            own_path_active: ctl.local_path_active().await,
+            sr_domains: ctl.local_scan().await.ok().map(|s| s.on_sr.len()),
+            guest_live: state.guest_live_vdis.len(),
+            consumers_non_guest: non_guest.iter().all(|t| {
+                vdi_in_path(&t.path).is_some_and(|v| {
+                    state.other_live.iter().any(|d| same_uuid(&d.vdi, &v))
+                        && !state.guest_live_vdis.iter().any(|g| same_uuid(g, &v))
+                })
+            }),
+        };
+        if dom0_job_on_winner(&inputs) {
+            for t in &non_guest {
+                info!(heal_event = "dom0_consumer_on_winner",
+                      vdi = %vdi_in_path(&t.path).unwrap_or_default(), pid = t.pid, minor = t.minor,
+                      "split-brain loser: a dom0 job holds this VDI; this host froze its I/O at the \
+                       disconnect and its portal is cut, so the job's disk handle follows the kept copy \
+                       through the peer's portal: the job continues on the peer's copy, left open");
+                if let Some(o) = OnWinner::of(t) {
+                    sweep.on_winner.push(o);
+                }
+            }
+            left.retain(|t| !non_guest.contains(t));
+            on_winner_vdis = tapdisk_vdis(&non_guest);
+        }
+    }
+    if !guest_starting.is_empty() || (!non_guest.is_empty() && on_winner_vdis.is_empty()) {
+        return Err(if guest_starting.is_empty() {
+            SweepFail {
+                detail: format!(
+                    "VDI(s) {} are held by a job in the control domain (dom0: an export, a \
+                     backup, a copy or an import; {})",
+                    tapdisk_vdis(&non_guest).join(", "),
+                    tapdisk_labels(&non_guest)
+                ),
+                starting: true,
+                dom0: true,
+            }
+        } else {
+            SweepFail {
+                detail: format!(
+                    "a guest domain is being started on this host with disks on the SR ({}); its \
+                     disk handles are never closed",
+                    tapdisk_labels(&starting)
+                ),
+                starting: true,
+                dom0: false,
+            }
         });
     }
     // Something will be closed (a tapdisk by hand, or by SM through a datapath
     // release): a suspended copy would block the close on its frozen writes.
-    // Lift it only now, and only then.
+    // Lift it only now, and only then. The lift check refuses while any
+    // non-guest datapath is live, except for the dom0 jobs the gate above
+    // left on the kept copy: that copy is fully cut (its own loopback
+    // included), so nobody is served from it, and those jobs' I/O goes to the
+    // peer's copy through the peer's portal. Nowhere else is a live non-guest
+    // datapath ignored.
     if (!left.is_empty() || !state.stale.is_empty())
         && let Some(b) = lift
     {
-        b.lift_if_safe(ctl).await;
+        b.lift_if_safe_except(ctl, &on_winner_vdis).await;
     }
     if !left.is_empty() {
         require_close_path(ctl, side)
@@ -2339,6 +2691,26 @@ fn tapdisk_labels(taps: &[Tapdisk]) -> String {
         .map(|t| format!("pid {} minor {} ({})", t.pid, t.minor, t.path))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// The entries of `recorded` whose tapdisk is no longer in `taps`. Pure.
+pub fn on_winner_gone(recorded: &[OnWinner], taps: &[Tapdisk]) -> Vec<OnWinner> {
+    recorded
+        .iter()
+        .filter(|o| !taps.iter().any(|t| o.is(t)))
+        .cloned()
+        .collect()
+}
+
+/// The VDIs these tapdisks serve, each once.
+fn tapdisk_vdis(taps: &[Tapdisk]) -> Vec<String> {
+    let mut v = Vec::new();
+    for t in taps {
+        if let Some(vdi) = vdi_in_path(&t.path) {
+            push_vdi(&mut v, &vdi);
+        }
+    }
+    v
 }
 
 /// The VDI uuid an image or backend path ends in, whatever its SR: an LVM
@@ -2689,6 +3061,19 @@ pub async fn run_restarts_ext(
             .collect();
         rec.leaked = still;
     }
+    // A dom0 job the boundary left on the kept copy: its entry goes once its
+    // tapdisk is gone (the job ended or was stopped). An unreadable tapdisk
+    // list keeps every entry.
+    if !rec.on_winner.is_empty()
+        && let Ok(taps) = ctl.leftover_tapdisks().await
+    {
+        delta.on_winner_gone = on_winner_gone(&rec.on_winner, &taps);
+        for o in &delta.on_winner_gone {
+            info!(heal_event = "dom0_consumer_on_winner", step = "gone", vdi = %o.vdi,
+                  pid = o.pid, minor = o.minor,
+                  "the dom0 job left on the kept copy has ended (its tapdisk is gone)");
+        }
+    }
     if rec.owed.is_empty() {
         // Every guest is back. A host the boundary disabled is enabled again
         // once the pair has converged (both copies equal), or the episode
@@ -2916,6 +3301,8 @@ struct StepDelta {
     enabled: bool,
     /// VDIs proven free of stale datapaths by this step.
     cleaned: Vec<String>,
+    /// Dom0 jobs left on the kept copy whose tapdisk is gone.
+    on_winner_gone: Vec<OnWinner>,
 }
 
 impl StepDelta {
@@ -2937,6 +3324,7 @@ impl StepDelta {
             }
             r.leaked
                 .retain(|v| !self.cleaned.iter().any(|x| same_uuid(x, v)));
+            r.on_winner.retain(|o| !self.on_winner_gone.contains(o));
             let done = r.owed.is_empty() && !r.host_disabled && r.leaked.is_empty();
             (done, r.owed.len())
         })
@@ -3774,6 +4162,8 @@ pub mod fake {
         /// VDIs a live domain holds through the storage layer (a guest being
         /// built here); `live_clears_at_scan`: they clear once that scan ran.
         pub live_dp_vdis: Mutex<Vec<String>>,
+        /// Live datapaths of non-guest (dom0) consumers: an export, a copy.
+        pub dom0_dps: Mutex<Vec<Datapath>>,
         pub live_clears_at_scan: Option<usize>,
         /// This copy's I/O is suspended (lifted by `lift_io_suspend`).
         pub suspended: Mutex<bool>,
@@ -4071,6 +4461,14 @@ pub mod fake {
                 self.live_dp_vdis.lock().unwrap().clear();
             }
             let pick = |v: &str| vdis.is_none_or(|l| l.iter().any(|x| same_uuid(x, v)));
+            let other: Vec<Datapath> = self
+                .dom0_dps
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|d| pick(&d.vdi))
+                .cloned()
+                .collect();
             let live: Vec<String> = self
                 .live_dp_vdis
                 .lock()
@@ -4096,8 +4494,15 @@ pub mod fake {
                     .filter(|d| pick(&d.vdi))
                     .cloned()
                     .collect(),
+                other_live: other.clone(),
                 guest_live_vdis: live.clone(),
-                live_vdis: live,
+                live_vdis: {
+                    let mut all = live;
+                    for d in &other {
+                        push_vdi(&mut all, &d.vdi);
+                    }
+                    all
+                },
             })
         }
         async fn lift_io_suspend(&self) -> Result<bool, String> {
@@ -4160,6 +4565,7 @@ pub mod fake {
                     out.push(Err("Backend_error: SR_BACKEND_FAILURE_46".into()));
                     continue;
                 }
+                self.dom0_dps.lock().unwrap().retain(|x| x != d);
                 let mut held = self.dps.lock().unwrap();
                 held.retain(|x| x != d);
                 if !held.iter().any(|x| same_uuid(&x.vdi, &d.vdi)) {
@@ -4374,6 +4780,7 @@ db 3 512 1 ---s-- 1.0 11111111-0e92-8ef9-e8bc-c04ab12160da - -\n";
             host_disabled: false,
             owed: owed.into_iter().map(Owed::new).collect(),
             leaked: Vec::new(),
+            on_winner: Vec::new(),
         }
     }
 
@@ -5272,7 +5679,7 @@ pid=34235 minor=1 state=0 args=vhd:/dev/VG_XenStorage-5e5e000f-0000-4000-8000-00
         );
         assert!(ctl.taps.lock().unwrap().is_empty());
         assert_eq!(s.load().unwrap().unwrap().phase, Phase::Stopped);
-        assert!(confirm_clear(&ctl).await.is_ok());
+        assert!(confirm_clear(&ctl, &[]).await.is_ok());
 
         // A tapdisk that will not close holds the boundary: nothing is discarded.
         let s2 = store("taps-stuck");
@@ -5289,7 +5696,7 @@ pid=34235 minor=1 state=0 args=vhd:/dev/VG_XenStorage-5e5e000f-0000-4000-8000-00
             }
         ));
         assert!(
-            confirm_clear(&ctl).await.is_err(),
+            confirm_clear(&ctl, &[]).await.is_err(),
             "the last check sees it too"
         );
         // An unreadable tap-ctl holds as well.
@@ -5520,17 +5927,17 @@ pid=34235 minor=1 state=0 args=vhd:/dev/VG_XenStorage-5e5e000f-0000-4000-8000-00
         // refuses.
         let ctl = FakeGuests::default();
         *ctl.live_dp_vdis.lock().unwrap() = vec![vdi(7)];
-        assert!(!quiet_to_lift(&ctl).await);
+        assert!(!quiet_to_lift(&ctl, &[]).await);
         let ctl = FakeGuests {
             scan_fails: true,
             ..Default::default()
         };
-        assert!(!quiet_to_lift(&ctl).await);
+        assert!(!quiet_to_lift(&ctl, &[]).await);
         let ctl = FakeGuests {
             dps_fail: true,
             ..Default::default()
         };
-        assert!(quiet_to_lift(&ctl).await);
+        assert!(quiet_to_lift(&ctl, &[]).await);
         s.clear();
     }
 
@@ -5850,6 +6257,417 @@ pid=34235 minor=1 state=0 args=vhd:/dev/VG_XenStorage-5e5e000f-0000-4000-8000-00
         s.clear();
     }
 
+    #[test]
+    fn starting_tapdisks_split_into_guest_and_non_guest() {
+        let state = DpState {
+            live_vdis: vec![vdi(4), vdi(5), vdi(6)],
+            guest_live_vdis: vec![vdi(4), vdi(6)],
+            other_live: vec![dp("vbd/0/xvdb", 5), dp("vbd/0/xvdc", 6)],
+            ..Default::default()
+        };
+        let (guest, other) = classify_starting(&[tap(1, 4), tap(2, 5), tap(3, 6)], &state);
+        assert_eq!(
+            guest,
+            vec![tap(1, 4), tap(3, 6)],
+            "a guest's VDI stays a guest's"
+        );
+        assert_eq!(other, vec![tap(2, 5)]);
+        // classify_datapaths keeps the non-guest datapaths.
+        let mut st = DpState::default();
+        classify_datapaths(
+            &vdi(5),
+            &[("vbd/0/xvdb".into(), String::new())],
+            &[],
+            &[0],
+            &mut st,
+        );
+        assert_eq!(st.live_vdis, vec![vdi(5)]);
+        assert!(st.guest_live_vdis.is_empty());
+        assert_eq!(st.other_live, vec![dp("vbd/0/xvdb", 5)]);
+    }
+
+    fn dom0_held(tag: &str, path: Option<bool>) -> (Store, FakeGuests) {
+        let s = store(tag);
+        let ctl = FakeGuests {
+            close_blocks_while_suspended: true,
+            path_active: Some(path),
+            ..FakeGuests::with_guests(vec![g(1, "a")])
+        };
+        *ctl.suspended.lock().unwrap() = true;
+        *ctl.taps.lock().unwrap() = vec![tap(50000, 5)];
+        *ctl.dom0_dps.lock().unwrap() = vec![dp("vbd/0/xvdb", 5)];
+        (s, ctl)
+    }
+
+    #[tokio::test]
+    async fn a_dom0_job_outside_the_gate_holds_and_never_lifts_the_copy() {
+        // Every closed-gate shape: fate-shared (any evidence), arbitrated
+        // without the evidence or the cut proof; own path active, not active
+        // or unknown. The 0.7.7 rule: hold, close nothing, and never resume
+        // this copy while a non-guest datapath is live.
+        let shapes = [
+            (
+                "fs-yielded",
+                Dom0Context {
+                    arbitrated: false,
+                    ..on_winner_ctx()
+                },
+            ),
+            ("fs-closed", Dom0Context::closed()),
+            (
+                "arb-diverged",
+                Dom0Context {
+                    evidence: ForkEvidence::Diverged,
+                    ..on_winner_ctx()
+                },
+            ),
+            (
+                "arb-uncut",
+                Dom0Context {
+                    cut_held: false,
+                    ..on_winner_ctx()
+                },
+            ),
+        ];
+        for (tag, ctx) in shapes {
+            for path in [Some(true), Some(false), None] {
+                let label = format!("{tag} {path:?}");
+                let (s, ctl) = dom0_held(&format!("dom0-closed-{tag}-{path:?}"), path);
+                match establish_loser(&ctl, &s, "K", ctx).await {
+                    BoundaryOutcome::Hold { step, detail, .. } => {
+                        assert_eq!(step, Step::Dom0Job, "{label}");
+                        assert!(detail.contains(&vdi(5)), "{label}: {detail}");
+                    }
+                    o => panic!("{label}: {o:?}"),
+                }
+                let calls = ctl.calls();
+                for never in ["resume-io", "tap-destroy", "dp-destroy"] {
+                    assert!(
+                        !calls.iter().any(|c| c.starts_with(never)),
+                        "{label}: {never}: {calls:?}"
+                    );
+                }
+                assert!(s.load().unwrap().unwrap().on_winner.is_empty(), "{label}");
+                s.clear();
+            }
+        }
+        // The bring-up winner side never opens the gate, whatever it is given.
+        let (s, ctl) = dom0_held("dom0-closed-winner", Some(false));
+        let out = establish_as(&ctl, &s, "K", Side::Winner).await;
+        assert!(
+            matches!(
+                out,
+                BoundaryOutcome::Hold {
+                    step: Step::Dom0Job,
+                    ..
+                }
+            ),
+            "{out:?}"
+        );
+        let calls = ctl.calls();
+        assert!(
+            !calls.iter().any(|c| c.starts_with("resume-io")),
+            "{calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|c| c.starts_with("tap-destroy")),
+            "{calls:?}"
+        );
+        s.clear();
+        // The sweep itself, with a lift bracket and a closed gate: no resume.
+        let (_, ctl) = dom0_held("dom0-closed-sweep", Some(true));
+        let bracket = LiftBracket::default();
+        let r = sweep_disk_handles(
+            &ctl,
+            &[],
+            Side::Loser,
+            Some(&bracket),
+            Dom0Context::closed(),
+        )
+        .await;
+        assert!(matches!(&r, Err(f) if f.dom0 && f.starting), "{r:?}");
+        assert!(!ctl.calls().iter().any(|c| c.starts_with("resume-io")));
+    }
+
+    #[tokio::test]
+    async fn a_guest_starting_next_to_a_dom0_consumer_still_holds_for_the_guest() {
+        let s = store("dom0-and-guest");
+        let ctl = FakeGuests::with_guests(vec![g(1, "a")]);
+        *ctl.taps.lock().unwrap() = vec![tap(40000, 4), tap(50000, 5)];
+        *ctl.live_dp_vdis.lock().unwrap() = vec![vdi(4)];
+        *ctl.dom0_dps.lock().unwrap() = vec![dp("vbd/0/xvdb", 5)];
+        match establish(&ctl, &s, "K").await {
+            BoundaryOutcome::Hold { step, detail, .. } => {
+                assert_eq!(step, Step::Tapdisks);
+                assert!(detail.contains("being started"), "{detail}");
+            }
+            o => panic!("{o:?}"),
+        }
+        let calls = ctl.calls();
+        assert!(
+            !calls.iter().any(|c| c.starts_with("tap-destroy")),
+            "{calls:?}"
+        );
+        s.clear();
+    }
+
+    #[test]
+    fn the_discard_precheck_names_what_holds_the_disks() {
+        let state = DpState {
+            live_vdis: vec![vdi(4), vdi(5)],
+            guest_live_vdis: vec![vdi(4)],
+            other_live: vec![dp("vbd/0/xvdb", 5)],
+            ..Default::default()
+        };
+        // A plain leftover (no live datapath): the sweep closes it; no refusal.
+        assert_eq!(discard_precheck_verdict(&[tap(1, 3)], Some(&state)), Ok(()));
+        // Unreadable storage layer: the sweep falls back; no refusal.
+        assert_eq!(discard_precheck_verdict(&[tap(2, 5)], None), Ok(()));
+        // A dom0 consumer: named, with the job to stop.
+        let (what, next) = discard_precheck_verdict(&[tap(2, 5)], Some(&state)).unwrap_err();
+        assert!(
+            what.contains(&vdi(5)) && what.contains("non-guest consumer"),
+            "{what}"
+        );
+        assert!(
+            next.contains("stop that job") && next.contains("re-run"),
+            "{next}"
+        );
+        assert!(next.contains("nothing was changed"), "{next}");
+        // A guest being started wins the message.
+        let (what, next) =
+            discard_precheck_verdict(&[tap(2, 5), tap(1, 4)], Some(&state)).unwrap_err();
+        assert!(
+            what.contains("being started") && what.contains(&vdi(4)),
+            "{what}"
+        );
+        assert!(next.contains("nothing was changed"), "{next}");
+    }
+
+    #[tokio::test]
+    async fn the_discard_precheck_only_reads() {
+        let ctl = FakeGuests::default();
+        assert_eq!(discard_precheck(&ctl).await, Ok(()));
+        *ctl.taps.lock().unwrap() = vec![tap(50000, 5)];
+        *ctl.dom0_dps.lock().unwrap() = vec![dp("vbd/0/xvdb", 5)];
+        assert!(discard_precheck(&ctl).await.is_err());
+        assert!(
+            ctl.calls().iter().all(|c| c == "taps" || c == "dps"),
+            "{:?}",
+            ctl.calls()
+        );
+        let ctl = FakeGuests {
+            taps_fail: true,
+            ..Default::default()
+        };
+        assert!(
+            discard_precheck(&ctl)
+                .await
+                .unwrap_err()
+                .0
+                .contains("cannot be read")
+        );
+    }
+
+    fn on_winner_ctx() -> Dom0Context {
+        Dom0Context {
+            arbitrated: true,
+            evidence: ForkEvidence::Yielded,
+            cut_held: true,
+        }
+    }
+
+    #[test]
+    fn the_dom0_on_winner_gate_needs_every_condition() {
+        let open = OnWinnerInputs {
+            ctx: on_winner_ctx(),
+            own_path_active: Some(false),
+            sr_domains: Some(0),
+            guest_live: 0,
+            consumers_non_guest: true,
+        };
+        assert!(dom0_job_on_winner(&open));
+        let closed = |f: &dyn Fn(&mut OnWinnerInputs)| {
+            let mut i = open;
+            f(&mut i);
+            !dom0_job_on_winner(&i)
+        };
+        assert!(closed(&|i| i.ctx.arbitrated = false), "fate-shared");
+        for e in [
+            ForkEvidence::Diverged,
+            ForkEvidence::Unknown,
+            ForkEvidence::NotDiverged,
+        ] {
+            assert!(closed(&|i| i.ctx.evidence = e), "{e:?}");
+        }
+        assert!(closed(&|i| i.ctx.cut_held = false), "cut not proven");
+        assert!(
+            closed(&|i| i.own_path_active = Some(true)),
+            "own path active"
+        );
+        assert!(closed(&|i| i.own_path_active = None), "path unknown");
+        assert!(
+            closed(&|i| i.sr_domains = Some(1)),
+            "a guest domain on the SR"
+        );
+        assert!(closed(&|i| i.sr_domains = None), "scan unreadable");
+        assert!(closed(&|i| i.guest_live = 1), "a guest being built");
+        assert!(
+            closed(&|i| i.consumers_non_guest = false),
+            "a guest's datapath"
+        );
+    }
+
+    fn on_winner_held(tag: &str) -> (Store, FakeGuests) {
+        let s = store(tag);
+        let ctl = FakeGuests {
+            path_active: Some(Some(false)),
+            ..FakeGuests::with_guests(vec![g(1, "a")])
+        };
+        *ctl.suspended.lock().unwrap() = true;
+        *ctl.taps.lock().unwrap() = vec![tap(50000, 5)];
+        *ctl.dom0_dps.lock().unwrap() = vec![dp("vbd/0/xvdb", 5)];
+        (s, ctl)
+    }
+
+    #[tokio::test]
+    async fn a_dom0_job_on_the_winners_copy_is_left_open_and_recorded() {
+        let (s, ctl) = on_winner_held("dom0-on-winner");
+        let out = establish_loser(&ctl, &s, "K", on_winner_ctx()).await;
+        assert!(
+            matches!(out, BoundaryOutcome::Clear { .. }),
+            "{out:?} {:?}",
+            ctl.calls()
+        );
+        let calls = ctl.calls();
+        for never in ["tap-destroy", "dp-destroy vbd/0"] {
+            assert!(
+                !calls.iter().any(|c| c.starts_with(never)),
+                "{never}: {calls:?}"
+            );
+        }
+        let r = s.load().unwrap().unwrap();
+        assert_eq!(
+            r.on_winner,
+            vec![OnWinner {
+                vdi: vdi(5),
+                pid: 50000,
+                minor: 5
+            }]
+        );
+        assert!(r.leaked.is_empty(), "it never blocks a start");
+        s.clear();
+    }
+
+    #[tokio::test]
+    async fn an_open_gate_still_holds_for_a_guest_being_started() {
+        let (s, ctl) = on_winner_held("dom0-on-winner-guest");
+        *ctl.taps.lock().unwrap() = vec![tap(40000, 4), tap(50000, 5)];
+        *ctl.live_dp_vdis.lock().unwrap() = vec![vdi(4)];
+        match establish_loser(&ctl, &s, "K", on_winner_ctx()).await {
+            BoundaryOutcome::Hold { detail, .. } => {
+                assert!(detail.contains("being started"), "{detail}")
+            }
+            o => panic!("{o:?}"),
+        }
+        assert!(s.load().unwrap().unwrap().on_winner.is_empty());
+        s.clear();
+    }
+
+    #[tokio::test]
+    async fn confirm_clear_tolerates_exactly_the_recorded_tapdisk() {
+        let ctl = FakeGuests::default();
+        *ctl.taps.lock().unwrap() = vec![tap(50000, 5)];
+        let rec = OnWinner {
+            vdi: vdi(5),
+            pid: 50000,
+            minor: 5,
+        };
+        assert_eq!(
+            confirm_clear(&ctl, std::slice::from_ref(&rec)).await,
+            Ok(())
+        );
+        assert!(confirm_clear(&ctl, &[]).await.is_err());
+        // Same VDI, another tapdisk: not tolerated.
+        let other = OnWinner {
+            pid: 50001,
+            ..rec.clone()
+        };
+        assert!(confirm_clear(&ctl, &[other]).await.is_err());
+        *ctl.taps.lock().unwrap() = vec![tap(50000, 5), tap(60000, 6)];
+        assert!(
+            confirm_clear(&ctl, &[rec]).await.is_err(),
+            "anything else still refuses"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_recorded_dom0_job_is_forgotten_once_its_tapdisk_is_gone() {
+        let rec = OnWinner {
+            vdi: vdi(5),
+            pid: 50000,
+            minor: 5,
+        };
+        assert!(on_winner_gone(std::slice::from_ref(&rec), &[tap(50000, 5)]).is_empty());
+        assert_eq!(
+            on_winner_gone(std::slice::from_ref(&rec), &[]),
+            vec![rec.clone()]
+        );
+        // Render and parse keep it.
+        let mut r = rec_with(Phase::Discarding);
+        r.host_disabled = true;
+        r.on_winner = vec![rec.clone()];
+        assert_eq!(Record::parse(&r.render()), Some(r.clone()));
+        // The restart pump drops it once the tapdisk is gone.
+        let s = store("dom0-on-winner-gone");
+        s.save(&r).unwrap();
+        let ctl = FakeGuests::default();
+        *ctl.taps.lock().unwrap() = vec![tap(50000, 5)];
+        let _ = run_restarts_ext(&ctl, &s, false, false, false).await;
+        assert_eq!(s.load().unwrap().unwrap().on_winner, vec![rec]);
+        ctl.taps.lock().unwrap().clear();
+        let _ = run_restarts_ext(&ctl, &s, false, false, false).await;
+        assert!(s.load().unwrap().unwrap().on_winner.is_empty());
+        s.clear();
+    }
+
+    fn rec_with(phase: Phase) -> Record {
+        Record {
+            key: "K".into(),
+            phase,
+            early_restart: false,
+            open: true,
+            agent_restarted: false,
+            host_disabled: false,
+            owed: Vec::new(),
+            leaked: Vec::new(),
+            on_winner: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_refusing_sweep_names_a_dom0_consumer() {
+        let ctl = FakeGuests::default();
+        *ctl.taps.lock().unwrap() = vec![tap(50000, 5)];
+        *ctl.dom0_dps.lock().unwrap() = vec![dp("vbd/0/xvdb", 5)];
+        let r = sweep_disk_handles(&ctl, &[], Side::Loser, None, Dom0Context::closed()).await;
+        match r {
+            Err(f) => {
+                assert!(
+                    f.starting && f.dom0,
+                    "as in 0.7.7: stop-and-resweep, then hold"
+                );
+                assert!(
+                    f.detail.contains("control domain") && f.detail.contains(&vdi(5)),
+                    "{}",
+                    f.detail
+                );
+            }
+            Ok(sw) => panic!("{sw:?}"),
+        }
+        assert!(!ctl.calls().iter().any(|c| c.starts_with("tap-destroy")));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn datapath_of_dying_domain_is_waited_for_then_kept_as_leaked() {
         let s = store("stopping-dps");
@@ -5890,7 +6708,7 @@ pid=34235 minor=1 state=0 args=vhd:/dev/VG_XenStorage-5e5e000f-0000-4000-8000-00
         };
         *ctl.taps.lock().unwrap() = vec![tap(1, 0)];
         let t0 = tokio::time::Instant::now();
-        let r = sweep_disk_handles(&ctl, &[], Side::Loser, None).await;
+        let r = sweep_disk_handles(&ctl, &[], Side::Loser, None, Dom0Context::closed()).await;
         assert!(
             matches!(&r, Err(f) if f.detail.contains("within 20 s") && !f.starting),
             "{r:?}"
@@ -5902,7 +6720,7 @@ pid=34235 minor=1 state=0 args=vhd:/dev/VG_XenStorage-5e5e000f-0000-4000-8000-00
     async fn a_clean_release_reads_the_storage_layer_once() {
         let ctl = FakeGuests::default();
         *ctl.dps.lock().unwrap() = vec![dp("vbd/3/xvda", 0)];
-        let sw = sweep_disk_handles(&ctl, &[], Side::Loser, None)
+        let sw = sweep_disk_handles(&ctl, &[], Side::Loser, None, Dom0Context::closed())
             .await
             .unwrap();
         assert_eq!((sw.released, sw.leaked.len()), (1, 0));
@@ -6635,9 +7453,14 @@ pid=34235 minor=1 state=0 args=vhd:/dev/VG_XenStorage-5e5e000f-0000-4000-8000-00
     #[tokio::test]
     async fn the_final_confirm_catches_a_guest_started_after_the_clear() {
         let ctl = FakeGuests::with_guests(Vec::new());
-        assert_eq!(confirm_clear(&ctl).await, Ok(()));
+        assert_eq!(confirm_clear(&ctl, &[]).await, Ok(()));
         ctl.running.lock().unwrap().push(g(3, "late").uuid);
-        assert!(confirm_clear(&ctl).await.unwrap_err().contains("domid 3"));
+        assert!(
+            confirm_clear(&ctl, &[])
+                .await
+                .unwrap_err()
+                .contains("domid 3")
+        );
     }
 
     #[tokio::test]
