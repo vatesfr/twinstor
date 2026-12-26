@@ -2876,6 +2876,212 @@ fn guard_vetoed(action: GuardAction, hears_peer: bool) -> GuardAction {
     }
 }
 
+/// Where the daemon keeps the split-brain wedge advice for `twinstor status`.
+pub(crate) fn sb_wedge_advice_path() -> String {
+    crate::heal_state::state_path("/run/twinstor/sb-wedge-advice")
+}
+
+/// What `twinstor status` shows about a split-brain both nodes hold as the
+/// loser, from the daemon's advice file and its age.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WedgeAdvice {
+    /// Both nodes offered the discard and refuse each other's: the wedge
+    /// alert's text, recipe included.
+    Wedge(String),
+}
+
+/// Parse the advice file; `None` when absent, unreadable or older than 10
+/// minutes (a wedge rewrites it at every refused round, about every 40 s).
+pub(crate) fn parse_wedge_advice(text: &str, age_secs: u64) -> Option<WedgeAdvice> {
+    if age_secs > 600 {
+        return None;
+    }
+    let (state, rest) = text.split_once('\n').unwrap_or((text, ""));
+    match state.trim() {
+        "wedge" if !rest.trim().is_empty() => Some(WedgeAdvice::Wedge(rest.trim().to_string())),
+        _ => None,
+    }
+}
+
+/// Whether this node's copy and the peer's both forked from `g`, the
+/// generation this node stood aside at: both bitmap UUIDs are `g`, so
+/// neither copy took a write the other had before the cut. Pure.
+fn stood_aside_at_fork(h: &crate::drbd::HandshakeGen, g: u64) -> bool {
+    same_gen(h.local.bitmap, g) && same_gen(h.peer.bitmap, g)
+}
+
+/// The init hold's alert. While the peer is there and refuses this node's
+/// discard (it holds as the loser too), it does not return on its own: say
+/// so instead of promising a convergence.
+fn init_hold_alert_text(minutes: u64, peer_refusing: bool) -> String {
+    if peer_refusing {
+        format!(
+            "twinstor: this node cannot bring its storage online: it holds as the split-brain \
+             loser and the peer, which is reachable, holds as the loser too and refuses this \
+             node's discard. This does not resolve by itself: `twinstor status` on either host \
+             prints the way out (so does the split-brain wedge alert). Holding for {minutes} \
+             minutes."
+        )
+    } else {
+        format!(
+            "twinstor: this node cannot bring its storage online yet: the local replica is not \
+             up to date (interrupted resync or unresolved split-brain) and the peer has not \
+             taken part in the recovery. The daemon holds safely and converges automatically \
+             the moment the peer returns; check the peer node and the replication link if this \
+             persists. Holding for {minutes} minutes."
+        )
+    }
+}
+
+/// A copy's out-of-sync count without what the activity log can explain: a
+/// copy that went down as a crashed Primary has every activity-log extent
+/// marked at attach, written or not.
+fn wedge_bits(side: &crate::drbd::GenId) -> u64 {
+    if side.crashed_primary() {
+        side.bits
+            .saturating_sub(DRBD_DEFAULT_AL_EXTENTS * BITS_PER_AL_EXTENT)
+    } else {
+        side.bits
+    }
+}
+
+/// Which copy to keep in a wedge: not a crashed-Primary copy when only one
+/// is (its bits cannot be told from activity-log marks, and it did not
+/// demote cleanly), then the copy with fewer out-of-sync blocks the
+/// activity log does not explain, then the keeper by name. Both nodes read
+/// both sides from the same handshake, so they name the same copy. `true` =
+/// this node's copy; with why, said of the copy named. Pure.
+fn wedge_copy_to_keep(h: &crate::drbd::HandshakeGen, is_keeper: bool) -> (bool, &'static str) {
+    const NOT_CRASHED: &str = "it did not go down as a crashed Primary, the other copy did";
+    match (h.local.crashed_primary(), h.peer.crashed_primary()) {
+        (true, false) => (false, NOT_CRASHED),
+        (false, true) => (true, NOT_CRASHED),
+        _ => {
+            let (l, p) = (wedge_bits(&h.local), wedge_bits(&h.peer));
+            if l != p {
+                (
+                    l < p,
+                    "it holds fewer out-of-sync blocks that the activity log does not explain",
+                )
+            } else {
+                (
+                    is_keeper,
+                    "both counts are equal, and it is on the lower host name",
+                )
+            }
+        }
+    }
+}
+
+/// Which copies carry DRBD's crashed-primary flag, from the handshake: each
+/// node reads its own and the peer's.
+fn wedge_crashed_text(h: &crate::drbd::HandshakeGen, node: &str, peer: &str) -> String {
+    const WHY: &str = "it went down while Primary, so its out-of-sync count includes \
+                       activity-log marks";
+    match (h.local.crashed_primary(), h.peer.crashed_primary()) {
+        (true, false) => format!(
+            "The copy on {node} carries DRBD's crashed-primary flag ({WHY}); the copy on {peer} \
+             does not."
+        ),
+        (false, true) => format!(
+            "The copy on {peer} carries DRBD's crashed-primary flag ({WHY}); the copy on {node} \
+             does not."
+        ),
+        (true, true) => "Both copies carry DRBD's crashed-primary flag.".to_string(),
+        (false, false) => "Neither copy carries DRBD's crashed-primary flag.".to_string(),
+    }
+}
+
+/// What the wedge alert and `twinstor status` say about this node.
+struct WedgeFacts<'a> {
+    node: &'a str,
+    peer: &'a str,
+    disk: &'a str,
+    /// This node's handler yielded in this episode.
+    yielded: bool,
+    /// The generation this node stood aside at, when both copies forked
+    /// from it (`stood_aside_at_fork`).
+    frozen_at: Option<u64>,
+    /// The copy to keep (`wedge_copy_to_keep`), when the handshake was read.
+    keep: Option<(bool, &'static str)>,
+    /// Which copies carry the crashed-primary flag (`wedge_crashed_text`).
+    crashed: Option<String>,
+    res: &'a str,
+}
+
+/// The manual way out of a split-brain wedge, run on the node whose copy is
+/// kept.
+fn sb_wedge_recipe(res: &str) -> String {
+    format!(
+        "On that node only: (1) systemctl stop twinstor; (2) drbdadm -d adjust {res}; if it \
+         prints anything other than 'drbdsetup net-options', 'drbdsetup connect' or 'drbdsetup \
+         new-path' lines, stop here and get support; (3) drbdsetup del-peer {res} <peer-node-id> \
+         (read it on that node: drbdsetup events2 --now {res} | grep -o 'peer-node-id:[0-9]*' | \
+         head -1); (4) drbdadm adjust {res}; (5) if that node yielded too: rm -f \
+         /run/twinstor/fence-yielded /var/lib/twinstor/yield-loser-latched \
+         /run/twinstor/discard-offer-parked, and drbdadm resume-io {res} if drbdadm status \
+         shows suspended:user; (6) systemctl start twinstor. The other node's pending discard \
+         then lands and it resyncs from the chosen node."
+    )
+}
+
+/// The split-brain wedge alert. When this node stood aside at the fork
+/// point and resumed only after its guests were stopped, its copy holds
+/// nothing acknowledged past that point, whatever its disk state
+/// (Consistent after a reset is expected); if the peer says the same, either
+/// copy may be kept, and the one named is the safer. Pure.
+fn sb_wedge_alert_text(f: &WedgeFacts) -> String {
+    let head = format!(
+        "TwinStor split-brain wedge on {node} (this node: disk {disk}, {yielded}): both nodes \
+         hold as the split-brain loser and refuse each other's discard, so neither serves the \
+         SR, and TwinStor does not resolve this by itself. Nothing is discarded while this \
+         lasts.",
+        node = f.node,
+        disk = f.disk,
+        yielded = if f.yielded {
+            "it yielded in this episode"
+        } else {
+            "it did not yield"
+        },
+    );
+    let keep = f.keep.map(|(here, why)| {
+        format!(
+            "keep the copy on {} ({why})",
+            if here { f.node } else { f.peer }
+        )
+    });
+    let crashed = f
+        .crashed
+        .as_deref()
+        .map_or(String::new(), |c| format!(" {c}"));
+    let choice = match (f.frozen_at, keep) {
+        (Some(g), Some(keep)) => format!(
+            "This node stood aside at generation {g:016X}, the one both copies forked from, and \
+             resumed its I/O only after its guests were stopped: nothing written to its copy \
+             since was acknowledged to anyone. If the other node's alert or status says the \
+             same, both copies hold every acknowledged write, whatever their disk state \
+             (Consistent after a reset is expected), and either may be kept: {keep}.{crashed}"
+        ),
+        (Some(g), None) => format!(
+            "This node stood aside at generation {g:016X}, the one both copies forked from, and \
+             resumed its I/O only after its guests were stopped: nothing written to its copy \
+             since was acknowledged to anyone. If the other node's alert or status says the \
+             same, both copies hold every acknowledged write, whatever their disk state, and \
+             either may be kept."
+        ),
+        (None, Some(keep)) => format!(
+            "This node cannot show that both copies hold every acknowledged write: the copy \
+             given up may lose writes made on it during the split. If one disk is UpToDate, \
+             keep that one; otherwise {keep}.{crashed}"
+        ),
+        (None, None) => "This node cannot show that both copies hold every acknowledged \
+                         write: the copy given up may lose writes made on it during the \
+                         split. Keep an UpToDate copy if there is one."
+            .to_string(),
+    };
+    format!("{head} {choice} {}", sb_wedge_recipe(f.res))
+}
+
 /// What the connected side may say about an isolated pool master, from the
 /// peer's membership in this host's own liveset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4654,6 +4860,19 @@ fn join_deadlock_runbook_alert(master: &str, t: u32) -> String {
     )
 }
 
+/// What every piece of advice to run `xe pool-ha-disable` adds: on a pool
+/// where one host's HA daemon does not answer, the disable stays pending on
+/// the master for good, a second run or a task cancel does not end it, and a
+/// toolstack restart on the master does, with pool HA off.
+#[macro_export]
+macro_rules! ha_disable_bound {
+    () => {
+        "(if it has not returned within 2 minutes, run 'xe-toolstack-restart' on the pool \
+         master: that ends it with pool HA off; running it again does not help)"
+    };
+}
+pub(crate) const HA_DISABLE_BOUND: &str = ha_disable_bound!();
+
 /// The pool HA cycle by hand, as it completes on a pool where one host's HA
 /// daemon does not answer: there `pool-ha-disable` waits for that daemon and
 /// does not return, running it again does not help, and a toolstack restart
@@ -4674,7 +4893,7 @@ fn pool_ha_cycle_steps(master: &str, t: u32) -> String {
 /// Raised on the pool master (`master`), about `peer`.
 fn peer_not_recruited_alert(what: &str, master: &str, peer: &str, t: u32) -> String {
     format!(
-        "TwinStor: {what}. On the pool master {master} run 'xe pool-ha-disable'; if the HA \
+        "TwinStor: {what}. On the pool master {master} run 'xe pool-ha-disable' {HA_DISABLE_BOUND}; if the HA \
          daemon on {peer} still cycles, run 'xe host-emergency-ha-disable --force' on {peer}; \
          then on {master} run 'xe pool-ha-enable heartbeat-sr-uuids=<twinstor SR uuid> \
          ha-config:timeout={t}'. Storage is healthy."
@@ -4691,7 +4910,7 @@ fn armed_mismatch_alert(i_am_master: bool, me: &str, peer: &str, t: u32) -> Stri
         format!(
             "TwinStor: this host ({me}, the pool master) is locally HA-disarmed while pool HA \
              is enabled. At its next reboot, xapi will silently disable pool HA (upstream \
-             behavior). Re-align now on {me}: 'xe pool-ha-disable', then {enable}."
+             behavior). Re-align now on {me}: 'xe pool-ha-disable' {HA_DISABLE_BOUND}, then {enable}."
         )
     } else {
         format!(
@@ -4814,8 +5033,8 @@ fn self_unwedge_report_text(me: &str, master: &str, failed: Option<&str>, t: u32
          reset; replication connected with both copies up to date)."
     );
     let manual = format!(
-        "on the pool master {master} run 'xe pool-ha-disable', then 'xe pool-ha-enable \
-         heartbeat-sr-uuids=<twinstor SR uuid> ha-config:timeout={t}'"
+        "on the pool master {master} run 'xe pool-ha-disable' {HA_DISABLE_BOUND}, then 'xe \
+         pool-ha-enable heartbeat-sr-uuids=<twinstor SR uuid> ha-config:timeout={t}'"
     );
     match failed {
         None => format!(
@@ -4845,13 +5064,21 @@ const REDUNDANCY_LOST_ALERT: &str = "twinstor: this node is serving without redu
 /// runs VMs, and the pool-level remedy.
 fn disarmed_host_risk(vms: u32) -> &'static str {
     if vms == 0 {
-        "This host is locally disarmed under the armed pool and runs no VMs: XAPI can \
-         declare it dead within about the HA timeout (no VM of it is restarted elsewhere); on \
-         the master run 'xe pool-ha-disable', then re-enable pool HA"
+        concat!(
+            "This host is locally disarmed under the armed pool and runs no VMs: XAPI can \
+             declare it dead within about the HA timeout (no VM of it is restarted elsewhere); \
+             on the master run 'xe pool-ha-disable' ",
+            ha_disable_bound!(),
+            ", then re-enable pool HA"
+        )
     } else {
-        "This host is locally disarmed under the armed pool: XAPI can restart its VMs on the \
-         other host within about the HA timeout while they still run here; on the master run \
-         'xe pool-ha-disable' now, then re-enable pool HA"
+        concat!(
+            "This host is locally disarmed under the armed pool: XAPI can restart its VMs on \
+             the other host within about the HA timeout while they still run here; on the \
+             master run 'xe pool-ha-disable' now ",
+            ha_disable_bound!(),
+            ", then re-enable pool HA"
+        )
     }
 }
 
@@ -4984,8 +5211,9 @@ fn peer_disarm_first_alert_text(
     format!(
         "TwinStor: the peer host {peer} reports itself locally disarmed under the armed pool.{runs} \
          XAPI can restart its VMs on another host while they still run there. {next} To free \
-         {peer} by hand: on the pool master {master} run 'xe pool-ha-disable', then 'xe \
-         pool-ha-enable heartbeat-sr-uuids=<twinstor SR uuid> ha-config:timeout={t}'."
+         {peer} by hand: on the pool master {master} run 'xe pool-ha-disable' \
+         {HA_DISABLE_BOUND}, then 'xe pool-ha-enable heartbeat-sr-uuids=<twinstor SR uuid> \
+         ha-config:timeout={t}'."
     )
 }
 
@@ -6277,7 +6505,7 @@ fn recorded_rearm_manual(me: &str, master: &str, t: u32) -> String {
          own disarm (a whole-switch hold or a stand-down): HA does not protect it, and if xapi \
          restarts on it (a reboot or a toolstack restart) while it stays disarmed, XAPI turns \
          pool HA off. The automatic pool HA cycle did not run or did not complete. On the pool \
-         master {master} run 'xe pool-ha-disable', then 'xe pool-ha-enable \
+         master {master} run 'xe pool-ha-disable' {HA_DISABLE_BOUND}, then 'xe pool-ha-enable \
          heartbeat-sr-uuids=<twinstor SR uuid> ha-config:timeout={t}'."
     )
 }
@@ -6289,7 +6517,7 @@ fn demoted_disarmed_alert(me: &str, master: &str, t: u32) -> String {
         "TwinStor on {me}: this host was demoted from a second pool master while it is locally \
          HA-disarmed, and TwinStor did not disarm it. It is not re-armed automatically. When you \
          want HA to protect it again, cycle pool HA once while both hosts are up: on the pool \
-         master {master} run 'xe pool-ha-disable', then 'xe pool-ha-enable \
+         master {master} run 'xe pool-ha-disable' {HA_DISABLE_BOUND}, then 'xe pool-ha-enable \
          heartbeat-sr-uuids=<twinstor SR uuid> ha-config:timeout={t}'."
     )
 }
@@ -7335,7 +7563,7 @@ fn futile_reset_alert(
         "TwinStor: the automatic pool-level HA reset for the peer host {peer} ran, but {after}. \
          TwinStor will not try again until {} ({}). HA does not protect the VMs on {peer}, and \
          XAPI may restart them on another host while they still run there. To free {peer} \
-         now: on the pool master {master} run 'xe pool-ha-disable'; if the HA daemon on \
+         now: on the pool master {master} run 'xe pool-ha-disable' {HA_DISABLE_BOUND}; if the HA daemon on \
          {peer} still cycles, run 'xe host-emergency-ha-disable --force' on {peer}; then on \
          {master} run {enable}.",
         operator_time(h.until),
@@ -7371,7 +7599,7 @@ fn peer_emergency_hold_alert(until: u64, why: &str, master: &str, peer: &str, t:
         "TwinStor: the peer host {peer} answers that it is locally disarmed under the armed \
          pool. HA does not protect its VMs, and XAPI may restart them on another host while \
          they still run there. TwinStor's automatic pool HA reset is on hold until {} ({why}). \
-         To free {peer} now, on the pool master {master} run 'xe pool-ha-disable', then 'xe \
+         To free {peer} now, on the pool master {master} run 'xe pool-ha-disable' {HA_DISABLE_BOUND}, then 'xe \
          pool-ha-enable heartbeat-sr-uuids=<twinstor SR uuid> ha-config:timeout={t}'.",
         operator_time(until)
     )
@@ -9404,7 +9632,8 @@ fn wedge_alert_body(t: u32) -> String {
     )
 }
 
-const WEDGE_ALERT_BODY: &str = "TwinStor dual-master wedge: both hosts believe they are the pool master \
+const WEDGE_ALERT_BODY: &str = concat!(
+    "TwinStor dual-master wedge: both hosts believe they are the pool master \
      after a partition, so DRBD cannot auto-resolve and is stuck StandAlone. Data is not \
      being discarded (safe). To collapse the pool back to one master: identify the \
      spurious second master (the host that rebooted during the partition and runs no \
@@ -9415,9 +9644,11 @@ const WEDGE_ALERT_BODY: &str = "TwinStor dual-master wedge: both hosts believe t
      attempts this automatically on the spurious master when it is freshly-booted and \
      VM-less. If a toolstack restart does not demote it (its xapi came back wedged and \
      still reports itself master), reset HA to rebuild a consistent state: on the \
-     surviving master run 'xe pool-ha-disable' then 'xe pool-ha-enable \
-     heartbeat-sr-uuids=<twinstor SR uuid>'. See FAQ: 'a fenced host came back stuck in \
-     maintenance'.";
+     surviving master run 'xe pool-ha-disable' ",
+    ha_disable_bound!(),
+    " then 'xe pool-ha-enable heartbeat-sr-uuids=<twinstor SR uuid>'. See FAQ: 'a fenced \
+     host came back stuck in maintenance'."
+);
 
 /// What this node should do on its own when it detects the dual-master
 /// wedge. Decided from purely local signals (no peer query: node-to-node SSH is
@@ -11634,7 +11865,7 @@ fn dance_disarmed_alert(host: &str, master: &str, what: &str, t: u32) -> String 
         "TwinStor on {host}: the XHA re-admission recovery disarmed this host locally (its \
          phase 1), but {what}. This host stays locally \
          disarmed under the armed pool, where HA does not protect it; TwinStor does not retry. \
-         To re-arm: on the pool master {master} run 'xe pool-ha-disable', then 'xe pool-ha-enable heartbeat-sr-uuids=<twinstor SR \
+         To re-arm: on the pool master {master} run 'xe pool-ha-disable' {HA_DISABLE_BOUND}, then 'xe pool-ha-enable heartbeat-sr-uuids=<twinstor SR \
          uuid> ha-config:timeout={t}'."
     )
 }
@@ -22426,15 +22657,7 @@ impl StateMachine {
         if realert {
             let delivered = xapi::send_xapi_alert_keyed(
                 "init-hold",
-                &format!(
-                    "twinstor: this node cannot bring its storage online yet: the local \
-                 replica is not up to date (interrupted resync or unresolved \
-                 split-brain) and the peer has not taken part in the recovery. The \
-                 daemon holds safely and converges automatically the moment the peer \
-                 returns; check the peer node and the replication link if this \
-                 persists. Holding for {} minutes.",
-                    since.elapsed().as_secs() / 60
-                ),
+                &init_hold_alert_text(since.elapsed().as_secs() / 60, self.sb_refusing()),
             )
             .await;
             if delivered {
@@ -26070,7 +26293,9 @@ impl StateMachine {
                                  /etc/xensource/pool.conf to 'slave:<peer-ip>' and \
                                  run xe-toolstack-restart; if it then reports HA \
                                  disabled, the master runs 'xe pool-ha-disable' once \
-                                 and TwinStor re-arms.",
+                                 (if it has not returned within 2 minutes, \
+                                 'xe-toolstack-restart' on the master ends it) and \
+                                 TwinStor re-arms.",
                             )
                             .await;
                         }
@@ -28248,7 +28473,7 @@ impl StateMachine {
              automatic pool HA reset until it can.{refused} While the peer host {peer} reports \
              that it is locally disarmed under the armed pool, HA does not protect its VMs, and \
              XAPI may restart them on another host while they still run there. To free {peer}: \
-             on the pool master {me} run 'xe pool-ha-disable', then 'xe pool-ha-enable \
+             on the pool master {me} run 'xe pool-ha-disable' {HA_DISABLE_BOUND}, then 'xe pool-ha-enable \
              heartbeat-sr-uuids=<twinstor SR uuid> ha-config:timeout={t}'. Check that /run is \
              writable and not full.",
             me = self.config.node.name,
@@ -32474,6 +32699,13 @@ impl StateMachine {
         self.loser_holding_ticks = 0;
     }
 
+    /// Whether the peer refused this node's discard offer recently (it offered
+    /// one too): a run of refused rounds is in progress.
+    fn sb_refusing(&self) -> bool {
+        self.sb_refused_last
+            .is_some_and(|t| t.elapsed() <= SB_REFUSAL_RUN_GAP)
+    }
+
     /// Whether both nodes have been refusing each other's discard for longer
     /// than `SB_WEDGE_ALERT_AFTER` in this episode.
     fn sb_wedged(&self) -> bool {
@@ -32498,13 +32730,18 @@ impl StateMachine {
             self.sb_refused_first = Some(now);
         }
         self.sb_refused_last = Some(now);
-        if !self.sb_wedged() {
-            return;
-        }
+        // From the first refusal, `twinstor status` shows the wedge and its
+        // way out (XAPI may be down and the alert undelivered), and the heal
+        // stage stays on it.
+        let body = self.sb_wedge_body().await;
+        let _ = std::fs::write(sb_wedge_advice_path(), format!("wedge\n{body}\n"));
         self.heal_state_update(
             "sb_wedge",
             "split-brain: both nodes hold as the loser and neither serves the SR",
-            Some("needs an operator decision: see the twinstor_split_brain alert"),
+            Some(
+                "needs an operator decision: `twinstor status` prints the way out (so does the \
+                 twinstor_split_brain alert)",
+            ),
         );
         if self
             .sb_wedge_alert_at
@@ -32512,34 +32749,9 @@ impl StateMachine {
         {
             return;
         }
-        let res = format!("twinstor-{}", self.config.storage.drbd_resource);
-        let disk = self
-            .drbd
-            .status()
-            .await
-            .map_or("unknown".to_string(), |s| format!("{:?}", s.disk));
-        let yielded = std::path::Path::new(&self.yield_path).exists() || self.yield_latched();
-        let body = format!(
-            "TwinStor split-brain wedge on {node} (this node: disk {disk}, {yielded}): both nodes \
-             hold as the split-brain loser and refuse each other's discard, so neither serves \
-             the SR. Nothing is discarded while this lasts. Pick the node whose copy should win: \
-             normally the one that did not yield, never one whose disk is not UpToDate. On that \
-             node only: (1) systemctl stop twinstor; (2) drbdadm -d adjust {res}; if it prints \
-             anything other than 'drbdsetup net-options', 'drbdsetup connect' or 'drbdsetup \
-             new-path' lines, stop here and get support; (3) drbdsetup del-peer {res} <peer-node-id> (read it on that node: \
-             drbdsetup events2 --now {res} | grep -o 'peer-node-id:[0-9]*' | head -1); \
-             (4) drbdadm adjust {res}; (5) if that node yielded too: rm -f \
-             /run/twinstor/fence-yielded /var/lib/twinstor/yield-loser-latched \
-             /run/twinstor/discard-offer-parked, and drbdadm resume-io {res} if drbdadm status \
-             shows suspended:user; (6) systemctl start twinstor. The other node's pending discard \
-             then lands and it resyncs from the chosen node.",
-            node = self.config.node.name,
-            yielded = if yielded {
-                "it yielded"
-            } else {
-                "it did not yield"
-            },
-        );
+        if !self.sb_wedged() {
+            return;
+        }
         if xapi::send_split_brain_alert(&body).await {
             self.sb_wedge_alert_at = Some(std::time::Instant::now());
         }
@@ -32547,6 +32759,49 @@ impl StateMachine {
 
     /// A fresh read (not the step's opening sample, which a slow step can
     /// outlive): Connected, both copies UpToDate, this copy's I/O running.
+    /// The wedge alert, from what this node knows: its disk, whether its
+    /// handler yielded in this episode (the boot-gate memory survives a
+    /// reset, the yield marker does not), and, from the last handshake,
+    /// whether it stood aside at the generation both copies forked from and
+    /// which copy to keep.
+    async fn sb_wedge_body(&self) -> String {
+        let res = format!("twinstor-{}", self.config.storage.drbd_resource);
+        let disk = self
+            .drbd
+            .status()
+            .await
+            .map_or("unknown".to_string(), |s| format!("{:?}", s.disk));
+        let yielded = std::path::Path::new(&self.yield_path).exists()
+            || self.yield_latched()
+            || self.yielded_behind;
+        let hs = match self.drbd.handshake_read().await {
+            Ok(crate::drbd::LineageRead { pair: Some(h), .. }) => Some(h),
+            _ => None,
+        };
+        let frozen_at = match (hs.as_ref(), self.yielded_behind_gen) {
+            (Some(h), Some(g)) if self.yielded_behind && self.yielded_behind_lift => {
+                stood_aside_at_fork(h, g).then_some(g)
+            }
+            _ => None,
+        };
+        let keep = hs
+            .as_ref()
+            .map(|h| wedge_copy_to_keep(h, self.config.node.name < self.config.node.peer));
+        let crashed = hs
+            .as_ref()
+            .map(|h| wedge_crashed_text(h, &self.config.node.name, &self.config.node.peer));
+        sb_wedge_alert_text(&WedgeFacts {
+            node: &self.config.node.name,
+            peer: &self.config.node.peer,
+            disk: &disk,
+            yielded,
+            frozen_at,
+            keep,
+            crashed,
+            res: &res,
+        })
+    }
+
     async fn pair_still_healthy(&self) -> bool {
         matches!(self.drbd.status().await,
             Ok(s) if s.connection == crate::drbd::ConnectionState::Connected
@@ -32589,6 +32844,7 @@ impl StateMachine {
     /// latched verdict, a pending refused-round flip, and a parked discard
     /// offer. Called at every point that ends a split-brain episode.
     fn clear_yield_state(&mut self) {
+        let _ = std::fs::remove_file(sb_wedge_advice_path());
         let _ = std::fs::remove_file(&self.yield_path);
         let _ = std::fs::remove_file(&self.latch_path);
         let _ = std::fs::remove_file(relatch_pending_path(&self.latch_path));
@@ -34709,11 +34965,15 @@ impl StateMachine {
             self.sb_resolved_alerted = xapi::send_split_brain_alert_keyed(&key, &body).await;
             self.sb_discard_alert_body = Some(key);
         }
-        self.heal_state_update(
-            "loser_discard",
-            "split-brain: discarding this node's diverged writes and resyncing from the winner",
-            None,
-        );
+        // While the peer refuses this node's discard, the stage stays on the
+        // wedge (`note_refused_round`) instead of alternating with this one.
+        if !self.sb_refusing() {
+            self.heal_state_update(
+                "loser_discard",
+                "split-brain: discarding this node's diverged writes and resyncing from the winner",
+                None,
+            );
+        }
         if stopped.is_some() {
             // Last check before the first admission change: no guest domain
             // using the SR may have appeared here since the boundary cleared.
@@ -35758,7 +36018,7 @@ impl StateMachine {
                    down (Secondary, target off) with the discard offer parked in \
                    Connecting; the winner picks it up whenever it reconnects"
             );
-            if !self.sb_wedged() {
+            if !self.sb_refusing() {
                 self.heal_state_update(
                     "yield_loser_holding",
                     "split-brain loser holding: discard offer parked, waiting for the winner to take it",
@@ -35823,7 +36083,7 @@ impl StateMachine {
                        keeper, or the side whose peer yielded) serves and this node converges \
                        on it when it reconnects"
                 );
-                if !self.sb_wedged() {
+                if !self.sb_refusing() {
                     self.heal_state_update(
                         "sb_flip_held",
                         "split-brain: both nodes offered the discard; holding down (no second \
@@ -47623,6 +47883,141 @@ poll_interval_ms = 10
         );
         assert_eq!(guard_vetoed(GuardAction::Rearm, true), GuardAction::Rearm);
         assert_eq!(guard_vetoed(GuardAction::None, true), GuardAction::None);
+    }
+
+    /// The two copies of the fate-shared dual-loser wedge seen on the lab rig:
+    /// both forked from 7E68F73F, demo-1 crashed while Primary after its lift,
+    /// demo-2 demoted cleanly with 16 drained blocks.
+    fn rig_wedge(from_demo1: bool) -> crate::drbd::HandshakeGen {
+        let demo1 = crate::drbd::GenId {
+            current: 0xF38A26A1C6F0B6C6,
+            bitmap: 0x7E68F73FA8B8812B,
+            history: [0x894ADB8BC5827B56, 0x25ECFFFE57576EA4],
+            bits: 575_488,
+            flags: 0x22,
+        };
+        let demo2 = crate::drbd::GenId {
+            current: 0xA681843A7207842C,
+            bitmap: 0x7E68F73FA8B8812B,
+            history: [0x894ADB8BC5827B56, 0x8B7D67DB3B51DDEC],
+            bits: 16,
+            flags: 0x1020,
+        };
+        if from_demo1 {
+            crate::drbd::HandshakeGen {
+                local: demo1,
+                peer: demo2,
+            }
+        } else {
+            crate::drbd::HandshakeGen {
+                local: demo2,
+                peer: demo1,
+            }
+        }
+    }
+
+    #[test]
+    fn both_nodes_of_the_wedge_name_the_same_copy_to_keep() {
+        let g = 0x7E68F73FA8B8812A;
+        assert!(stood_aside_at_fork(&rig_wedge(true), g));
+        assert!(stood_aside_at_fork(&rig_wedge(false), g));
+        assert!(!stood_aside_at_fork(&rig_wedge(true), 0x894ADB8BC5827B56));
+        // demo-1 is the keeper by name, but its copy crashed while Primary.
+        assert!(!wedge_copy_to_keep(&rig_wedge(true), true).0);
+        assert!(wedge_copy_to_keep(&rig_wedge(false), false).0);
+        // Neither crashed: the fewer out-of-sync blocks, the same way from
+        // both sides; a tie goes to the keeper by name.
+        let mut a = rig_wedge(true);
+        a.local.flags = 0x20;
+        let mut b = rig_wedge(false);
+        b.peer.flags = 0x20;
+        assert!(!wedge_copy_to_keep(&a, true).0);
+        assert!(wedge_copy_to_keep(&b, false).0);
+        a.local.bits = 16;
+        b.peer.bits = 16;
+        assert!(wedge_copy_to_keep(&a, true).0);
+        assert!(!wedge_copy_to_keep(&b, false).0);
+        // Both crashed: the activity log is taken off both counts.
+        let mut c = rig_wedge(true);
+        c.peer.flags = 0x22;
+        c.peer.bits = 1_266_688 + 100;
+        assert!(wedge_copy_to_keep(&c, false).0);
+    }
+
+    #[test]
+    fn the_wedge_alert_of_a_frozen_pair_drops_the_uptodate_rule() {
+        let frozen = sb_wedge_alert_text(&WedgeFacts {
+            node: "demo-1",
+            peer: "demo-2",
+            disk: "Consistent",
+            yielded: true,
+            frozen_at: Some(0x7E68F73FA8B8812A),
+            keep: Some(wedge_copy_to_keep(&rig_wedge(true), true)),
+            crashed: Some(wedge_crashed_text(&rig_wedge(true), "demo-1", "demo-2")),
+            res: "twinstor-data",
+        });
+        assert!(frozen.contains("it yielded in this episode"), "{frozen}");
+        assert!(frozen.contains("stood aside at generation 7E68F73FA8B8812A"));
+        assert!(frozen.contains("both copies hold every acknowledged write"));
+        assert!(frozen.contains(
+            "keep the copy on demo-2 (it did not go down as a crashed Primary, the other copy did)"
+        ));
+        assert!(frozen.contains("The copy on demo-1 carries DRBD's crashed-primary flag"));
+        assert!(
+            !frozen.contains("never one whose disk is not UpToDate"),
+            "{frozen}"
+        );
+        assert!(!frozen.contains("did not yield"), "{frozen}");
+        assert!(frozen.contains("drbdsetup del-peer twinstor-data <peer-node-id>"));
+        let other = sb_wedge_alert_text(&WedgeFacts {
+            node: "demo-1",
+            peer: "demo-2",
+            disk: "UpToDate",
+            yielded: false,
+            frozen_at: None,
+            keep: None,
+            crashed: None,
+            res: "twinstor-data",
+        });
+        assert!(other.contains("it did not yield"));
+        assert!(other.contains("may lose writes made on it during the split"));
+        assert!(!other.contains("either may be kept"));
+        assert!(!other.contains("normally the one that did not yield"));
+        // Without the frozen evidence the copy is still named, with the risk.
+        let unproven = sb_wedge_alert_text(&WedgeFacts {
+            node: "demo-2",
+            peer: "demo-1",
+            disk: "Consistent",
+            yielded: true,
+            frozen_at: None,
+            keep: Some(wedge_copy_to_keep(&rig_wedge(false), false)),
+            crashed: Some(wedge_crashed_text(&rig_wedge(false), "demo-2", "demo-1")),
+            res: "twinstor-data",
+        });
+        assert!(unproven.contains("may lose writes"), "{unproven}");
+        assert!(unproven.contains("keep the copy on demo-2"), "{unproven}");
+        assert!(unproven.contains("The copy on demo-1 carries DRBD's crashed-primary flag"));
+    }
+
+    #[test]
+    fn the_init_hold_does_not_promise_a_convergence_while_the_peer_refuses() {
+        let absent = init_hold_alert_text(7, false);
+        assert!(absent.contains("converges automatically the moment the peer returns"));
+        let refusing = init_hold_alert_text(7, true);
+        assert!(!refusing.contains("converges automatically"), "{refusing}");
+        assert!(refusing.contains("`twinstor status`"));
+    }
+
+    #[test]
+    fn status_reads_the_wedge_advice_only_while_fresh() {
+        assert_eq!(
+            parse_wedge_advice("wedge\nTwinStor split-brain wedge on a\n", 30),
+            Some(WedgeAdvice::Wedge("TwinStor split-brain wedge on a".into()))
+        );
+        assert_eq!(parse_wedge_advice("wedge\n", 30), Option::None);
+        assert_eq!(parse_wedge_advice("wedge\nx\n", 601), Option::None);
+        assert_eq!(parse_wedge_advice("refused\n", 30), Option::None);
+        assert_eq!(parse_wedge_advice("", 0), Option::None);
     }
 
     #[test]

@@ -3196,24 +3196,84 @@ async fn flush_one_in<X: AlertXapi>(
 /// devkmsg ratelimit is per open file (opened fresh on each call). A message
 /// re-sent with changing content under a stable key counts once.
 fn kmsg_fallback(name: &str, body: &str) {
-    // One bounded line (kmsg truncates near 1 KiB), with every control
-    // character (newlines, NULs, CRs) replaced so the record stays a single
-    // parseable line. Truncation walks back to a char boundary: a plain
-    // `String::truncate` panics inside a multibyte char, and this fallback
-    // must not abort the daemon.
-    let mut msg: String = body
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open("/dev/kmsg") {
+        for line in kmsg_lines(name, body) {
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+}
+
+/// The kernel log records for an undelivered alert: every control
+/// character (newlines, NULs, CRs) replaced so each record stays a single
+/// parseable line, and the body split into parts of at most 760 bytes (kmsg
+/// truncates near 1 KiB), cut at a space where one is near and always on a
+/// char boundary, so a long alert (a recipe with numbered steps) loses
+/// nothing. Pure.
+fn kmsg_lines(name: &str, body: &str) -> Vec<String> {
+    const PART: usize = 760;
+    let msg: String = body
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
-    let mut cut = 800.min(msg.len());
-    while !msg.is_char_boundary(cut) {
-        cut -= 1;
+    let mut parts = Vec::new();
+    let mut rest = msg.as_str();
+    while rest.len() > PART {
+        let mut cut = PART;
+        while !rest.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        if let Some(space) = rest[..cut].rfind(' ').filter(|i| *i > PART / 2) {
+            cut = space + 1;
+        }
+        parts.push(&rest[..cut]);
+        rest = &rest[cut..];
     }
-    msg.truncate(cut);
-    let line = format!("<1>twinstor: undelivered alert ({name}): {msg}\n");
-    use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open("/dev/kmsg") {
-        let _ = f.write_all(line.as_bytes());
+    parts.push(rest);
+    let n = parts.len();
+    parts
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            if n == 1 {
+                format!("<1>twinstor: undelivered alert ({name}): {p}\n")
+            } else {
+                format!(
+                    "<1>twinstor: undelivered alert ({name}) part {}/{n}: {p}\n",
+                    i + 1
+                )
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod kmsg_tests {
+    #[test]
+    fn a_long_alert_reaches_the_kernel_log_whole_in_parts() {
+        let body = format!("{} (6) systemctl start twinstor.", "step é ".repeat(300));
+        let lines = super::kmsg_lines("twinstor_split_brain", &body);
+        assert!(lines.len() > 1);
+        assert!(lines.iter().all(|l| l.len() < 900 && l.ends_with('\n')));
+        let joined: String = lines
+            .iter()
+            .map(|l| {
+                let after = &l[l.find(')').unwrap()..];
+                after.split_once(": ").unwrap().1.trim_end_matches('\n')
+            })
+            .collect();
+        assert_eq!(joined, body);
+        assert!(
+            lines
+                .last()
+                .unwrap()
+                .contains("(6) systemctl start twinstor.")
+        );
+        let short = super::kmsg_lines("x", "one\nline");
+        assert_eq!(
+            short,
+            vec!["<1>twinstor: undelivered alert (x): one line\n".to_string()]
+        );
     }
 }
 

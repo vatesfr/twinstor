@@ -2352,6 +2352,12 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
             println!("heal_stage\t{}", h.stage);
             println!("heal_summary\t{}", h.summary);
         }
+        let connected = drbd_status
+            .as_ref()
+            .is_some_and(|s| s.connection == crate::drbd::ConnectionState::Connected);
+        if wedge_advice(connected).is_some() {
+            println!("split_brain_wedge\ttrue");
+        }
         if let Some(v) = res_version {
             println!("config_deployed\t{v}");
             println!("config_binary\t{}", crate::setup::CONFIG_VERSION);
@@ -2404,6 +2410,9 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
     let st = crate::render::Style::for_stdout();
     let g = st.gutter();
     let sub = format!("{g}  ");
+    let conn_connected = drbd_status
+        .as_ref()
+        .is_some_and(|s| s.connection == crate::drbd::ConnectionState::Connected);
 
     println!("{}", st.verdict(verdict_sev, verdict_word, &verdict_reason));
     println!();
@@ -2535,8 +2544,12 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
             "{g}ha_peers:    {}",
             st.paint(
                 Sev::Warn,
-                "this host's local.db does not name the peer; cycle pool HA once \
-                 (pool-ha-disable, then pool-ha-enable) while both hosts are up"
+                concat!(
+                    "this host's local.db does not name the peer; cycle pool HA once \
+                     (pool-ha-disable ",
+                    crate::ha_disable_bound!(),
+                    ", then pool-ha-enable) while both hosts are up"
+                )
             )
         );
     }
@@ -2634,11 +2647,21 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
         let mins = now.saturating_sub(h.started_unix) / 60;
         let cont = format!("{g}             ");
         println!();
+        // A wedge is shown steadily, whatever stage the last resolver round
+        // wrote.
+        let (summary, stage) = if wedge_advice(conn_connected).is_some() {
+            (
+                "split-brain: both nodes hold as the loser and neither serves the SR",
+                "sb_wedge",
+            )
+        } else {
+            (h.summary.as_str(), h.stage.as_str())
+        };
         println!(
             "{}auto-heal:   {} [{}]",
             st.marker(Sev::Warn),
-            h.summary,
-            h.stage
+            summary,
+            stage
         );
         println!(
             "{cont}running for ~{mins} min (attempts={} restarts={} holds={})",
@@ -2653,13 +2676,30 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
                  check /var/log/twinstor.log"
             );
         }
+        match wedge_advice(conn_connected) {
+            Some(crate::state_machine::WedgeAdvice::Wedge(_)) => println!(
+                "{cont}{}",
+                st.bold("TwinStor does not resolve this by itself: see split-brain wedge below")
+            ),
+            None => println!(
+                "{cont}{}",
+                st.bold(
+                    "auto-recovery in progress; do not run manual drbdadm/xe recovery commands \
+                     other than one named on the next: line"
+                )
+            ),
+        }
+    }
+    if let Some(crate::state_machine::WedgeAdvice::Wedge(text)) = wedge_advice(conn_connected) {
+        println!();
         println!(
-            "{cont}{}",
-            st.bold(
-                "auto-recovery in progress; do not run manual drbdadm/xe recovery commands \
-                 other than one named on the next: line"
-            )
+            "{}split-brain: {}",
+            st.marker(Sev::Bad),
+            st.paint(Sev::Bad, "wedge (neither copy serves)")
         );
+        for line in crate::client_probe::wrapped(&text, 76).lines() {
+            println!("{g}             {line}");
+        }
     }
 
     if config_stale {
@@ -3623,6 +3663,22 @@ fn client_net_headline(
         )),
         ClientNetState::Ok | ClientNetState::Unknown => None,
     }
+}
+
+/// The daemon's split-brain wedge advice, unless DRBD is Connected (the
+/// episode is over, whatever the file says).
+fn wedge_advice(connected: bool) -> Option<crate::state_machine::WedgeAdvice> {
+    if connected {
+        return None;
+    }
+    let path = crate::state_machine::sb_wedge_advice_path();
+    let age = std::fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .map_or(u64::MAX, |d| d.as_secs());
+    let text = std::fs::read_to_string(&path).ok()?;
+    crate::state_machine::parse_wedge_advice(&text, age)
 }
 
 /// Write `contents` to `path` atomically: a temp file in the same directory

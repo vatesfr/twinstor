@@ -407,8 +407,9 @@ fn ha_timeout_line(t: Option<u32>, recommended: u32, sr: Option<&str>) -> String
             "HA timeout:  {WARN} {t}s; {recommended}s recommended for this mode: a replication \
              split that heals within the timeout does not get a host rebooted by XHA (cost: a \
              slower VM failover on a real host death). In a maintenance window, from the pool \
-             master: xe pool-ha-disable; xe pool-ha-enable heartbeat-sr-uuids={} \
+             master: xe pool-ha-disable {}; xe pool-ha-enable heartbeat-sr-uuids={} \
              ha-config:timeout={recommended}",
+            crate::state_machine::HA_DISABLE_BOUND,
             sr.unwrap_or("<twinstor SR uuid>")
         ),
         Some(t) => format!("HA timeout:  {t}s"),
@@ -427,8 +428,9 @@ fn ha_peers_advice(names_peer: Option<bool>, sr: Option<&str>) -> String {
         Some(false) => format!(
             "ha_peers:    this host's local.db does not name the peer. A host that rejoins \
              heartbeat-first after a partition can then stay a second master. Cycle pool HA \
-             once, from the pool master: xe pool-ha-disable; xe pool-ha-enable \
+             once, from the pool master: xe pool-ha-disable {}; xe pool-ha-enable \
              heartbeat-sr-uuids={}",
+            crate::state_machine::HA_DISABLE_BOUND,
             sr.unwrap_or("<twinstor SR uuid>")
         ),
         None => "ha_peers:    unknown (local.db or the peer's host record unreadable)".to_string(),
@@ -803,6 +805,7 @@ async fn fix_ha_disagreement() -> Result<bool> {
     }
     println!("Plan (issued against the pool master):");
     println!("  xe pool-ha-disable");
+    println!("  {}", crate::state_machine::HA_DISABLE_BOUND);
     println!("  xe pool-ha-enable heartbeat-sr-uuids={sr} ha-config:timeout={timeout}");
     if !crate::wizard::ask_yes_no(
         "Reset pool HA now? VMs keep running; HA protection drops for the few seconds of the cycle",

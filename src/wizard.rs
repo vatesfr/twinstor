@@ -1891,7 +1891,9 @@ async fn refuse_if_pool_ha() -> Result<()> {
     if ha.trim() == "true" {
         bail!(
             "pool HA is enabled, and XAPI refuses to change network addresses while it is: \
-             disable it (xe pool-ha-disable), then run setup again (setup enables it at the end)"
+             disable it (xe pool-ha-disable {}), then run setup again (setup enables it at the \
+             end)",
+            crate::state_machine::HA_DISABLE_BOUND
         );
     }
     Ok(())
