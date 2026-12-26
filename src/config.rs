@@ -214,6 +214,16 @@ pub struct HaConfig {
     /// host. With it off, pool HA decides alone.
     #[serde(default)]
     pub self_standdown_isolated_member: bool,
+    /// Fate-shared freeze mode: a host past its freeze budget does not
+    /// resume its copy's I/O when pool HA is about to reset it (its HA
+    /// daemon has not heard the peer for nearly the HA timeout). A resume
+    /// landing a few seconds before that reset is what leaves both copies
+    /// moved and neither host able to prove it holds every acknowledged
+    /// write; a host reset while still frozen resyncs from the other one
+    /// with no fork. Default on; turning it off restores the earlier
+    /// behaviour.
+    #[serde(default = "default_true")]
+    pub freeze_lift_deadline: bool,
     /// Whether the daemon may stop a stuck or orphaned local xhad so the HA
     /// re-arm can succeed. Signature: the pool flag reads HA-off but the local
     /// xhad is still running and joined, so `pool-ha-enable` keeps failing with
@@ -258,6 +268,7 @@ impl Default for HaConfig {
             auto_resolve_peer_emergency: true,
             self_standdown_isolated_master: true,
             self_standdown_isolated_member: false,
+            freeze_lift_deadline: true,
             reconcile_stuck_xhad: true,
             readmission_flap_debounce: true,
             complete_autostart: true,
@@ -369,6 +380,17 @@ lun_serial = "twinstor0001"
         let config: Config = toml::from_str(toml)?;
         config.validate()?;
         Ok(config)
+    }
+
+    #[test]
+    fn the_freeze_lift_deadline_is_on_unless_turned_off() {
+        assert!(parse(MINIMAL_CONFIG).unwrap().ha.freeze_lift_deadline);
+        assert!(HaConfig::default().freeze_lift_deadline);
+        let off = parse(&format!(
+            "{MINIMAL_CONFIG}\n[ha]\nfreeze_lift_deadline = false\n"
+        ))
+        .unwrap();
+        assert!(!off.ha.freeze_lift_deadline);
     }
 
     #[test]

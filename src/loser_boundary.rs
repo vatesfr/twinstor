@@ -813,6 +813,13 @@ pub trait GuestControl: Send + Sync {
     /// disk-handle close goes through that map, and a close writes the
     /// handle's cached VHD metadata: it must land on this node's copy.
     async fn local_path_active(&self) -> Option<bool>;
+    /// Why this copy's I/O must stay suspended whatever the lift check says:
+    /// pool HA is about to reset this host (see
+    /// `state_machine::lift_deadline_refusal`). `None`: no such reason, and
+    /// the lift check alone decides.
+    async fn lift_deadline_refusal(&self) -> Option<String> {
+        None
+    }
     /// Hard-stop these guests through XAPI, concurrently, each only when XAPI
     /// places it on this host (a stop by uuid acts wherever XAPI places the
     /// VM, and an instance on the winner must never be touched), and wait for
@@ -1517,6 +1524,17 @@ impl LiftBracket {
     async fn lift_if_safe_except(&self, ctl: &dyn GuestControl, on_winner: &[String]) {
         use std::sync::atomic::Ordering;
         if self.lifted.load(Ordering::SeqCst) || ctl.io_suspended().await != Some(true) {
+            return;
+        }
+        // Checked first and on its own: it can only keep the copy frozen, and
+        // the lift check below is never consulted to override it.
+        if let Some(why) = ctl.lift_deadline_refusal().await {
+            info!(
+                heal_event = "loser_crash_boundary",
+                step = "resume_io",
+                reason = %why,
+                "this copy's I/O stays suspended: pool HA is about to reset this host"
+            );
             return;
         }
         let stopped = self
@@ -3903,6 +3921,10 @@ impl RealGuests {
 
 #[async_trait::async_trait]
 impl GuestControl for RealGuests {
+    async fn lift_deadline_refusal(&self) -> Option<String> {
+        crate::state_machine::lift_deadline_refusal().await
+    }
+
     async fn local_target_exported(&self) -> Option<bool> {
         target_exported_at(Path::new(LIO_ISCSI_CONFIGFS), &self.iqn)
     }
@@ -4481,6 +4503,8 @@ pub mod fake {
         pub taps_stuck: Vec<u32>,
         /// `tap-ctl list` cannot be read.
         pub taps_fail: bool,
+        /// What `lift_deadline_refusal` answers.
+        pub deadline_refusal: Option<String>,
         /// The leftover tapdisks gain their block backend (a guest being
         /// built) once `leftover_tapdisks` has been read this many times.
         pub taps_attached_after_reads: Option<usize>,
@@ -4921,6 +4945,9 @@ pub mod fake {
         async fn local_path_active(&self) -> Option<bool> {
             self.path_active.unwrap_or(Some(true))
         }
+        async fn lift_deadline_refusal(&self) -> Option<String> {
+            self.deadline_refusal.clone()
+        }
         async fn hard_shutdown_here(&self, gs: &[GuestRef]) -> Vec<Result<(), String>> {
             if let Some(d) = self.xapi_delay {
                 tokio::time::sleep(d).await;
@@ -5078,6 +5105,9 @@ impl GuestControl for std::sync::Arc<fake::FakeGuests> {
     }
     async fn local_path_active(&self) -> Option<bool> {
         self.as_ref().local_path_active().await
+    }
+    async fn lift_deadline_refusal(&self) -> Option<String> {
+        self.as_ref().lift_deadline_refusal().await
     }
     async fn hard_shutdown_here(&self, gs: &[GuestRef]) -> Vec<Result<(), String>> {
         self.as_ref().hard_shutdown_here(gs).await
@@ -6773,6 +6803,44 @@ pid=674526 minor=3 state=0x100 args=vhd:/dev/VG_XenStorage-69d74be5-f2e1-6989-dd
         );
         assert!(*ctl.suspended.lock().unwrap(), "{calls:?}");
         s.clear();
+    }
+
+    /// The lift deadline keeps the copy frozen even when the lift check
+    /// would allow the lift, and nothing turns that refusal into a lift.
+    #[tokio::test]
+    async fn the_lift_deadline_keeps_the_copy_frozen() {
+        let ctl = FakeGuests {
+            deadline_refusal: Some("pool HA is about to reset this host".into()),
+            ..Default::default()
+        };
+        *ctl.suspended.lock().unwrap() = true;
+        let b = LiftBracket::default();
+        b.lift_if_safe(&ctl).await;
+        b.lift_if_safe_except(&ctl, &["vdi".to_string()]).await;
+        assert!(*ctl.suspended.lock().unwrap(), "{:?}", ctl.calls());
+        assert!(
+            !ctl.calls().contains(&"resume-io".to_string()),
+            "{:?}",
+            ctl.calls()
+        );
+        // The check itself was not even consulted.
+        assert!(
+            !ctl.calls().contains(&"scan".to_string()),
+            "{:?}",
+            ctl.calls()
+        );
+        b.close(&ctl).await;
+        assert!(
+            !ctl.calls().contains(&"suspend-io".to_string()),
+            "{:?}",
+            ctl.calls()
+        );
+        // Without a refusal the same bracket lifts as before.
+        let ctl = FakeGuests::default();
+        *ctl.suspended.lock().unwrap() = true;
+        let b = LiftBracket::default();
+        b.lift_if_safe(&ctl).await;
+        assert!(!*ctl.suspended.lock().unwrap(), "{:?}", ctl.calls());
     }
 
     #[tokio::test]

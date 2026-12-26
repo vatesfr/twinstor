@@ -2838,6 +2838,103 @@ fn xhad_hears_peer(hb: &PeerHeartbeat) -> bool {
         && hb.peer_lists_me
 }
 
+/// How long before pool HA's heartbeat fault handler (at the HA timeout
+/// after the peer's heartbeat was last heard) a frozen host must resume its
+/// copy for that resume to help: its statefile write is seen by its HA
+/// daemon about 5 to 6 s after the resume on the lab rig, and the handler
+/// runs within a few seconds of the timeout. Past this point a resume can
+/// only land just before the reset, which moves this copy without the host
+/// living to say so.
+const LIFT_DEADLINE_MARGIN_MS: i64 = 15_000;
+
+/// Whether a frozen host is past its lift deadline: its HA daemon has not
+/// heard the peer for `LIFT_DEADLINE_MARGIN_MS` short of the timeout. A
+/// daemon that never heard the peer (a negative age) or an unknown timeout
+/// says nothing about when the reset comes: not past. Pure.
+fn lift_deadline_passed(hb_age_ms: i64, t1_ms: i64) -> bool {
+    t1_ms > LIFT_DEADLINE_MARGIN_MS && hb_age_ms >= t1_ms - LIFT_DEADLINE_MARGIN_MS
+}
+
+/// Whether the lift deadline applies to this freeze at all: fate-shared
+/// freeze mode, the setting on, and this host armed (only an armed host is
+/// reset by pool HA; an unarmed one would stay frozen for nothing). Pure.
+fn lift_guard_applies(
+    arbitrated: bool,
+    fs_freeze: bool,
+    enabled: bool,
+    armed: Option<bool>,
+) -> bool {
+    !arbitrated && fs_freeze && enabled && armed == Some(true)
+}
+
+/// Set by the freeze step-down while the lift deadline applies to its
+/// episode (`lift_guard_applies`), cleared when the episode ends: the lift
+/// bracket and the teardown read it through `lift_deadline_refusal`.
+static LIFT_GUARD_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// When the guard last logged its refusal, so a retried boundary logs once
+/// a minute.
+static LIFT_GUARD_LOGGED: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
+
+/// Why this copy's I/O must stay suspended now: the guard is armed for this
+/// episode and this host's HA daemon has not heard the peer for nearly its
+/// timeout, so pool HA is about to reset this host. Read from the local
+/// daemon, bounded; an unreadable answer, a daemon that never heard the
+/// peer or one still hearing it is no refusal (the lift check alone
+/// decides, as before). Packet loss that still lets heartbeats through
+/// leaves the heartbeat fresh, so it is never refused here.
+pub(crate) async fn lift_deadline_refusal() -> Option<String> {
+    if !LIFT_GUARD_ARMED.load(Ordering::Relaxed) {
+        return None;
+    }
+    let hb = crate::cmd::cmd_output_for(CALLDAEMON, &["query_liveset"], 5)
+        .await
+        .ok()
+        .and_then(|xml| parse_peer_heartbeat(&xml))?;
+    if !lift_deadline_passed(hb.hb_age_ms, hb.t1_ms) {
+        return None;
+    }
+    let due = {
+        let mut last = LIFT_GUARD_LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+        let due = last.is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
+        if due {
+            *last = Some(std::time::Instant::now());
+        }
+        due
+    };
+    if due {
+        warn!(
+            heal_event = "lift_deadline_hold",
+            heartbeat_age_secs = hb.hb_age_ms / 1000,
+            deadline_secs = (hb.t1_ms - LIFT_DEADLINE_MARGIN_MS) / 1000,
+            ha_timeout_secs = hb.t1_ms / 1000,
+            "freeze mode: not resuming this copy's I/O: pool HA has not heard the peer for \
+               nearly its timeout and is about to reset this host; a resume now would move this \
+               copy just before the reset. It stays frozen and resyncs from the peer afterwards"
+        );
+        crate::heal_state::write(
+            "lift_deadline_hold",
+            "this host stays frozen: pool HA has not heard the other host for nearly its \
+             timeout and is expected to reset this host; its copy then resyncs from the other \
+             host",
+            Some(
+                "nothing to do: after the reset, or when the network returns first, this host \
+                 rejoins as a sync target",
+            ),
+            0,
+            0,
+            0,
+            crate::heal_state::unix_now(),
+        );
+    }
+    Some(format!(
+        "pool HA has not heard the peer for {} s of its {} s timeout",
+        hb.hb_age_ms / 1000,
+        hb.t1_ms / 1000
+    ))
+}
+
 /// `xhad_hears_peer` over the live daemon, bounded. Anything that cannot be
 /// read (no daemon, HA off, a slow or odd answer) is `false`: no veto, the
 /// hold decides as it always did.
@@ -2875,6 +2972,11 @@ fn guard_vetoed(action: GuardAction, hears_peer: bool) -> GuardAction {
         action
     }
 }
+
+/// Keys of the held alerts a wedge raises, so the end of the episode can
+/// withdraw them before a late delivery.
+const SB_WEDGE_ALERT_KEY: &str = "sb-wedge";
+const INIT_HOLD_ALERT_KEY: &str = "init-hold";
 
 /// Where the daemon keeps the split-brain wedge advice for `twinstor status`.
 pub(crate) fn sb_wedge_advice_path() -> String {
@@ -2918,9 +3020,9 @@ fn init_hold_alert_text(minutes: u64, peer_refusing: bool) -> String {
         format!(
             "twinstor: this node cannot bring its storage online: it holds as the split-brain \
              loser and the peer, which is reachable, holds as the loser too and refuses this \
-             node's discard. This does not resolve by itself: `twinstor status` on either host \
-             prints the way out (so does the split-brain wedge alert). Holding for {minutes} \
-             minutes."
+             node's discard. `twinstor status` on either host says whether TwinStor keeps a copy \
+             by itself, and otherwise prints the way out (so does the split-brain wedge alert). \
+             Holding for {minutes} minutes."
         )
     } else {
         format!(
@@ -2992,6 +3094,102 @@ fn wedge_crashed_text(h: &crate::drbd::HandshakeGen, node: &str, peer: &str) -> 
     }
 }
 
+/// What the automatic exit from a dual-loser wedge decides on
+/// (`wedge_exit_proof`).
+struct WedgeExitFacts {
+    arbitrated: bool,
+    /// Freeze mode on this host and, as advertised, on the peer.
+    local_freeze: bool,
+    peer_freeze: bool,
+    /// The boot-gate memory: the generation this host stood aside at, and
+    /// whether its I/O was resumed only by the guarded lift.
+    memory: Option<(u64, bool)>,
+    /// This copy's current generation, read now.
+    live_current: Option<u64>,
+    /// The generation this host's yield latch is bound to.
+    local_latch: Option<u64>,
+    /// The generation the peer's beacon claims it yielded at.
+    peer_yielded: Option<u64>,
+    local_disk: Option<DiskState>,
+    local_secondary: bool,
+    /// The peer refused this host's discard offer recently: it offered one.
+    refusing: bool,
+    win_record: bool,
+    give_way_taken: bool,
+    operator_discard: bool,
+    /// A dom0 job was left running on this copy by the loser boundary.
+    dom0_job_on_kept_copy: bool,
+}
+
+/// Whether both copies of a dual-loser wedge hold every acknowledged write,
+/// so that the copy the wedge rule names may take the win without an
+/// operator. Each check is one way the claim could be false:
+///
+/// - Fate-shared freeze mode on both hosts: DRBD then suspends I/O at the
+///   disconnect itself, so nothing written after it was acknowledged before
+///   the freeze. Arbitrated mode has its own mutual-freeze keeper.
+/// - This host stood aside at G, both copies forked from G (both bitmap
+///   UUIDs), both moved past it, and its I/O was resumed only by the guarded
+///   lift (target cut, guests stopped, every open disk theirs). The memory
+///   is erased when this host serves or reconnects.
+/// - The handshake describes this copy as it is now, and the yield latch
+///   follows it: the latch moves with a lift only while no guest runs, and a
+///   promote outside a resolution erases it.
+/// - The peer says the same of itself: it serves a yield claim bound to its
+///   current generation, which it can only do from a latch that followed a
+///   quiet lift and was not erased by a promote. The handshake alone cannot
+///   tell a peer that kept serving after G from one that stood aside.
+/// - The peer offered a discard too, and nothing recorded here says the
+///   episode went another way (a win, a give-way taken, an operator
+///   discard, a dom0 job left on this copy).
+///
+/// `Err(why)` on the first check that fails. Pure.
+fn wedge_exit_proof(f: &WedgeExitFacts, h: &crate::drbd::HandshakeGen) -> Result<(), &'static str> {
+    if f.arbitrated {
+        return Err("arbitrated mode has its own mutual-freeze decision");
+    }
+    if !(f.local_freeze && f.peer_freeze) {
+        return Err("freeze mode is not on for both hosts");
+    }
+    let Some((g, true)) = f.memory else {
+        return Err("this host has no record of standing aside with a guarded resume");
+    };
+    if !(same_gen(h.local.bitmap, g) && same_gen(h.peer.bitmap, g)) {
+        return Err("the two copies did not fork from the generation this host stood aside at");
+    }
+    if same_gen(h.local.current, g) || same_gen(h.peer.current, g) {
+        return Err("a copy did not move past the fork: the lineage decides");
+    }
+    if !f.live_current.is_some_and(|c| same_gen(c, h.local.current)) {
+        return Err("the handshake does not describe this copy as it is now");
+    }
+    if !f.local_latch.is_some_and(|l| same_gen(l, h.local.current)) {
+        return Err("this host's yield latch does not follow its copy");
+    }
+    if !f.peer_yielded.is_some_and(|p| same_gen(p, h.peer.current)) {
+        return Err("the peer does not attest a yield bound to its copy");
+    }
+    if !matches!(
+        f.local_disk,
+        Some(DiskState::Consistent | DiskState::UpToDate)
+    ) {
+        return Err("this copy is neither Consistent nor UpToDate");
+    }
+    if !f.local_secondary {
+        return Err("this host is not Secondary");
+    }
+    if !f.refusing {
+        return Err("the peer has not refused this host's discard");
+    }
+    if f.win_record || f.give_way_taken || f.operator_discard {
+        return Err("a record says this episode went another way");
+    }
+    if f.dom0_job_on_kept_copy {
+        return Err("a dom0 job was left running on this copy");
+    }
+    Ok(())
+}
+
 /// What the wedge alert and `twinstor status` say about this node.
 struct WedgeFacts<'a> {
     node: &'a str,
@@ -3006,6 +3204,10 @@ struct WedgeFacts<'a> {
     keep: Option<(bool, &'static str)>,
     /// Which copies carry the crashed-primary flag (`wedge_crashed_text`).
     crashed: Option<String>,
+    /// Whether the automatic exit covers this wedge (`wedge_exit_check`):
+    /// `Ok(true)` this copy is kept, `Ok(false)` the peer's, `Err(why)` not
+    /// covered.
+    exit: Result<bool, &'static str>,
     res: &'a str,
 }
 
@@ -3034,8 +3236,7 @@ fn sb_wedge_alert_text(f: &WedgeFacts) -> String {
     let head = format!(
         "TwinStor split-brain wedge on {node} (this node: disk {disk}, {yielded}): both nodes \
          hold as the split-brain loser and refuse each other's discard, so neither serves the \
-         SR, and TwinStor does not resolve this by itself. Nothing is discarded while this \
-         lasts.",
+         SR. Nothing is discarded while this lasts.",
         node = f.node,
         disk = f.disk,
         yielded = if f.yielded {
@@ -3054,30 +3255,47 @@ fn sb_wedge_alert_text(f: &WedgeFacts) -> String {
         .crashed
         .as_deref()
         .map_or(String::new(), |c| format!(" {c}"));
-    let choice = match (f.frozen_at, keep) {
-        (Some(g), Some(keep)) => format!(
+    const STEPS_NEEDED: &str = "TwinStor does not keep a copy by itself in this state, so the \
+                                steps below are needed.";
+    let stood = |g: u64| {
+        format!(
             "This node stood aside at generation {g:016X}, the one both copies forked from, and \
              resumed its I/O only after its guests were stopped: nothing written to its copy \
-             since was acknowledged to anyone. If the other node's alert or status says the \
-             same, both copies hold every acknowledged write, whatever their disk state \
-             (Consistent after a reset is expected), and either may be kept: {keep}.{crashed}"
+             since was acknowledged to anyone."
+        )
+    };
+    let choice = match (f.frozen_at, f.exit, keep) {
+        (Some(g), Ok(here), _) => format!(
+            "{} The other node attests the same on the beacon, so both copies hold every \
+             acknowledged write. TwinStor keeps the copy on {}{} by itself within about three \
+             minutes, and the other node resyncs from it; run the steps below only if it has \
+             not.{crashed}",
+            stood(g),
+            if here { f.node } else { f.peer },
+            f.keep.map_or(String::new(), |(_, why)| format!(" ({why})"))
         ),
-        (Some(g), None) => format!(
-            "This node stood aside at generation {g:016X}, the one both copies forked from, and \
-             resumed its I/O only after its guests were stopped: nothing written to its copy \
-             since was acknowledged to anyone. If the other node's alert or status says the \
-             same, both copies hold every acknowledged write, whatever their disk state, and \
-             either may be kept."
+        (Some(g), Err(why), Some(keep)) => format!(
+            "{} If the other node's alert or status says the same, both copies hold every \
+             acknowledged write, and either may be kept: {keep}.{crashed} TwinStor does not keep \
+             a copy by itself here ({why}), so the steps below are needed.",
+            stood(g)
         ),
-        (None, Some(keep)) => format!(
+        (Some(g), Err(why), None) => format!(
+            "{} If the other node's alert or status says the same, both copies hold every \
+             acknowledged write, and either may be kept. TwinStor does not keep a copy by itself \
+             here ({why}), so the steps below are needed.",
+            stood(g)
+        ),
+        (None, _, Some(keep)) => format!(
             "This node cannot show that both copies hold every acknowledged write: the copy \
              given up may lose writes made on it during the split. If one disk is UpToDate, \
-             keep that one; otherwise {keep}.{crashed}"
+             keep that one; otherwise {keep}.{crashed} {STEPS_NEEDED}"
         ),
-        (None, None) => "This node cannot show that both copies hold every acknowledged \
-                         write: the copy given up may lose writes made on it during the \
-                         split. Keep an UpToDate copy if there is one."
-            .to_string(),
+        (None, _, None) => format!(
+            "This node cannot show that both copies hold every acknowledged write: the copy \
+             given up may lose writes made on it during the split. Keep an UpToDate copy if \
+             there is one. {STEPS_NEEDED}"
+        ),
     };
     format!("{head} {choice} {}", sb_wedge_recipe(f.res))
 }
@@ -4490,6 +4708,7 @@ fn spawn_partition_view(
                 true
             };
             let inputs = ViewInputs {
+                clients_answered_since_boot: client_net_answered_since_boot(),
                 p_window_full: pv.probes as usize >= crate::mgmt_reach::WINDOW,
                 holds_master_lock,
                 park_confirmed,
@@ -22656,7 +22875,7 @@ impl StateMachine {
         };
         if realert {
             let delivered = xapi::send_xapi_alert_keyed(
-                "init-hold",
+                INIT_HOLD_ALERT_KEY,
                 &init_hold_alert_text(since.elapsed().as_secs() / 60, self.sb_refusing()),
             )
             .await;
@@ -22667,7 +22886,9 @@ impl StateMachine {
     }
 
     fn clear_init_hold(&mut self) {
-        self.init_hold_since = None;
+        if self.init_hold_since.take().is_some() {
+            let _ = xapi::drop_held_alert("twinstor_degraded", INIT_HOLD_ALERT_KEY);
+        }
         self.init_hold_alert_at = None;
     }
 
@@ -25175,7 +25396,6 @@ impl StateMachine {
     async fn check_isolated_slave_standdown(&mut self) {
         if cfg!(test)
             || !self.arbitrated
-            || !self.config.ha.self_standdown_isolated_member
             || self.whole_switch_held
             || std::path::Path::new(ISOLATED_STANDDOWN_MARKER.as_str()).exists()
         {
@@ -25206,6 +25426,12 @@ impl StateMachine {
         } else {
             false
         };
+        // With the stand-down off (the default) the member still reads the
+        // switch above: that reading is what shows a router outage in status.
+        if !self.config.ha.self_standdown_isolated_member {
+            self.isolated_slave_since = None;
+            return;
+        }
         // Probe the peer gateway, peer UpToDate and local VM count only when
         // the cheap local signals already line up (we are an isolated slave).
         let (peer_gateway_up, peer_uptodate, has_vms) =
@@ -31315,6 +31541,15 @@ impl StateMachine {
                 let current = self.drbd.local_current_uuid().await;
                 write_fork_record(&self.latch_path, current);
                 let _ = std::fs::remove_file(&self.win_path);
+                LIFT_GUARD_ARMED.store(
+                    lift_guard_applies(
+                        self.arbitrated,
+                        self.fs_freeze(),
+                        self.config.ha.freeze_lift_deadline,
+                        crate::xapi::local_ha_armed(),
+                    ),
+                    Ordering::Relaxed,
+                );
                 self.resolve_as_loser(&marker, true, crate::loser_boundary::ForkEvidence::Yielded)
                     .await;
                 return;
@@ -32730,6 +32965,19 @@ impl StateMachine {
             self.sb_refused_first = Some(now);
         }
         self.sb_refused_last = Some(now);
+        if !self.yield_latched()
+            && self
+                .log_pace
+                .due("mutual_yield_hold_not_latched", Duration::from_secs(60))
+        {
+            info!(
+                heal_event = "mutual_yield_hold",
+                why = "this host is not latched as a yielded loser",
+                "both nodes hold as the loser; this host does not evaluate the automatic exit: \
+                   it has no yield latch on its copy (it was reset between its lift and its \
+                   relatch, or it did not yield), so it never takes the win this way"
+            );
+        }
         // From the first refusal, `twinstor status` shows the wedge and its
         // way out (XAPI may be down and the alert undelivered), and the heal
         // stage stays on it.
@@ -32752,7 +33000,7 @@ impl StateMachine {
         if !self.sb_wedged() {
             return;
         }
-        if xapi::send_split_brain_alert(&body).await {
+        if xapi::send_split_brain_alert_keyed(SB_WEDGE_ALERT_KEY, &body).await {
             self.sb_wedge_alert_at = Some(std::time::Instant::now());
         }
     }
@@ -32778,11 +33026,25 @@ impl StateMachine {
             Ok(crate::drbd::LineageRead { pair: Some(h), .. }) => Some(h),
             _ => None,
         };
+        // This host's own half of the proof: it stood aside at the fork, its
+        // lift was guarded, and its latch followed the lift (the quiet check
+        // ran). A host reset between its lift and its relatch has no latch on
+        // its copy and cannot say that nothing written since was acknowledged.
+        let latch = read_fork_record(&self.latch_path).flatten();
         let frozen_at = match (hs.as_ref(), self.yielded_behind_gen) {
             (Some(h), Some(g)) if self.yielded_behind && self.yielded_behind_lift => {
-                stood_aside_at_fork(h, g).then_some(g)
+                (stood_aside_at_fork(h, g) && latch.is_some_and(|l| same_gen(l, h.local.current)))
+                    .then_some(g)
             }
             _ => None,
+        };
+        // Whether the automatic exit covers this wedge: the full proof, the
+        // peer's half included.
+        let exit = match self.query_peer_claim().await {
+            crate::peer_signal::PeerClaim::Claim(crate::peer_signal::ForkClaim::Yielded(g)) => {
+                self.wedge_exit_check(g).await
+            }
+            _ => Err("the peer serves no yield claim bound to its copy"),
         };
         let keep = hs
             .as_ref()
@@ -32796,6 +33058,7 @@ impl StateMachine {
             disk: &disk,
             yielded,
             frozen_at,
+            exit,
             keep,
             crashed,
             res: &res,
@@ -32844,7 +33107,12 @@ impl StateMachine {
     /// latched verdict, a pending refused-round flip, and a parked discard
     /// offer. Called at every point that ends a split-brain episode.
     fn clear_yield_state(&mut self) {
+        LIFT_GUARD_ARMED.store(false, Ordering::Relaxed);
         let _ = std::fs::remove_file(sb_wedge_advice_path());
+        // A wedge alert still held while XAPI was down describes a state that
+        // is over: never deliver it late.
+        let _ = xapi::drop_held_alert("twinstor_split_brain", SB_WEDGE_ALERT_KEY);
+        let _ = xapi::drop_held_alert("twinstor_degraded", INIT_HOLD_ALERT_KEY);
         let _ = std::fs::remove_file(&self.yield_path);
         let _ = std::fs::remove_file(&self.latch_path);
         let _ = std::fs::remove_file(relatch_pending_path(&self.latch_path));
@@ -35783,6 +36051,16 @@ impl StateMachine {
     /// ordinary `Some(false)` resolution, the Init-side heal, and the
     /// auto-heal.
     async fn discard_and_resync(&mut self, marker: &str, restart_target: bool) {
+        // The teardown below resumes this copy's I/O too (before the LIO
+        // teardown, which would block on frozen I/O): past the lift deadline
+        // nothing here runs, and the copy stays frozen until pool HA resets
+        // the host or the next pass finds the deadline gone.
+        if let Some(why) = lift_deadline_refusal().await {
+            info!(heal_event = "lift_deadline_hold", step = "teardown", reason = %why,
+                  "split-brain loser: not starting the teardown, whose resume would move this \
+                   copy just before pool HA resets this host");
+            return;
+        }
         // --discard-my-data requires Secondary, which requires the device to be
         // closed, so stop iSCSI first. VMs (if any) lose storage and XHA
         // restarts them on the winner: a clean crash, not a live rollback.
@@ -36338,12 +36616,14 @@ impl StateMachine {
     ///
     /// - By lineage (this copy contains the peer's), the peer's claim is read
     ///   again right before the commit, which publishes `W` at once.
-    /// - The keeper's fallback is two-phase: it first announces its intent
-    ///   (no claim served, so a non-keeper reading it never commits), waits
+    /// - Otherwise only when both copies hold every acknowledged write
+    ///   (`wedge_exit_proof`), on the copy the wedge rule names
+    ///   (`wedge_copy_to_keep`), and two-phase: it first announces its intent
+    ///   (no claim served, so the other node never commits), waits
     ///   `MUTUAL_INTENT_WAIT`, and commits only if the peer still claims it
     ///   yielded for the same generation; a peer that committed meanwhile
-    ///   claims `W`, and the intent is withdrawn. Never when the peer froze
-    ///   with guests this episode (its copy may hold writes this one lacks).
+    ///   claims `W`, and the intent is withdrawn. The proof, not the disk
+    ///   state, decides: after pool HA resets both copies are Consistent.
     ///
     /// `true` when it flipped.
     async fn mutual_yield_take_win(&mut self, restart_target: bool, held: Duration) -> bool {
@@ -36379,6 +36659,16 @@ impl StateMachine {
         let claim = self.query_peer_claim().await;
         let PeerClaim::Claim(ForkClaim::Yielded(peer_gen)) = claim else {
             self.withdraw_take_intent("the peer no longer claims it yielded");
+            if self
+                .log_pace
+                .due("mutual_yield_hold_no_claim", Duration::from_secs(60))
+            {
+                info!(heal_event = "mutual_yield_hold", peer_claim = ?claim,
+                      why = "the peer serves no yield claim bound to its copy",
+                      "both nodes hold as the loser; not taking the win: the peer does not attest \
+                       that it stood aside (it was reset before its latch followed its copy, it \
+                       froze with guests, or its claim cannot be read)");
+            }
             return false;
         };
         let Some(local) = crate::drbd::local_gi_uuids(&self.config.storage.drbd_resource).await
@@ -36398,29 +36688,28 @@ impl StateMachine {
                    peer's, so this node takes the win and serves as the single sync source");
             return self.mutual_yield_commit(peer_gen, restart_target).await;
         }
-        let peer_had_guests = std::path::Path::new(&self.peer_guests_path).exists();
-        // Only in freeze mode, where a node frozen with guests serves `G`
-        // before it can step down (so the record above is reliable); elsewhere
-        // a latched yield may have had guests that took writes.
-        let fallback = local_ud
-            && self.fs_freeze()
-            && !peer_had_guests
-            && mutual_yield_takes_win(
-                local,
-                peer_gen,
-                is_keeper,
-                held >= MUTUAL_YIELD_KEEPER_FALLBACK,
-            );
+        // The proof replaces the record of the peer's `G` claim as the guard:
+        // that record is written only when the beacon reads the claim, which
+        // a whole-network outage prevents, so it was absent exactly when both
+        // nodes froze with guests.
+        let proof = self.wedge_exit_check(peer_gen).await;
+        let fallback = held >= MUTUAL_YIELD_KEEPER_FALLBACK && proof == Ok(true);
         if !fallback {
             self.withdraw_take_intent("the keeper fallback no longer applies");
             if self.loser_holding_ticks.is_multiple_of(60) {
+                let why = match proof {
+                    Ok(true) => "held for less than 90 s",
+                    Ok(false) => "the other copy is the one to keep",
+                    Err(why) => why,
+                };
                 info!(heal_event = "mutual_yield_hold",
                       peer_yielded_gen = %format!("{peer_gen:016X}"),
                       local_current = %format!("{:016X}", local[0]),
-                      local_uptodate = local_ud, is_keeper, peer_had_guests,
+                      local_uptodate = local_ud, is_keeper, why,
                       "both nodes yielded; not taking the win (the peer takes it if this copy \
-                       is behind it; otherwise the keeper takes it after a 90 s hold, unless \
-                       the peer froze with guests, which needs an operator)");
+                       is behind it; otherwise the copy the wedge rule names takes it after a \
+                       90 s hold when both copies hold every acknowledged write, else an \
+                       operator decides)");
             }
             return false;
         }
@@ -36467,6 +36756,42 @@ impl StateMachine {
                 self.mutual_yield_commit(peer_gen, restart_target).await
             }
         }
+    }
+
+    /// The facts `wedge_exit_proof` decides on, read now. `Ok(true)`: both
+    /// copies hold every acknowledged write and this copy is the one to keep;
+    /// `Ok(false)`: the same, but the peer's copy is the one to keep;
+    /// `Err(why)`: the proof does not hold.
+    async fn wedge_exit_check(&self, peer_gen: u64) -> Result<bool, &'static str> {
+        let Ok(crate::drbd::LineageRead { pair: Some(hs), .. }) = self.drbd.handshake_read().await
+        else {
+            return Err("no handshake with the peer to read");
+        };
+        let status = self.drbd.status().await.ok();
+        let facts = WedgeExitFacts {
+            arbitrated: self.arbitrated,
+            local_freeze: self.fs_freeze(),
+            peer_freeze: std::path::Path::new(&self.peer_fs_freeze_path).exists(),
+            memory: self
+                .yielded_behind
+                .then_some(self.yielded_behind_gen)
+                .flatten()
+                .map(|g| (g, self.yielded_behind_lift)),
+            live_current: self.drbd.local_current_uuid().await,
+            local_latch: read_fork_record(&self.latch_path).flatten(),
+            peer_yielded: Some(peer_gen),
+            local_disk: status.as_ref().map(|s| s.disk),
+            local_secondary: status.as_ref().is_some_and(|s| s.role == Role::Secondary),
+            refusing: self.sb_refusing(),
+            win_record: std::path::Path::new(&self.win_path).exists(),
+            give_way_taken: std::path::Path::new(&give_way_taken_path(&self.give_way_path))
+                .exists(),
+            operator_discard: std::path::Path::new(&operator_discard_marker()).exists(),
+            dom0_job_on_kept_copy: std::fs::read_to_string(&self.boundary_path)
+                .is_ok_and(|t| t.lines().any(|l| l.starts_with("onwinner="))),
+        };
+        wedge_exit_proof(&facts, &hs)?;
+        Ok(wedge_copy_to_keep(&hs, self.config.node.name < self.config.node.peer).0)
     }
 
     fn withdraw_take_intent(&mut self, why: &str) {
@@ -47954,14 +48279,45 @@ poll_interval_ms = 10
             frozen_at: Some(0x7E68F73FA8B8812A),
             keep: Some(wedge_copy_to_keep(&rig_wedge(true), true)),
             crashed: Some(wedge_crashed_text(&rig_wedge(true), "demo-1", "demo-2")),
+            exit: Ok(false),
             res: "twinstor-data",
         });
         assert!(frozen.contains("it yielded in this episode"), "{frozen}");
         assert!(frozen.contains("stood aside at generation 7E68F73FA8B8812A"));
         assert!(frozen.contains("both copies hold every acknowledged write"));
-        assert!(frozen.contains(
-            "keep the copy on demo-2 (it did not go down as a crashed Primary, the other copy did)"
-        ));
+        assert!(
+            frozen.contains("TwinStor keeps the copy on demo-2 ("),
+            "{frozen}"
+        );
+        assert!(
+            frozen.contains("by itself within about three minutes"),
+            "{frozen}"
+        );
+        assert!(!frozen.contains("steps below are needed"), "{frozen}");
+        // The same node when the peer serves no claim (the shape where the
+        // other host was reset before its relatch): no promise, the steps.
+        let uncovered = sb_wedge_alert_text(&WedgeFacts {
+            node: "demo-1",
+            peer: "demo-2",
+            disk: "Consistent",
+            yielded: true,
+            frozen_at: Some(0x7E68F73FA8B8812A),
+            keep: Some(wedge_copy_to_keep(&rig_wedge(true), true)),
+            crashed: None,
+            exit: Err("the peer serves no yield claim bound to its copy"),
+            res: "twinstor-data",
+        });
+        assert!(!uncovered.contains("by itself within"), "{uncovered}");
+        assert!(
+            uncovered.contains(
+                "TwinStor does not keep a copy by itself here (the peer serves no yield claim"
+            ),
+            "{uncovered}"
+        );
+        assert!(uncovered.contains("steps below are needed"), "{uncovered}");
+        assert!(
+            frozen.contains("demo-2 (it did not go down as a crashed Primary, the other copy did)")
+        );
         assert!(frozen.contains("The copy on demo-1 carries DRBD's crashed-primary flag"));
         assert!(
             !frozen.contains("never one whose disk is not UpToDate"),
@@ -47977,9 +48333,12 @@ poll_interval_ms = 10
             frozen_at: None,
             keep: None,
             crashed: None,
+            exit: Err("the peer serves no yield claim bound to its copy"),
             res: "twinstor-data",
         });
         assert!(other.contains("it did not yield"));
+        assert!(other.contains("steps below are needed"));
+        assert!(!other.contains("by itself within"));
         assert!(other.contains("may lose writes made on it during the split"));
         assert!(!other.contains("either may be kept"));
         assert!(!other.contains("normally the one that did not yield"));
@@ -47992,9 +48351,11 @@ poll_interval_ms = 10
             frozen_at: None,
             keep: Some(wedge_copy_to_keep(&rig_wedge(false), false)),
             crashed: Some(wedge_crashed_text(&rig_wedge(false), "demo-2", "demo-1")),
+            exit: Err("the peer serves no yield claim bound to its copy"),
             res: "twinstor-data",
         });
         assert!(unproven.contains("may lose writes"), "{unproven}");
+        assert!(unproven.contains("steps below are needed"), "{unproven}");
         assert!(unproven.contains("keep the copy on demo-2"), "{unproven}");
         assert!(unproven.contains("The copy on demo-1 carries DRBD's crashed-primary flag"));
     }
@@ -48018,6 +48379,386 @@ poll_interval_ms = 10
         assert_eq!(parse_wedge_advice("wedge\nx\n", 601), Option::None);
         assert_eq!(parse_wedge_advice("refused\n", 30), Option::None);
         assert_eq!(parse_wedge_advice("", 0), Option::None);
+    }
+
+    /// The fate-shared whole-network outage wedge of the lab rig: both hosts
+    /// stood aside at 19946A9C, both lifted after stopping their guests, both
+    /// were reset and came back Consistent with no crashed-primary flag.
+    fn outage_wedge(from_demo1: bool) -> crate::drbd::HandshakeGen {
+        let demo1 = crate::drbd::GenId {
+            current: 0x0D165DF41360347A,
+            bitmap: 0x19946A9C4D97D9D9,
+            history: [0x7E68F73FA8B8812A, 0x903BBDEB3F926ED0],
+            bits: 31,
+            flags: 0x20,
+        };
+        let demo2 = crate::drbd::GenId {
+            current: 0x688F0EA8CAFAA73C,
+            bitmap: 0x19946A9C4D97D9D8,
+            history: [0x9072249476663934, 0x08756D6151A895E6],
+            bits: 161,
+            flags: 0x20,
+        };
+        let (local, peer) = if from_demo1 {
+            (demo1, demo2)
+        } else {
+            (demo2, demo1)
+        };
+        crate::drbd::HandshakeGen { local, peer }
+    }
+
+    /// The facts each host held in that wedge.
+    fn outage_facts(h: &crate::drbd::HandshakeGen) -> WedgeExitFacts {
+        WedgeExitFacts {
+            arbitrated: false,
+            local_freeze: true,
+            peer_freeze: true,
+            memory: Some((0x19946A9C4D97D9D8, true)),
+            live_current: Some(h.local.current),
+            local_latch: Some(h.local.current),
+            peer_yielded: Some(h.peer.current),
+            local_disk: Some(DiskState::Consistent),
+            local_secondary: true,
+            refusing: true,
+            win_record: false,
+            give_way_taken: false,
+            operator_discard: false,
+            dom0_job_on_kept_copy: false,
+        }
+    }
+
+    #[test]
+    fn the_outage_wedge_is_proven_on_both_hosts_and_both_keep_the_same_copy() {
+        for from_demo1 in [true, false] {
+            let h = outage_wedge(from_demo1);
+            assert_eq!(wedge_exit_proof(&outage_facts(&h), &h), Ok(()));
+            // demo-1 holds 31 blocks, demo-2 161: demo-1 is kept, from both
+            // sides, whatever the keeper by name says.
+            assert_eq!(wedge_copy_to_keep(&h, !from_demo1).0, from_demo1);
+            assert_eq!(wedge_copy_to_keep(&h, from_demo1).0, from_demo1);
+        }
+        // An UpToDate copy (the shape without resets) is proven the same way.
+        let h = outage_wedge(true);
+        let mut f = outage_facts(&h);
+        f.local_disk = Some(DiskState::UpToDate);
+        assert_eq!(wedge_exit_proof(&f, &h), Ok(()));
+    }
+
+    /// Every way the claim "both copies hold every acknowledged write" can be
+    /// false refuses the automatic exit; the wedge then waits for an operator.
+    #[test]
+    fn the_wedge_exit_refuses_whatever_the_proof_does_not_cover() {
+        let h = outage_wedge(true);
+        let refused = |f: WedgeExitFacts, h: &crate::drbd::HandshakeGen| {
+            wedge_exit_proof(&f, h).expect_err("must refuse")
+        };
+        let base = || outage_facts(&outage_wedge(true));
+        // Arbitrated mode: never decided here.
+        assert!(
+            refused(
+                WedgeExitFacts {
+                    arbitrated: true,
+                    ..base()
+                },
+                &h
+            )
+            .contains("arbitrated")
+        );
+        // Freeze mode off on either host: writes may have been acknowledged
+        // while the handler ran.
+        assert!(
+            refused(
+                WedgeExitFacts {
+                    local_freeze: false,
+                    ..base()
+                },
+                &h
+            )
+            .contains("freeze")
+        );
+        assert!(
+            refused(
+                WedgeExitFacts {
+                    peer_freeze: false,
+                    ..base()
+                },
+                &h
+            )
+            .contains("freeze")
+        );
+        // No record of standing aside, or a resume that was not the guarded
+        // lift, or a record of another fork.
+        assert!(
+            refused(
+                WedgeExitFacts {
+                    memory: None,
+                    ..base()
+                },
+                &h
+            )
+            .contains("guarded")
+        );
+        assert!(
+            refused(
+                WedgeExitFacts {
+                    memory: Some((0x19946A9C4D97D9D8, false)),
+                    ..base()
+                },
+                &h
+            )
+            .contains("guarded")
+        );
+        assert!(
+            refused(
+                WedgeExitFacts {
+                    memory: Some((0x7E68F73FA8B8812A, true)),
+                    ..base()
+                },
+                &h
+            )
+            .contains("did not fork")
+        );
+        // Generations that disagree with the shape: the peer forked from
+        // elsewhere, a copy never moved past the fork (the lineage decides),
+        // or the handshake is not this copy as it is now.
+        let mut other_fork = outage_wedge(true);
+        other_fork.peer.bitmap = 0x7E68F73FA8B8812A;
+        assert!(refused(base(), &other_fork).contains("did not fork"));
+        let mut not_moved = outage_wedge(true);
+        not_moved.peer.current = 0x19946A9C4D97D9D8;
+        assert!(
+            refused(
+                WedgeExitFacts {
+                    peer_yielded: Some(0x19946A9C4D97D9D8),
+                    ..base()
+                },
+                &not_moved
+            )
+            .contains("did not move")
+        );
+        assert!(
+            refused(
+                WedgeExitFacts {
+                    live_current: Some(0x1111111111111110),
+                    ..base()
+                },
+                &h
+            )
+            .contains("as it is now")
+        );
+        assert!(
+            refused(
+                WedgeExitFacts {
+                    live_current: None,
+                    ..base()
+                },
+                &h
+            )
+            .contains("as it is now")
+        );
+        // Only one side latched: this host's latch gone or bound elsewhere,
+        // or the peer serving no yield bound to its copy (a peer frozen with
+        // guests serves `G`, a peer that served erased its latch).
+        assert!(
+            refused(
+                WedgeExitFacts {
+                    local_latch: None,
+                    ..base()
+                },
+                &h
+            )
+            .contains("latch")
+        );
+        assert!(
+            refused(
+                WedgeExitFacts {
+                    local_latch: Some(0x19946A9C4D97D9D8),
+                    ..base()
+                },
+                &h
+            )
+            .contains("latch")
+        );
+        assert!(
+            refused(
+                WedgeExitFacts {
+                    peer_yielded: None,
+                    ..base()
+                },
+                &h
+            )
+            .contains("peer")
+        );
+        assert!(
+            refused(
+                WedgeExitFacts {
+                    peer_yielded: Some(0x19946A9C4D97D9D8),
+                    ..base()
+                },
+                &h
+            )
+            .contains("peer")
+        );
+        // A copy that is neither Consistent nor UpToDate, or a Primary.
+        for disk in [
+            DiskState::Inconsistent,
+            DiskState::Outdated,
+            DiskState::Diskless,
+            DiskState::Unknown,
+        ] {
+            assert!(
+                refused(
+                    WedgeExitFacts {
+                        local_disk: Some(disk),
+                        ..base()
+                    },
+                    &h
+                )
+                .contains("neither Consistent nor UpToDate")
+            );
+        }
+        assert!(
+            refused(
+                WedgeExitFacts {
+                    local_disk: None,
+                    ..base()
+                },
+                &h
+            )
+            .contains("neither")
+        );
+        assert!(
+            refused(
+                WedgeExitFacts {
+                    local_secondary: false,
+                    ..base()
+                },
+                &h
+            )
+            .contains("Secondary")
+        );
+        // The peer has not offered a discard (it may be about to serve).
+        assert!(
+            refused(
+                WedgeExitFacts {
+                    refusing: false,
+                    ..base()
+                },
+                &h
+            )
+            .contains("refused")
+        );
+        // A record of another outcome.
+        assert!(
+            refused(
+                WedgeExitFacts {
+                    win_record: true,
+                    ..base()
+                },
+                &h
+            )
+            .contains("another way")
+        );
+        assert!(
+            refused(
+                WedgeExitFacts {
+                    give_way_taken: true,
+                    ..base()
+                },
+                &h
+            )
+            .contains("another way")
+        );
+        assert!(
+            refused(
+                WedgeExitFacts {
+                    operator_discard: true,
+                    ..base()
+                },
+                &h
+            )
+            .contains("another way")
+        );
+        assert!(
+            refused(
+                WedgeExitFacts {
+                    dom0_job_on_kept_copy: true,
+                    ..base()
+                },
+                &h
+            )
+            .contains("dom0")
+        );
+    }
+
+    /// The crashed-Primary wedge (a host reset between its lift and its
+    /// re-latch): that host lost its latch, so neither side proves the exit
+    /// and the operator recipe stays.
+    #[test]
+    fn the_wedge_with_a_lost_latch_is_left_to_the_operator() {
+        // demo-2's view: its own records are complete, but demo-1 serves no
+        // yield claim after its reset.
+        let h = rig_wedge(false);
+        let f = WedgeExitFacts {
+            memory: Some((0x7E68F73FA8B8812A, true)),
+            live_current: Some(h.local.current),
+            local_latch: Some(h.local.current),
+            peer_yielded: None,
+            ..outage_facts(&h)
+        };
+        assert!(wedge_exit_proof(&f, &h).unwrap_err().contains("peer"));
+        // demo-1's view: its latch was cleared as stale.
+        let h = rig_wedge(true);
+        let f = WedgeExitFacts {
+            memory: Some((0x7E68F73FA8B8812A, true)),
+            live_current: Some(h.local.current),
+            local_latch: None,
+            peer_yielded: Some(h.peer.current),
+            ..outage_facts(&h)
+        };
+        assert!(wedge_exit_proof(&f, &h).unwrap_err().contains("latch"));
+    }
+
+    /// The lift deadline at the 120 s HA timeout the lab rig runs: pool HA's
+    /// heartbeat fault handler comes at 120 s without the peer, so a resume
+    /// is refused from 105 s on, and never on a heartbeat still arriving.
+    #[test]
+    fn the_lift_deadline_follows_the_heartbeat_age() {
+        assert!(!lift_deadline_passed(0, 120_000));
+        assert!(!lift_deadline_passed(104_999, 120_000));
+        assert!(lift_deadline_passed(105_000, 120_000));
+        assert!(lift_deadline_passed(130_000, 120_000));
+        // Heavy packet loss that still lets heartbeats through.
+        assert!(!lift_deadline_passed(2_500, 120_000));
+        // A daemon that never heard the peer, or an unknown or tiny
+        // timeout, says nothing about when the reset comes.
+        assert!(!lift_deadline_passed(-1, 120_000));
+        assert!(!lift_deadline_passed(200_000, 0));
+        assert!(!lift_deadline_passed(200_000, 15_000));
+        // Other timeouts scale.
+        assert!(lift_deadline_passed(45_000, 60_000));
+        assert!(!lift_deadline_passed(44_999, 60_000));
+    }
+
+    /// The guard applies only to an armed host in fate-shared freeze mode
+    /// with the setting on: an unarmed host is never reset by pool HA, and
+    /// arbitrated mode keeps its own lift rules.
+    #[test]
+    fn the_lift_guard_applies_only_where_pool_ha_resets_a_frozen_host() {
+        assert!(lift_guard_applies(false, true, true, Some(true)));
+        assert!(!lift_guard_applies(true, true, true, Some(true)));
+        assert!(!lift_guard_applies(false, false, true, Some(true)));
+        assert!(!lift_guard_applies(false, true, false, Some(true)));
+        assert!(!lift_guard_applies(false, true, true, Some(false)));
+        assert!(!lift_guard_applies(false, true, true, Option::None));
+    }
+
+    /// Unarmed, the refusal answers nothing without reading the daemon, so
+    /// every path where the guard does not apply behaves as before.
+    #[tokio::test]
+    async fn an_unarmed_lift_guard_never_refuses() {
+        LIFT_GUARD_ARMED.store(false, Ordering::Relaxed);
+        assert_eq!(lift_deadline_refusal().await, Option::None);
     }
 
     #[test]

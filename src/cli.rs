@@ -299,8 +299,13 @@ enum Command {
     ///
     /// Prefer the switch both hosts are plugged into, and give two
     /// addresses if you can. If every address and the gateway stop
-    /// answering, both hosts act as in a switch outage: pool HA is paused
-    /// until one answers again.
+    /// answering on both hosts, they read a switch outage. In arbitrated
+    /// mode pool HA is paused only once its own daemons stop hearing each
+    /// other too; while they still do (the switch is up), it stays armed.
+    /// While the client network does not answer after it answered (an
+    /// outage, or a whole-switch hold in progress), the list is not changed
+    /// without --force: a new list would make this host drop out of the
+    /// hold.
     ///
     /// A client probe must be a physical device outside the pool: not a
     /// host, not a host's management card (iDRAC, iLO, IPMI), not a VM
@@ -2679,7 +2684,7 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
         match wedge_advice(conn_connected) {
             Some(crate::state_machine::WedgeAdvice::Wedge(_)) => println!(
                 "{cont}{}",
-                st.bold("TwinStor does not resolve this by itself: see split-brain wedge below")
+                st.bold("both nodes hold as the loser: see split-brain wedge below")
             ),
             None => println!(
                 "{cont}{}",

@@ -676,8 +676,17 @@ pub fn temp_path() -> String {
 
 /// What to tell the operator after a change on this host: when it takes
 /// effect, and that the other host needs the same.
-pub fn after_change_note(arbitrated: bool, peer: &str, daemon_running: bool) -> String {
-    let both = if arbitrated {
+pub fn after_change_note(
+    arbitrated: bool,
+    peer: &str,
+    daemon_running: bool,
+    peer_holds_same: bool,
+) -> String {
+    let both = if peer_holds_same {
+        format!(
+            "{peer} already holds the same list: both hosts read the client network the same way."
+        )
+    } else if arbitrated {
         format!(
             "Run the same command on {peer}. Until both hosts hold the same list, neither acts \
              on the other's reading: no hold through a switch outage, and a pool member that \
@@ -692,7 +701,8 @@ pub fn after_change_note(arbitrated: bool, peer: &str, daemon_running: bool) -> 
         )
     };
     let when = if daemon_running {
-        "The daemon uses it within seconds. No restart is needed."
+        "The daemon uses it within seconds. No restart is needed. `twinstor status` shows \
+         it after the daemon's next pings, within about a minute."
     } else {
         "The daemon is not running on this host: it reads the list when it starts."
     };
@@ -710,8 +720,9 @@ pub const PROBE_REQUIREMENT: &str = "It must be a physical device outside the po
 pub fn probe_advice(arbitrated: bool) -> &'static str {
     if arbitrated {
         "Prefer the switch both hosts are plugged into, and give two addresses if you can. If \
-         every address and the gateway stop answering, both hosts act as in a switch outage: \
-         pool HA is paused until one answers again."
+         every address and the gateway stop answering on both hosts, they read a switch \
+         outage: pool HA is paused once its own daemons stop hearing each other too, and stays \
+         armed while they still do."
     } else {
         "Prefer the switch both hosts are plugged into, and give two addresses if you can. If \
          every address and the gateway stop answering, a host that comes back disabled after a \
@@ -723,8 +734,9 @@ pub fn probe_advice(arbitrated: bool) -> &'static str {
 /// that one device is all the hosts read the client network from.
 pub fn single_probe_cost(arbitrated: bool) -> &'static str {
     if arbitrated {
-        "With one address only, if that device is off, both hosts read a switch outage and \
-         suspend pool HA until it is back. Give two addresses if you can."
+        "With one address only, if that device is off, both hosts read a switch outage until it \
+         is back, and pool HA is paused if a real switch outage follows (its daemons stop \
+         hearing each other). Give two addresses if you can."
     } else {
         "With one address only, if that device is off, a host that comes back disabled after a \
          failure is not enabled again until it is back. Give two addresses if you can."
@@ -891,7 +903,11 @@ pub async fn run(action: Action, peer: &str) -> anyhow::Result<()> {
             if addresses.len() == 1 {
                 println!("{}", single_probe_cost(arbitrated));
             }
-            println!("{}", after_change_note(arbitrated, peer, daemon_running));
+            let same = arbitrated && matches!(peer_agreement().await, Some(Agreement::Same));
+            println!(
+                "{}",
+                after_change_note(arbitrated, peer, daemon_running, same)
+            );
         }
         Action::Clear { force } => {
             if local().is_empty() {
@@ -924,7 +940,11 @@ pub async fn run(action: Action, peer: &str) -> anyhow::Result<()> {
                     crate::setup::GATEWAY_SILENT_REMEDY
                 );
             }
-            println!("{}", after_change_note(arbitrated, peer, daemon_running));
+            let same = arbitrated && matches!(peer_agreement().await, Some(Agreement::Same));
+            println!(
+                "{}",
+                after_change_note(arbitrated, peer, daemon_running, same)
+            );
         }
     }
     Ok(())
@@ -1387,7 +1407,7 @@ mod tests {
         // Without a direct link the comparison is not made, and says so.
         let (warn, text) = agreement_text(None, &a, "node-b");
         assert!(!warn && text.contains("not compared"), "{text}");
-        let note = after_change_note(true, "node-b", true);
+        let note = after_change_note(true, "node-b", true, false);
         assert!(
             note.contains("Until both hosts hold the same list"),
             "{note}"
@@ -1396,21 +1416,29 @@ mod tests {
             note.starts_with("The daemon uses it within seconds."),
             "{note}"
         );
-        assert!(!after_change_note(false, "node-b", true).contains("switch outage"));
+        assert!(note.contains("within about a minute"), "{note}");
+        // The second host's run, once both hold the same list, asks nothing.
+        let same = after_change_note(true, "node-b", true, true);
+        assert!(
+            same.contains("node-b already holds the same list"),
+            "{same}"
+        );
+        assert!(!same.contains("Run the same command"), "{same}");
+        assert!(!after_change_note(false, "node-b", true, false).contains("switch outage"));
         // Nothing is promised of a daemon that is not running.
-        let stopped = after_change_note(true, "node-b", false);
+        let stopped = after_change_note(true, "node-b", false, false);
         assert!(
             stopped.starts_with("The daemon is not running on this host"),
             "{stopped}"
         );
         // One address is a single point of failure, and says so.
-        assert!(single_probe_cost(true).contains("suspend pool HA"));
+        assert!(single_probe_cost(true).contains("read a switch outage"));
         assert!(!single_probe_cost(false).contains("pool HA"));
         for arbitrated in [true, false] {
             assert!(single_probe_cost(arbitrated).contains("two addresses"));
             assert!(probe_advice(arbitrated).contains("the switch both hosts are plugged into"));
         }
-        assert!(probe_advice(true).contains("pool HA is paused until one answers again"));
+        assert!(probe_advice(true).contains("stays armed while they still do"));
         // What a probe must be is said in full wherever one is asked for.
         for part in [
             "physical device outside the pool",

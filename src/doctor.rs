@@ -58,6 +58,7 @@ struct Diagnosis {
     client_net: ClientNet,
     reboot_guard: crate::reboot_drain::GuardState, // reboot-safety guard arming
     reboot_guard_unit_ok: Option<bool>, // installed unit is the correct one (None = unit file absent)
+    lift_deadline_off: bool,            // ha.freeze_lift_deadline turned off in the config
     arbitrated: bool,
     ha_timeout: Option<u32>, // pool ha-config:timeout, else the effective xhad.conf value
     // pool ha-reboot-vm-on-internal-shutdown and twinstor's record (None = unreadable / no such field)
@@ -190,6 +191,7 @@ async fn diagnose(config: &Config) -> Diagnosis {
         client_net,
         reboot_guard,
         reboot_guard_unit_ok,
+        lift_deadline_off: !config.ha.freeze_lift_deadline,
         arbitrated,
         ha_timeout,
         internal_shutdown,
@@ -417,6 +419,19 @@ fn ha_timeout_line(t: Option<u32>, recommended: u32, sr: Option<&str>) -> String
     }
 }
 
+/// The doctor line for `ha.freeze_lift_deadline`, shown only when it is off
+/// (the default is on, and a line for a default would be noise).
+fn lift_deadline_line(off: bool) -> Option<String> {
+    off.then(|| {
+        format!(
+            "freeze lift deadline: {WARN} off (ha.freeze_lift_deadline = false). In fate-shared \
+             mode, a host whose freeze budget ran out may resume its copy a few seconds before \
+             pool HA resets it, which can leave both hosts waiting for an operator after a \
+             whole-network outage. Remove the setting to turn it back on."
+        )
+    })
+}
+
 // Plain, portable status glyphs (doctor output must read on a wedged dom0).
 const OK: &str = "[ ok ]";
 const BAD: &str = "[FAIL]";
@@ -510,6 +525,10 @@ fn print_report(d: &Diagnosis) {
                 "reboot guard: not armed; arm it with: systemctl enable --now twinstor-reboot-drain.service\n"
             ),
         },
+    }
+
+    if let Some(line) = lift_deadline_line(d.lift_deadline_off) {
+        println!("{line}\n");
     }
 
     if let Some(line) = &d.network_line {
@@ -877,6 +896,13 @@ mod tests {
     }
 
     #[test]
+    fn the_lift_deadline_is_listed_only_when_off() {
+        assert_eq!(lift_deadline_line(false), None);
+        let off = lift_deadline_line(true).unwrap();
+        assert!(off.contains("ha.freeze_lift_deadline = false"), "{off}");
+    }
+
+    #[test]
     fn ha_peers_advice_names_the_remedy() {
         assert!(ha_peers_advice(Some(true), None).contains("names the peer"));
         let missing = ha_peers_advice(Some(false), Some("sr-1"));
@@ -1127,6 +1153,7 @@ mod tests {
             client_net: ClientNet::default(),
             reboot_guard: crate::reboot_drain::GuardState::Armed,
             reboot_guard_unit_ok: Some(true),
+            lift_deadline_off: false,
             arbitrated: false,
             ha_timeout: Some(120),
             internal_shutdown: None,
@@ -1184,6 +1211,7 @@ mod tests {
             client_net: b.client_net.clone(),
             reboot_guard: b.reboot_guard,
             reboot_guard_unit_ok: b.reboot_guard_unit_ok,
+            lift_deadline_off: b.lift_deadline_off,
             arbitrated: b.arbitrated,
             ha_timeout: b.ha_timeout,
             internal_shutdown: b.internal_shutdown,

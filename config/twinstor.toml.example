@@ -80,6 +80,13 @@ initiator_iqns = ["iqn.1993-08.org.debian:01:node-a", "iqn.1993-08.org.debian:01
 # stops that member's VMs early. Leave it off unless told otherwise.
 # self_standdown_isolated_member = false
 
+# Fate-shared mode: a host whose freeze budget ran out does not resume its
+# copy's I/O when pool HA is about to reset it (its HA daemon has not heard
+# the other host for nearly the HA timeout). It stays frozen, is reset, and
+# resyncs from the other host. A resume a few seconds before that reset can
+# leave both hosts waiting for an operator. Leave it on unless told otherwise.
+# freeze_lift_deadline = true
+
 # Once after the pool master boots, start the VMs marked auto_poweron that
 # XCP-ng's own autostart left halted. XCP-ng tries them once per host boot,
 # before the pool is whole, and HA refuses those starts while it cannot keep

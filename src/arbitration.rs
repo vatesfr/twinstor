@@ -214,6 +214,10 @@ pub struct ViewInputs {
     pub peer_disarmed: bool,
     /// A whole-switch hold stands on this host.
     pub whole_switch_hold: bool,
+    /// Something on the client network answered this host since boot (or
+    /// since the daemon started watching): without that, a silent gateway is
+    /// a configuration fault the status reports itself, not an outage.
+    pub clients_answered_since_boot: bool,
     /// This host's own isolated stand-down marker stands.
     pub stood_down: bool,
     /// The peer left this host's liveset while the DRBD link was Connected,
@@ -287,7 +291,7 @@ pub fn classify_partition(i: &ViewInputs) -> PartitionView {
             None => {}
         }
     }
-    if i.p && i.own_clients == Some(false) {
+    if i.p && i.own_clients == Some(false) && i.clients_answered_since_boot {
         return V::GatewayOutage;
     }
     if !i.p && !i.peer_alive {
@@ -813,6 +817,7 @@ mod tests {
             liveset_names_peer_master: false,
             pool_ha: Some(true),
             whole_switch_hold: false,
+            clients_answered_since_boot: true,
             stood_down: false,
             peer_left_on_held_link: false,
             own_xapi_armed_mismatch: false,
@@ -846,6 +851,14 @@ mod tests {
             ..base()
         };
         assert_eq!(classify_partition(&i), GatewayOutage);
+        // A gateway that has not answered since boot is not an outage: the
+        // status reports the silent gateway itself.
+        let i = ViewInputs {
+            own_clients: Some(false),
+            clients_answered_since_boot: false,
+            ..base()
+        };
+        assert_eq!(classify_partition(&i), None);
         // Parked (a failed join seen), own clients silent: this host is cut.
         let parked = ViewInputs {
             p: false,
