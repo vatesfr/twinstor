@@ -986,8 +986,19 @@ async fn run_discard_and_resync(
         crate::iscsi::logout_portal(&format!("{local_ip}:{}", config.iscsi.portal_port)).await;
     }
     let _ = drbd.resume_io().await;
+    // Behind the full cut (a loser's teardown cut its own loopback too) only
+    // the backstore is deleted (`release_device`): the full teardown's ACL
+    // deletes can wait for good on a session the cut keeps from closing, and
+    // the bound below would cut it short, leaving the TPG disabled and its
+    // ACLs half gone. Without the full cut (this command spares the
+    // loopback, as fate-shared does), it is the full teardown as before.
     let mut iscsi = crate::iscsi::IscsiController::new();
-    match tokio::time::timeout(std::time::Duration::from_secs(30), iscsi.stop()).await {
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        iscsi.release_device(config.iscsi.portal_port),
+    )
+    .await
+    {
         Ok(Ok(())) => {}
         // Same rule as the daemon: never discard while LIO may still export
         // this copy to a session that survived.

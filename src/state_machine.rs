@@ -1083,6 +1083,41 @@ fn newest_connected_lost_stamp(log: &str, resource: &str) -> Option<f64> {
         })
 }
 
+/// What `init_yield_resume_evidence` reads.
+#[derive(Debug, Clone, Copy)]
+struct InitYieldResume {
+    arbitrated: bool,
+    role: Role,
+    /// The fence-peer yield marker (tmpfs: this boot's yield).
+    yield_marker: bool,
+    /// The yield latch: `None` absent, `Some(None)` unbound.
+    latch: Option<Option<u64>>,
+    /// This copy's current generation (`None`: unreadable).
+    current: Option<u64>,
+    /// A split-brain win record (a flip to winner).
+    win_record: bool,
+    suspended_user: bool,
+    /// This host's portal fully cut (`None`: unknown or not read).
+    full_cut: Option<bool>,
+}
+
+/// Whether a host in Init is the arbitrated yielded loser whose daemon
+/// stopped before its discard, and must resume the loser path from Init:
+/// arbitrated; still Primary; this boot's yield marker; the loser verdict
+/// latched on this very copy (the latch bound to the current generation, so
+/// neither unbound, stale from an earlier fork, nor unreadable); no win
+/// record (a flip to winner); and still frozen by its own yield, or its
+/// portal confirmed fully cut. Any piece missing or unknown keeps today's
+/// path. Pure.
+fn init_yield_resume_evidence(e: &InitYieldResume) -> bool {
+    e.arbitrated
+        && e.role == Role::Primary
+        && e.yield_marker
+        && matches!((e.latch, e.current), (Some(Some(l)), Some(c)) if same_gen(l, c))
+        && !e.win_record
+        && (e.suspended_user || e.full_cut == Some(true))
+}
+
 /// Whether a yield latch bound to `before` must follow the generation to
 /// `now` (see `relatch_yield_after_lift`): only a latch still bound to the
 /// generation the boundary started from, and only when it moved.
@@ -10999,6 +11034,9 @@ pub struct StateMachine {
     // the pacing of its re-armed discard offer.
     discard_request_path: String,
     discard_request_rearm_at: Option<std::time::Instant>,
+    /// The operator discard request (its first line) whose demote outcome
+    /// was last logged, so each outcome is logged once per arming.
+    discard_demote_logged: Option<(String, bool)>,
     sb_fork_evidence: crate::loser_boundary::ForkEvidence,
     sb_fork_key: String,
     boundary_retry_at: Option<std::time::Instant>,
@@ -11890,6 +11928,9 @@ pub struct StateMachine {
     /// Test seam: whether the peer's iSCSI portal answers.
     #[cfg(test)]
     test_peer_portal: bool,
+    /// Test seam: what `own_portal_fully_cut` reads.
+    #[cfg(test)]
+    test_full_cut: Option<bool>,
     /// Arbitrated mode: since when a yielded copy behind the peer holds
     /// because the peer's portal does not answer, and whether that was
     /// alerted (`arbitrated_yield_step`).
@@ -12135,6 +12176,7 @@ impl StateMachine {
                 operator_discard_marker()
             },
             discard_request_rearm_at: None,
+            discard_demote_logged: None,
             sb_fork_evidence: crate::loser_boundary::ForkEvidence::Unknown,
             sb_fork_key: String::new(),
             boundary_retry_at: None,
@@ -12303,6 +12345,8 @@ impl StateMachine {
             test_peer_claim: crate::peer_signal::PeerClaim::Unreachable,
             #[cfg(test)]
             test_peer_portal: false,
+            #[cfg(test)]
+            test_full_cut: None,
             arb_yield_hold_since: None,
             arb_mutual_since: None,
             arb_mutual_read_at: None,
@@ -18347,7 +18391,25 @@ impl StateMachine {
                     if gate == OperatorDiscard::ReArm
                         && self.discard_request_rearm_at.is_none_or(|t| now >= t)
                     {
-                        {
+                        // `--discard-my-data` is refused on a Primary: the
+                        // command arms its request before its teardown, so a
+                        // teardown that failed (a timeout, a refused demote)
+                        // leaves this copy Primary. Demote it first; DRBD
+                        // refuses while anything still opens the device (the
+                        // LIO backstore, a dom0 reader), and then no offer is
+                        // made this round.
+                        let demoted = status.role != Role::Primary
+                            || match self.drbd.secondary().await {
+                                Ok(()) => {
+                                    self.note_operator_discard_demote(None);
+                                    true
+                                }
+                                Err(e) => {
+                                    self.note_operator_discard_demote(Some(&e.to_string()));
+                                    false
+                                }
+                            };
+                        if demoted {
                             self.offer_unknown_withdraw = (0, None, false);
                             let _ = self.drbd.connect_discard().await;
                         }
@@ -20876,7 +20938,17 @@ impl StateMachine {
         }
 
         let marker_present = std::path::Path::new(&self.marker_path).exists();
-        if status.disk == DiskState::UpToDate && !marker_present {
+        // Arbitrated: a yielded loser whose daemon stopped between its crash
+        // boundary (or the verdict) and its discard comes back Primary,
+        // StandAlone, UpToDate, with no split-brain marker. Only the Online
+        // StandAlone step (`arbitrated_yield_step`) resumes it, and readiness
+        // keeps it out of Online (its host is disabled), so it would hold for
+        // good; with its host enabled it would serve its behind copy. Resume
+        // the loser path from here instead (`init_yield_resume_evidence`).
+        let resume_loser = status.disk == DiskState::UpToDate
+            && !marker_present
+            && self.init_yield_resume(status).await;
+        if status.disk == DiskState::UpToDate && !marker_present && !resume_loser {
             // Healthy lone-survivor boot: the promote path owns it (and once
             // Online, the ordinary StandAlone machinery owns reconnects).
             self.clear_init_hold();
@@ -20892,8 +20964,7 @@ impl StateMachine {
         }
         let lineage_decided = !self.sa_reconnect_attempted
             && !self.sa_fast_resolved
-            && marker_present
-            && self.marked_split_brain_decided().await;
+            && ((marker_present && self.marked_split_brain_decided().await) || resume_loser);
         let wait = standalone_wait(
             self.sa_reconnect_attempted,
             false,
@@ -20901,6 +20972,20 @@ impl StateMachine {
             Duration::from_secs(self.config.timers.standalone_grace_secs),
         );
         if self.standalone_since.unwrap().elapsed() < wait {
+            return InitSaOutcome::Hold;
+        }
+        if resume_loser {
+            self.standalone_since = None;
+            self.sa_fast_resolved |= lineage_decided;
+            warn!(
+                heal_event = "init_yield_resume",
+                "init: this node yielded, was latched as the loser of this split and is still frozen \
+                 (or cut off) on the same copy, but its daemon stopped before the discard; resuming \
+                 the loser path from bring-up"
+            );
+            let marker = self.marker_path.clone();
+            self.resolve_as_loser(&marker, false, crate::loser_boundary::ForkEvidence::Yielded)
+                .await;
             return InitSaOutcome::Hold;
         }
         self.standalone_since = None;
@@ -29382,6 +29467,75 @@ impl StateMachine {
         let _ = std::fs::write(&self.offer_path, b"parked\n");
     }
 
+    /// Log the demote before an operator discard's re-arm (`None` = done,
+    /// `Some(error)` = refused), once per arming and outcome.
+    fn note_operator_discard_demote(&mut self, refused: Option<&str>) {
+        let request = std::fs::read_to_string(&self.discard_request_path)
+            .ok()
+            .and_then(|t| t.lines().next().map(str::to_string))
+            .unwrap_or_default();
+        let key = (request, refused.is_none());
+        if self.discard_demote_logged.as_ref() == Some(&key) {
+            return;
+        }
+        self.discard_demote_logged = Some(key);
+        match refused {
+            None => warn!(
+                heal_event = "operator_discard_demote",
+                "operator discard pending on a Primary (its teardown did not finish): demoted \
+                 this copy to Secondary before offering the discard"
+            ),
+            Some(e) => warn!(
+                heal_event = "operator_discard_demote",
+                error = %e,
+                "operator discard pending on a Primary: the demote was refused (something still \
+                 opens the device); no discard offer this round, retrying"
+            ),
+        }
+    }
+
+    /// The live evidence for `init_yield_resume_evidence`, read in Init.
+    async fn init_yield_resume(&mut self, status: &DrbdStatus) -> bool {
+        if !self.arbitrated || status.role != Role::Primary {
+            return false;
+        }
+        let yield_marker = std::path::Path::new(&self.yield_path).exists();
+        let latch = read_fork_record(&self.latch_path);
+        if !yield_marker || latch.is_none() {
+            return false;
+        }
+        let current = self.drbd.local_current_uuid().await;
+        let win = std::path::Path::new(&self.win_path).exists();
+        let cut = if status.suspended_user {
+            None
+        } else {
+            self.own_portal_fully_cut().await
+        };
+        init_yield_resume_evidence(&InitYieldResume {
+            arbitrated: self.arbitrated,
+            role: status.role,
+            yield_marker,
+            latch,
+            current,
+            win_record: win,
+            suspended_user: status.suspended_user,
+            full_cut: cut,
+        })
+    }
+
+    /// Whether this host's iSCSI portal is fully cut (its own loopback
+    /// included); `None` when iptables cannot tell.
+    async fn own_portal_fully_cut(&self) -> Option<bool> {
+        #[cfg(test)]
+        {
+            self.test_full_cut
+        }
+        #[cfg(not(test))]
+        {
+            crate::iscsi::full_portal_cut_present(self.config.iscsi.portal_port).await
+        }
+    }
+
     /// The yield-verify-and-latch head of the resolver, shared by the Online
     /// and Init resolution paths: a recorded fence-peer yield verified
     /// against the live I/O suspend latches the loser verdict for the whole
@@ -34221,7 +34375,9 @@ impl StateMachine {
         let stopped = {
             let stop = async {
                 if blocked {
-                    self.iscsi.release_device().await
+                    self.iscsi
+                        .release_device(self.config.iscsi.portal_port)
+                        .await
                 } else {
                     self.iscsi.stop().await
                 }
@@ -42690,6 +42846,41 @@ poll_interval_ms = 10
     }
 
     #[tokio::test]
+    async fn an_armed_discard_left_primary_is_demoted_before_the_offer() {
+        // The command armed its request and then its teardown failed: the
+        // copy is still Primary, StandAlone. The re-arm demotes first; a
+        // refused demote (the device still open) makes no offer.
+        for refused in [false, true] {
+            let mut status = connecting_secondary();
+            status.connection = ConnectionState::StandAlone;
+            status.role = Role::Primary;
+            let drbd = std::sync::Arc::new(MockDrbd::new(status));
+            drbd.fail_secondary.store(refused, Ordering::Relaxed);
+            let (mut sm, _) = StateMachine::new(
+                test_config(),
+                Box::new(ArcDrbd(drbd.clone())),
+                Box::new(MockIscsi::new()),
+            );
+            sm.discard_request_path = crate::heal_state::test_tmp_dir()
+                .join(format!("twinstor-test-discard-primary-{refused}"))
+                .to_string_lossy()
+                .to_string();
+            std::fs::write(&sm.discard_request_path, "requested").unwrap();
+            assert!(!sm.try_go_online().await.unwrap());
+            let calls = drbd.calls();
+            let at = |c: &str| calls.iter().position(|x| *x == c);
+            assert!(at("secondary").is_some(), "{calls:?}");
+            if refused {
+                assert!(at("connect_discard").is_none(), "no offer: {calls:?}");
+            } else {
+                assert!(at("secondary") < at("connect_discard"), "{calls:?}");
+            }
+            assert!(!drbd.primary_called.load(Ordering::Relaxed));
+            let _ = std::fs::remove_file(&sm.discard_request_path);
+        }
+    }
+
+    #[tokio::test]
     async fn connecting_node_defers_promote_instead_of_splitting() {
         // A node that boots while DRBD is still Connecting must not
         // force-promote alone (that causes a split-brain on a staggered double
@@ -48953,6 +49144,277 @@ Domain-0-clone                               9  1024     1     -b----      10.0
             !sb_marker.exists(),
             "the marker must be consumed once the discard handshake lands"
         );
+    }
+
+    const RESUME_GEN: u64 = 0x34F3_E560_0583_7BA4;
+
+    fn resume_evidence() -> InitYieldResume {
+        InitYieldResume {
+            arbitrated: true,
+            role: Role::Primary,
+            yield_marker: true,
+            latch: Some(Some(RESUME_GEN)),
+            current: Some(RESUME_GEN),
+            win_record: false,
+            suspended_user: true,
+            full_cut: None,
+        }
+    }
+
+    #[test]
+    fn init_yield_resume_needs_every_piece_of_evidence() {
+        assert!(init_yield_resume_evidence(&resume_evidence()));
+        // Not frozen any more, but the full cut is confirmed: still the
+        // loser between its resume and its demote.
+        assert!(init_yield_resume_evidence(&InitYieldResume {
+            suspended_user: false,
+            full_cut: Some(true),
+            ..resume_evidence()
+        }));
+        let missing: [(&str, InitYieldResume); 10] = [
+            (
+                "fate-shared",
+                InitYieldResume {
+                    arbitrated: false,
+                    ..resume_evidence()
+                },
+            ),
+            (
+                "secondary",
+                InitYieldResume {
+                    role: Role::Secondary,
+                    ..resume_evidence()
+                },
+            ),
+            (
+                "no yield marker (a reboot)",
+                InitYieldResume {
+                    yield_marker: false,
+                    ..resume_evidence()
+                },
+            ),
+            (
+                "no latch",
+                InitYieldResume {
+                    latch: None,
+                    ..resume_evidence()
+                },
+            ),
+            (
+                "unbound latch",
+                InitYieldResume {
+                    latch: Some(None),
+                    ..resume_evidence()
+                },
+            ),
+            (
+                "stale latch",
+                InitYieldResume {
+                    latch: Some(Some(RESUME_GEN ^ 0x10)),
+                    ..resume_evidence()
+                },
+            ),
+            (
+                "generation unreadable",
+                InitYieldResume {
+                    current: None,
+                    ..resume_evidence()
+                },
+            ),
+            (
+                "win record (a flip)",
+                InitYieldResume {
+                    win_record: true,
+                    ..resume_evidence()
+                },
+            ),
+            (
+                "not frozen, not cut",
+                InitYieldResume {
+                    suspended_user: false,
+                    full_cut: Some(false),
+                    ..resume_evidence()
+                },
+            ),
+            (
+                "not frozen, cut unknown",
+                InitYieldResume {
+                    suspended_user: false,
+                    full_cut: None,
+                    ..resume_evidence()
+                },
+            ),
+        ];
+        for (what, e) in missing {
+            assert!(!init_yield_resume_evidence(&e), "{what}");
+        }
+    }
+
+    /// A machine in Init as the rig's restarted loser: arbitrated, Primary,
+    /// StandAlone, UpToDate, frozen by its yield, no split-brain marker, the
+    /// yield marker and the latch bound to the live generation.
+    fn resume_machine(
+        tag: &str,
+        guests: std::sync::Arc<crate::loser_boundary::fake::FakeGuests>,
+    ) -> (StateMachine, std::sync::Arc<MockDrbd>, DrbdStatus) {
+        let mut st = starting_secondary();
+        st.role = Role::Primary;
+        st.suspended_user = true;
+        st.suspended_fencing = true;
+        let drbd = std::sync::Arc::new(MockDrbd::new(st.clone()));
+        *drbd.current_uuid.lock().unwrap() = Some(RESUME_GEN);
+        let (mut sm, sb) = lb_machine(
+            tag,
+            drbd.clone(),
+            guests,
+            std::sync::Arc::new(AtomicBool::new(false)),
+        );
+        let _ = std::fs::remove_file(&sb);
+        sm.arbitrated = true;
+        std::fs::write(&sm.yield_path, "2026-12-15 13:41:46").unwrap();
+        write_fork_record(&sm.latch_path, Some(RESUME_GEN));
+        sm.win_path = crate::heal_state::test_tmp_dir()
+            .join(format!("twinstor-test-resume-{tag}-win"))
+            .to_string_lossy()
+            .to_string();
+        let _ = std::fs::remove_file(&sm.win_path);
+        sm.boundary_path = crate::heal_state::test_tmp_dir()
+            .join(format!("twinstor-test-resume-{tag}-boundary"))
+            .to_string_lossy()
+            .to_string();
+        let _ = std::fs::remove_file(&sm.boundary_path);
+        (sm, drbd, st)
+    }
+
+    fn resume_cleanup(sm: &StateMachine) {
+        for p in [
+            &sm.yield_path,
+            &sm.latch_path,
+            &sm.win_path,
+            &sm.boundary_path,
+        ] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn init_resumes_a_yielded_loser_killed_before_its_discard() {
+        let (mut sm, drbd, st) = resume_machine(
+            "resume",
+            std::sync::Arc::new(crate::loser_boundary::fake::FakeGuests::default()),
+        );
+        let out = sm.init_standalone_tick(&st).await;
+        assert_eq!(out, InitSaOutcome::Hold);
+        assert!(
+            drbd.calls().contains(&"connect_discard"),
+            "the loser path resumes from Init: {:?}",
+            drbd.calls()
+        );
+        resume_cleanup(&sm);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn init_keeps_the_passthrough_without_full_resume_evidence() {
+        // Each piece missing in turn: today's path (Continue), no discard.
+        type Tweak = fn(&mut StateMachine, &MockDrbd, &mut DrbdStatus);
+        let cases: [(&str, Tweak); 6] = [
+            ("fate-shared", |sm, _, _| sm.arbitrated = false),
+            ("secondary", |_, _, st| st.role = Role::Secondary),
+            ("no-yield-marker", |sm, _, _| {
+                let _ = std::fs::remove_file(&sm.yield_path);
+            }),
+            ("stale-latch", |sm, _, _| {
+                write_fork_record(&sm.latch_path, Some(RESUME_GEN ^ 0x10))
+            }),
+            ("win-record", |sm, _, _| {
+                write_fork_record(&sm.win_path, Some(RESUME_GEN))
+            }),
+            ("not-frozen-not-cut", |sm, _, st| {
+                st.suspended_user = false;
+                st.suspended_fencing = false;
+                sm.test_full_cut = Some(false);
+            }),
+        ];
+        for (tag, tweak) in cases {
+            let (mut sm, drbd, mut st) = resume_machine(
+                &format!("resume-no-{tag}"),
+                std::sync::Arc::new(crate::loser_boundary::fake::FakeGuests::default()),
+            );
+            tweak(&mut sm, &drbd, &mut st);
+            let out = sm.init_standalone_tick(&st).await;
+            assert_eq!(out, InitSaOutcome::Continue, "{tag}");
+            assert!(
+                !drbd.calls().contains(&"connect_discard"),
+                "{tag}: {:?}",
+                drbd.calls()
+            );
+            resume_cleanup(&sm);
+        }
+        // Not frozen but the full cut confirmed: resumes.
+        let (mut sm, drbd, mut st) = resume_machine(
+            "resume-cut",
+            std::sync::Arc::new(crate::loser_boundary::fake::FakeGuests::default()),
+        );
+        st.suspended_user = false;
+        st.suspended_fencing = false;
+        sm.test_full_cut = Some(true);
+        assert_eq!(sm.init_standalone_tick(&st).await, InitSaOutcome::Hold);
+        assert!(drbd.calls().contains(&"connect_discard"));
+        resume_cleanup(&sm);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn init_resume_waits_for_a_dom0_job_then_steps_down() {
+        // The rig's restart with a dom0 export still running: the cut proof
+        // is lost with the process (and test builds never cut), so the gate
+        // is closed and the resumed boundary holds for the job without
+        // lifting the copy; once the job has ended, the next pass steps down.
+        let fake = crate::loser_boundary::fake::FakeGuests {
+            exported: Some(true),
+            ..Default::default()
+        };
+        let tap = crate::loser_boundary::Tapdisk {
+            pid: 509652,
+            minor: 5,
+            path: "/dev/VG_XenStorage-5e5e000f-0000-4000-8000-00000000000f/VHD-44ea9f29-b6f4-4862-bb44-191f47e8f275".into(),
+        };
+        *fake.taps.lock().unwrap() = vec![tap];
+        *fake.dom0_dps.lock().unwrap() = vec![crate::loser_boundary::Datapath {
+            dp: "vbd/0/xvdb".into(),
+            vdi: "44ea9f29-b6f4-4862-bb44-191f47e8f275".into(),
+        }];
+        *fake.suspended.lock().unwrap() = true;
+        let fake = std::sync::Arc::new(fake);
+        let (mut sm, drbd, st) = resume_machine("resume-dom0", fake.clone());
+        assert_eq!(sm.init_standalone_tick(&st).await, InitSaOutcome::Hold);
+        assert!(
+            !drbd.calls().contains(&"connect_discard"),
+            "holds for the job: {:?}",
+            drbd.calls()
+        );
+        let rec = crate::loser_boundary::Store::new(&sm.boundary_path)
+            .load()
+            .unwrap()
+            .unwrap();
+        assert!(rec.on_winner.is_empty(), "gate closed after a restart");
+        assert!(
+            !fake.calls().iter().any(|c| c == "resume-io"),
+            "the copy is never lifted while the job holds: {:?}",
+            fake.calls()
+        );
+        // The job ends; the next pass (past the StandAlone grace and the
+        // boundary's retry pace).
+        fake.taps.lock().unwrap().clear();
+        fake.dom0_dps.lock().unwrap().clear();
+        sm.boundary_retry_at = None;
+        sm.standalone_since = Some(std::time::Instant::now() - Duration::from_secs(31));
+        assert_eq!(sm.init_standalone_tick(&st).await, InitSaOutcome::Hold);
+        assert!(
+            drbd.calls().contains(&"connect_discard"),
+            "steps down once the job has ended: {:?}",
+            drbd.calls()
+        );
+        resume_cleanup(&sm);
     }
 
     #[tokio::test(start_paused = true)]

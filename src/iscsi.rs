@@ -77,7 +77,9 @@ pub trait IscsiControl: Send + Sync {
     /// the target and its portal in place, for the next start() to rebuild the
     /// LUN in place. Only while the portal is cut (`block_portal_logins`): a
     /// reachable LUN-less target answers on a virtual, write-protected LUN 0.
-    async fn release_device(&mut self) -> Result<()> {
+    /// `port` is this host's portal (the cut is checked on it).
+    async fn release_device(&mut self, port: u16) -> Result<()> {
+        let _ = port;
         self.stop().await
     }
     /// Whether this process exports the target (started, not stopped or
@@ -95,6 +97,11 @@ trait TargetCli: Send + Sync {
     async fn run(&self, cmd: &str) -> Result<()>;
     /// `targetcli ls <path>` output; None on failure or timeout.
     async fn ls(&self, path: &str) -> Option<String>;
+    /// Whether a cut of this host's portal is in place (`portal_cut_present`).
+    async fn cut_present(&self, port: u16) -> Option<bool>;
+    /// Whether the full cut (the loopback included) is in place
+    /// (`full_portal_cut_present`).
+    async fn full_cut_present(&self, port: u16) -> Option<bool>;
 }
 
 struct RealTargetCli;
@@ -119,6 +126,12 @@ impl TargetCli for RealTargetCli {
         out.status
             .success()
             .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+    async fn cut_present(&self, port: u16) -> Option<bool> {
+        portal_cut_present(port).await
+    }
+    async fn full_cut_present(&self, port: u16) -> Option<bool> {
+        full_portal_cut_present(port).await
     }
 }
 
@@ -185,13 +198,31 @@ impl IscsiControl for IscsiController {
             .await
             .filter(|listing| !listing.trim().is_empty())
             .context("cannot confirm the iSCSI target configuration; retrying")?;
-        if released_leftover(&listing, iqn, chap_expected) && !self.target_left_over().await {
+        // A target found disabled, or without the access entry of one of its
+        // initiators (a teardown cut short inside clearconfig leaves exactly
+        // that), is never adopted. Behind a portal cut (or when that cannot
+        // be read) it is repaired in place: clearconfig there can hang on a
+        // session the cut keeps from closing. Without a cut it takes the
+        // clean rebuild below.
+        let initiators: Vec<String> = if chap_expected {
+            config.iscsi.initiator_iqns.clone().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if target_damaged(&listing, iqn, &initiators)
+            && self.cli.cut_present(port).await != Some(false)
+        {
+            return self.repair_in_place(config, &listing, &initiators).await;
+        }
+        if released_leftover(&listing, iqn, chap_expected, &initiators)
+            && !self.target_left_over().await
+        {
             info!("found a released target from an earlier daemon run; rebuilding its LUN");
             self.portal_spec = Some((iqn.clone(), port));
             self.released_in_place = true;
             return self.rebuild_lun_in_place(device, serial).await;
         }
-        if target_is_configured(&listing, iqn, chap_expected) {
+        if target_is_configured(&listing, iqn, chap_expected, &initiators) {
             info!("iSCSI target already configured, skipping setup");
             lift_leftover_cut(port).await;
             self.active = true;
@@ -383,9 +414,18 @@ impl IscsiControl for IscsiController {
         self.active
     }
 
-    async fn release_device(&mut self) -> Result<()> {
-        // Only a target this process built and still exports; anything else
-        // gets the full teardown.
+    async fn release_device(&mut self, port: u16) -> Result<()> {
+        // A target this process did not build (a daemon restart, the
+        // operator's command) behind the full cut: release only its device
+        // too. The full teardown's clearconfig deletes the ACLs, which can
+        // wait for good on a session the cut keeps from closing, and a
+        // caller's bound then cuts it short with the TPG disabled and ACLs
+        // half gone. The next start() rebuilds the LUN in place.
+        if !self.active && self.cli.full_cut_present(port).await == Some(true) {
+            return self.release_leftover_in_place().await;
+        }
+        // Otherwise only a target this process built and still exports is
+        // released in place; anything else gets the full teardown.
         if !self.active || self.portal_spec.is_none() {
             return self.stop().await;
         }
@@ -411,6 +451,104 @@ impl IscsiControl for IscsiController {
 }
 
 impl IscsiController {
+    /// `release_device` for a target an earlier run (or another process)
+    /// exported, behind the full cut: delete only the backstore, which holds
+    /// the device; the target, its ACLs and its portal stay, LUN-less behind
+    /// the cut, for the next start() to rebuild the LUN in place
+    /// (`released_leftover`).
+    async fn release_leftover_in_place(&mut self) -> Result<()> {
+        if self.adoption_checked {
+            return Ok(());
+        }
+        if !self.target_left_over().await {
+            self.adoption_checked = true;
+            return Ok(());
+        }
+        info!(
+            "an iSCSI target from an earlier run is still exported behind the full portal cut: \
+             releasing only its device (the backstore); the target and its portal stay for the \
+             next start to rebuild the LUN in place"
+        );
+        let gone = self
+            .cli
+            .run("/backstores/block delete twinstor")
+            .await
+            .is_ok()
+            || !self.target_left_over().await;
+        if !gone {
+            bail!("iSCSI backstore delete failed: LIO may still hold the device");
+        }
+        self.adoption_checked = true;
+        Ok(())
+    }
+
+    /// start() on a target found disabled or without the access entry of one
+    /// of its initiators while a portal cut is (or may be) in place: no
+    /// clearconfig, whose ACL deletes can wait for good on a session the cut
+    /// keeps from closing. Re-create the missing ACLs, enable the TPG, and
+    /// either rebuild a missing LUN in place or map the existing one to the
+    /// re-created ACLs; the cut is lifted last.
+    async fn repair_in_place(
+        &mut self,
+        config: &Config,
+        listing: &str,
+        initiators: &[String],
+    ) -> Result<()> {
+        let iqn = &config.iscsi.target_iqn;
+        let port = config.iscsi.portal_port;
+        let sub = target_subtree(listing, iqn).unwrap_or_default();
+        warn!(
+            heal_event = "iscsi_target_repair",
+            disabled = tpg_disabled(&sub),
+            "the iSCSI target is disabled or lacks an initiator's access entry, and this host's \
+             portal is cut: repairing it in place (no clearconfig behind the cut)"
+        );
+        self.adoption_checked = false;
+        let mut added = Vec::new();
+        for initiator in initiators.iter().filter(|i| !acl_listed(&sub, i)) {
+            self.cli
+                .run(&format!(
+                    "/iscsi/{iqn}/tpg1/acls create {initiator} add_mapped_luns=false"
+                ))
+                .await?;
+            if let (Some(user), Some(pass)) = (&config.iscsi.chap_user, &config.iscsi.chap_password)
+            {
+                self.cli
+                    .run(&format!(
+                        "/iscsi/{iqn}/tpg1/acls/{initiator} set auth userid={user} password={pass}"
+                    ))
+                    .await?;
+            }
+            added.push(initiator.clone());
+        }
+        if tpg_disabled(&sub) {
+            self.cli.run(&format!("/iscsi/{iqn}/tpg1 enable")).await?;
+        }
+        if sub.contains("[LUNs: 0]") {
+            // The LUN goes back mapped to every ACL, the re-created ones
+            // included, and the rebuild lifts the cut last.
+            self.portal_spec = Some((iqn.clone(), port));
+            self.released_in_place = true;
+            return self
+                .rebuild_lun_in_place(&config.storage.drbd_device, &config.iscsi.lun_serial)
+                .await;
+        }
+        for initiator in &added {
+            self.cli
+                .run(&format!(
+                    "/iscsi/{iqn}/tpg1/acls/{initiator} create mapped_lun=0 tpg_lun_or_backstore=lun0"
+                ))
+                .await?;
+        }
+        self.cli.run("saveconfig").await?;
+        lift_leftover_cut(port).await;
+        self.active = true;
+        self.adoption_checked = true;
+        self.portal_spec = Some((iqn.clone(), port));
+        info!("iSCSI target repaired in place");
+        Ok(())
+    }
+
     /// start() after release_device(): the target, its access settings and
     /// its portal are still in place, cut off; put the backstore and the LUN
     /// back, then lift the cut. The portal is never touched.
@@ -481,7 +619,18 @@ fn backstore_present(ls_output: &str) -> bool {
 /// earlier run failed on an invalid initiator IQN, say): nobody can log in, so
 /// rebuilding is safe and required; treating it as present would leave it
 /// serving no one indefinitely.
-fn target_is_configured(ls_output: &str, iqn: &str, chap_expected: bool) -> bool {
+fn target_is_configured(
+    ls_output: &str,
+    iqn: &str,
+    chap_expected: bool,
+    initiators: &[String],
+) -> bool {
+    if target_damaged(ls_output, iqn, initiators) {
+        warn!(
+            "iSCSI target exists but is disabled or lacks an initiator's access entry; not adopting it"
+        );
+        return false;
+    }
     // Judge only this target's own subtree: another LIO target on the host
     // without a portal or ACL must not make a healthy twinstor target look
     // half torn down. An unfamiliar layout falls back to the whole listing
@@ -512,14 +661,50 @@ fn target_is_configured(ls_output: &str, iqn: &str, chap_expected: bool) -> bool
 /// Whether `targetcli ls /iscsi` shows this host's target as a loser's
 /// teardown leaves it (`release_device`): the target and its portal present,
 /// no LUN, and (when CHAP is expected) its ACLs still there.
-fn released_leftover(ls_output: &str, iqn: &str, chap_expected: bool) -> bool {
+fn released_leftover(
+    ls_output: &str,
+    iqn: &str,
+    chap_expected: bool,
+    initiators: &[String],
+) -> bool {
     let Some(sub) = target_subtree(ls_output, iqn) else {
         return false;
     };
+    if target_damaged(ls_output, iqn, initiators) {
+        return false;
+    }
     sub.contains("[LUNs: 0]")
         && sub.contains("[Portals: ")
         && !sub.contains("[Portals: 0]")
         && (!chap_expected || !sub.contains("[ACLs: 0]"))
+}
+
+/// Whether this host's target, in `targetcli ls /iscsi` output, has its TPG
+/// disabled (`[disabled]` on the tpg line) or lacks the access entry (ACL)
+/// of one of `initiators`. Only what the listing shows is judged: no subtree
+/// for `iqn`, or no `acls` node in it (an unfamiliar layout), reads as not
+/// damaged, so such a listing is adopted as before. Pure.
+fn target_damaged(ls_output: &str, iqn: &str, initiators: &[String]) -> bool {
+    let Some(sub) = target_subtree(ls_output, iqn) else {
+        return false;
+    };
+    let acls_shown = sub.lines().any(|l| l.contains("o- acls "));
+    tpg_disabled(&sub) || (acls_shown && initiators.iter().any(|i| !acl_listed(&sub, i)))
+}
+
+/// Whether a tpg line of this subtree reads `[disabled]`.
+fn tpg_disabled(sub: &str) -> bool {
+    sub.lines().any(|l| {
+        l.trim_start_matches([' ', '|'])
+            .strip_prefix("o- tpg")
+            .is_some_and(|rest| rest.trim_end().ends_with("[disabled]"))
+    })
+}
+
+/// Whether this subtree lists an ACL node for `initiator`.
+fn acl_listed(sub: &str, initiator: &str) -> bool {
+    let node = format!("o- {initiator} ");
+    sub.lines().any(|l| l.contains(&node))
 }
 
 /// The lines of `targetcli ls` that belong to the node naming `iqn`: that
@@ -1280,6 +1465,10 @@ mod tests {
         fail_on: Option<&'static str>,
         /// Commands starting with this never return (a wedged targetcli).
         hang_on: Option<&'static str>,
+        /// What `cut_present` answers (a cut of this host's portal).
+        cut: Option<bool>,
+        /// What `full_cut_present` answers.
+        full_cut: Option<bool>,
     }
 
     #[async_trait::async_trait]
@@ -1298,6 +1487,12 @@ mod tests {
             self.log.lock().unwrap().push(format!("ls {path}"));
             self.listing.map(str::to_string)
         }
+        async fn cut_present(&self, _port: u16) -> Option<bool> {
+            self.cut
+        }
+        async fn full_cut_present(&self, _port: u16) -> Option<bool> {
+            self.full_cut
+        }
     }
 
     fn fresh(
@@ -1313,6 +1508,8 @@ mod tests {
                 log: log.clone(),
                 fail_on: None,
                 hang_on: None,
+                cut: Some(false),
+                full_cut: Some(false),
             })),
             log,
         )
@@ -1332,6 +1529,8 @@ mod tests {
                 log: log.clone(),
                 fail_on: Some(fail_on),
                 hang_on: None,
+                cut: Some(false),
+                full_cut: Some(false),
             })),
             log,
         )
@@ -1353,6 +1552,8 @@ mod tests {
                 log: log.clone(),
                 fail_on: None,
                 hang_on: None,
+                cut: Some(false),
+                full_cut: Some(false),
             });
             c.start(&cfg()).await.unwrap();
             assert!(c.is_active());
@@ -1448,6 +1649,8 @@ poll_interval_ms = 10
             log: log.clone(),
             fail_on: None,
             hang_on: Some("/backstores/block delete"),
+            cut: Some(false),
+            full_cut: Some(false),
         }));
         assert!(
             tokio::time::timeout(std::time::Duration::from_secs(30), c.stop())
@@ -1460,6 +1663,8 @@ poll_interval_ms = 10
             log: log.clone(),
             fail_on: None,
             hang_on: None,
+            cut: Some(false),
+            full_cut: Some(false),
         });
         log.lock().unwrap().clear();
         c.stop().await.unwrap();
@@ -1548,7 +1753,7 @@ poll_interval_ms = 10
         c.active = true;
         c.adoption_checked = true;
         c.portal_spec = Some((IQN.to_string(), 3260));
-        c.release_device().await.unwrap();
+        c.release_device(3260).await.unwrap();
         assert_eq!(*log.lock().unwrap(), ["/backstores/block delete twinstor"]);
         assert!(!c.active && c.adoption_checked && c.released_in_place);
         // A later stop() has nothing left to release.
@@ -1580,15 +1785,16 @@ poll_interval_ms = 10
     #[tokio::test]
     async fn a_restarted_daemon_rebuilds_a_released_target_in_place() {
         let listing = "o- iscsi\n  o- iqn.2026-01.com.xcp-ng:twinstor-data ..... [TPGs: 1]\n    o- tpg1 ..... [gen-acls]\n      o- acls ..... [ACLs: 0]\n      o- luns ..... [LUNs: 0]\n      o- portals ..... [Portals: 1]\n        o- 0.0.0.0:3260 ..... [OK]\n";
-        assert!(released_leftover(listing, IQN, false));
+        assert!(released_leftover(listing, IQN, false, &[]));
         assert!(
-            !released_leftover(listing, IQN, true),
+            !released_leftover(listing, IQN, true, &[]),
             "CHAP expected, no ACL: full rebuild"
         );
         assert!(!released_leftover(
             &listing.replace("[LUNs: 0]", "[LUNs: 1]"),
             IQN,
-            false
+            false,
+            &[]
         ));
         let leaked: &'static str = Box::leak(listing.to_string().into_boxed_str());
         let (mut c, log) = fresh(Some(leaked));
@@ -1613,9 +1819,77 @@ poll_interval_ms = 10
     }
 
     #[tokio::test]
+    async fn a_restarted_release_behind_the_full_cut_deletes_only_the_backstore() {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut c = IscsiController::with_cli(Box::new(FakeCli {
+            listing: Some(LEFT_OVER),
+            log: log.clone(),
+            fail_on: None,
+            hang_on: None,
+            cut: Some(true),
+            full_cut: Some(true),
+        }));
+        c.release_device(3260).await.unwrap();
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["ls /backstores/block", "/backstores/block delete twinstor"]
+        );
+        assert!(!c.is_active());
+        // The next start finds the LUN-less target with its portal and ACLs
+        // and rebuilds the LUN in place: no clearconfig, no portal command.
+        let released = Box::leak(
+            HEALTHY_LS
+                .replace("[LUNs: 1]", "[LUNs: 0]")
+                .into_boxed_str(),
+        );
+        c.cli = Box::new(FakeCli {
+            listing: Some(released),
+            log: log.clone(),
+            fail_on: None,
+            hang_on: None,
+            cut: Some(true),
+            full_cut: Some(true),
+        });
+        log.lock().unwrap().clear();
+        assert!(
+            c.start(&chap_cfg()).await.is_err(),
+            "the test device holds the rebuild"
+        );
+        assert!(c.released_in_place);
+        let cmds = log.lock().unwrap().clone();
+        assert!(
+            !cmds
+                .iter()
+                .any(|l| l.contains("clearconfig") || l.contains("portals")),
+            "{cmds:?}"
+        );
+        // Without the full cut (fate-shared spares the loopback, or no cut
+        // at all), a restarted release is today's full stop.
+        for full_cut in [Some(false), None] {
+            let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut c = IscsiController::with_cli(Box::new(FakeCli {
+                listing: Some(LEFT_OVER),
+                log: log.clone(),
+                fail_on: None,
+                hang_on: None,
+                cut: Some(true),
+                full_cut,
+            }));
+            c.release_device(3260).await.unwrap();
+            assert!(
+                log.lock()
+                    .unwrap()
+                    .iter()
+                    .any(|l| l == "clearconfig confirm=True"),
+                "{full_cut:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn release_without_a_target_built_here_is_the_full_stop() {
         let (mut c, log) = fresh(Some(LEFT_OVER));
-        c.release_device().await.unwrap();
+        c.release_device(3260).await.unwrap();
         assert!(!c.released_in_place);
         assert!(
             log.lock()
@@ -1627,7 +1901,7 @@ poll_interval_ms = 10
         let (mut c, _log) = failing(Some(LEFT_OVER), "/backstores/block delete");
         c.active = true;
         c.portal_spec = Some((IQN.to_string(), 3260));
-        assert!(c.release_device().await.is_err());
+        assert!(c.release_device(3260).await.is_err());
         assert!(c.active && !c.released_in_place);
     }
 
@@ -1698,40 +1972,40 @@ poll_interval_ms = 10
     #[test]
     fn configured_when_target_present_with_lun() {
         let ls = format!("o- iscsi\n  o- {IQN} ......\n    o- tpg1\n      o- luns [LUNs: 1]\n");
-        assert!(target_is_configured(&ls, IQN, false));
+        assert!(target_is_configured(&ls, IQN, false, &[]));
     }
 
     #[test]
     fn configured_via_lun0_marker() {
         // Older targetcli prints individual "lun0" entries rather than a count.
         let ls = format!("o- {IQN}\n  o- lun0 .....\n");
-        assert!(target_is_configured(&ls, IQN, false));
+        assert!(target_is_configured(&ls, IQN, false, &[]));
     }
 
     #[test]
     fn not_configured_when_iqn_absent() {
         let ls = "o- iscsi\n  o- iqn.2026-01.com.xcp-ng:other [LUNs: 1]\n";
-        assert!(!target_is_configured(ls, IQN, false));
+        assert!(!target_is_configured(ls, IQN, false, &[]));
     }
 
     #[test]
     fn not_configured_when_no_lun() {
         let ls = format!("o- iscsi\n  o- {IQN} [LUNs: 0]\n");
-        assert!(!target_is_configured(&ls, IQN, false));
+        assert!(!target_is_configured(&ls, IQN, false, &[]));
     }
 
     #[test]
     fn half_built_with_chap_and_no_acls_triggers_rebuild() {
         // Auth expected but zero ACLs: nobody can log in. Must rebuild.
         let ls = format!("o- {IQN} [LUNs: 1]\n  o- acls [ACLs: 0]\n");
-        assert!(!target_is_configured(&ls, IQN, true));
+        assert!(!target_is_configured(&ls, IQN, true, &[]));
     }
 
     #[test]
     fn zero_acls_without_chap_expected_is_still_configured() {
         // generate_node_acls=1 (no CHAP): [ACLs: 0] is normal, not a leftover.
         let ls = format!("o- {IQN} [LUNs: 1]\n  o- acls [ACLs: 0]\n");
-        assert!(target_is_configured(&ls, IQN, false));
+        assert!(target_is_configured(&ls, IQN, false, &[]));
     }
 
     #[test]
@@ -1739,9 +2013,9 @@ poll_interval_ms = 10
         let ls = format!(
             "o- iscsi [Targets: 2]\n  o- iqn.2003-01.org.other:x [TPGs: 1]\n  | o- tpg1 [no-gen-acls]\n  |   o- acls [ACLs: 0]\n  |   o- portals [Portals: 0]\n  o- {IQN} [TPGs: 1]\n    o- tpg1 [gen-acls]\n      o- luns [LUNs: 1]\n      o- portals [Portals: 1]\n"
         );
-        assert!(target_is_configured(&ls, IQN, false));
+        assert!(target_is_configured(&ls, IQN, false, &[]));
         assert!(
-            target_is_configured(&ls, IQN, true),
+            target_is_configured(&ls, IQN, true, &[]),
             "the other target's ACLs do not count either"
         );
     }
@@ -1749,15 +2023,169 @@ poll_interval_ms = 10
     #[test]
     fn a_target_without_a_portal_is_rebuilt_not_adopted() {
         let ls = format!("o- {IQN} [LUNs: 1]\n  o- portals [Portals: 0]\n");
-        assert!(!target_is_configured(&ls, IQN, false));
+        assert!(!target_is_configured(&ls, IQN, false, &[]));
         let ls = format!("o- {IQN} [LUNs: 1]\n  o- portals [Portals: 1]\n");
-        assert!(target_is_configured(&ls, IQN, false));
+        assert!(target_is_configured(&ls, IQN, false, &[]));
     }
 
     #[test]
     fn chap_expected_with_acls_present_is_configured() {
         let ls = format!("o- {IQN} [LUNs: 1]\n  o- acls [ACLs: 1]\n");
-        assert!(target_is_configured(&ls, IQN, true));
+        assert!(target_is_configured(&ls, IQN, true, &[]));
+    }
+
+    const NODE_A: &str = "iqn.2026-01.com.xcp-ng:node-a";
+    const NODE_B: &str = "iqn.2026-01.com.xcp-ng:node-b";
+
+    /// `targetcli ls /iscsi` of a healthy target (two initiators, CHAP).
+    const HEALTHY_LS: &str = "o- iscsi .......................... [1-way disc auth, Targets: 1]\n\
+        \x20 o- iqn.2026-01.com.xcp-ng:twinstor-data ........................ [TPGs: 1]\n\
+        \x20   o- tpg1 ........................................ [no-gen-acls, auth per-acl]\n\
+        \x20     o- acls ...................................................... [ACLs: 2]\n\
+        \x20     | o- iqn.2026-01.com.xcp-ng:node-a ......... [1-way auth, Mapped LUNs: 1]\n\
+        \x20     | | o- mapped_lun0 ............................ [lun0 block/twinstor (rw)]\n\
+        \x20     | o- iqn.2026-01.com.xcp-ng:node-b ......... [1-way auth, Mapped LUNs: 1]\n\
+        \x20     |   o- mapped_lun0 ............................ [lun0 block/twinstor (rw)]\n\
+        \x20     o- luns ...................................................... [LUNs: 1]\n\
+        \x20     | o- lun0 ........... [block/twinstor (/dev/drbd0) (default_tg_pt_gp)]\n\
+        \x20     o- portals ................................................ [Portals: 1]\n\
+        \x20       o- 0.0.0.0:3260 ................................................. [OK]\n";
+
+    /// The heal1 leftover (rig capture, trimmed): clearconfig cut short after
+    /// it disabled the TPG and deleted node-b's ACL; the LUN rebuilt since.
+    const DISABLED_LS: &str = "o- iscsi .......................... [1-way disc auth, Targets: 1]\n\
+        \x20 o- iqn.2026-01.com.xcp-ng:twinstor-data ........................ [TPGs: 1]\n\
+        \x20   o- tpg1 ........................................................ [disabled]\n\
+        \x20     o- acls ...................................................... [ACLs: 1]\n\
+        \x20     | o- iqn.2026-01.com.xcp-ng:node-a ......... [1-way auth, Mapped LUNs: 1]\n\
+        \x20     |   o- mapped_lun0 ............................ [lun0 block/twinstor (rw)]\n\
+        \x20     o- luns ...................................................... [LUNs: 1]\n\
+        \x20     | o- lun0 ........... [block/twinstor (/dev/drbd0) (default_tg_pt_gp)]\n\
+        \x20     o- portals ................................................ [Portals: 1]\n\
+        \x20       o- 0.0.0.0:3260 ................................................. [OK]\n";
+
+    fn both() -> Vec<String> {
+        vec![NODE_A.to_string(), NODE_B.to_string()]
+    }
+
+    #[test]
+    fn a_disabled_or_incomplete_target_is_never_adopted() {
+        assert!(!target_damaged(HEALTHY_LS, IQN, &both()));
+        assert!(target_is_configured(HEALTHY_LS, IQN, true, &both()));
+        // The heal1 leftover: disabled, and node-b's ACL gone.
+        assert!(target_damaged(DISABLED_LS, IQN, &both()));
+        assert!(!target_is_configured(DISABLED_LS, IQN, true, &both()));
+        // Each defect alone.
+        let enabled = DISABLED_LS.replace("[disabled]", "[no-gen-acls, auth per-acl]");
+        assert!(target_damaged(&enabled, IQN, &both()), "missing ACL");
+        assert!(!target_damaged(&enabled, IQN, &[NODE_A.to_string()]));
+        let disabled_full = HEALTHY_LS.replace("[no-gen-acls, auth per-acl]", "[disabled]");
+        assert!(target_damaged(&disabled_full, IQN, &both()), "disabled");
+        // A released leftover with the same defects is not one either.
+        let released = DISABLED_LS.replace("[LUNs: 1]", "[LUNs: 0]");
+        assert!(!released_leftover(&released, IQN, true, &both()));
+        assert!(released_leftover(
+            &HEALTHY_LS.replace("[LUNs: 1]", "[LUNs: 0]"),
+            IQN,
+            true,
+            &both()
+        ));
+        // An unfamiliar listing (no subtree for this target) adopts as before.
+        let ls = format!("o- {IQN}\n  o- lun0 .....\n");
+        assert!(!target_damaged(&ls, IQN, &both()));
+        assert!(target_is_configured(&ls, IQN, true, &both()));
+    }
+
+    fn chap_cfg() -> Config {
+        toml::from_str(&format!(
+            "[node]\nname = \"node-a\"\npeer = \"node-b\"\n[network]\npeer_address = \"10.0.0.2\"\n\
+             drbd_port = 7789\n[storage]\ndrbd_resource = \"data\"\nbacking_device = \"/dev/null\"\n\
+             drbd_device = \"/dev/twinstor-test-no-such-drbd\"\n[iscsi]\ntarget_iqn = \"{IQN}\"\n\
+             lun_serial = \"twinstor0001\"\nchap_user = \"u\"\nchap_password = \"p\"\n\
+             initiator_iqns = [\"{NODE_A}\", \"{NODE_B}\"]\n"
+        ))
+        .unwrap()
+    }
+
+    fn with_listing(
+        listing: &'static str,
+        cut: Option<bool>,
+    ) -> (
+        IscsiController,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        (
+            IscsiController::with_cli(Box::new(FakeCli {
+                listing: Some(listing),
+                log: log.clone(),
+                fail_on: None,
+                hang_on: None,
+                cut,
+                full_cut: Some(false),
+            })),
+            log,
+        )
+    }
+
+    #[tokio::test]
+    async fn a_damaged_target_behind_a_cut_is_repaired_in_place() {
+        for cut in [Some(true), None] {
+            let (mut c, log) = with_listing(DISABLED_LS, cut);
+            c.start(&chap_cfg()).await.unwrap();
+            let cmds = log.lock().unwrap().clone();
+            assert_eq!(
+                cmds,
+                [
+                    "ls /iscsi".to_string(),
+                    format!("/iscsi/{IQN}/tpg1/acls create {NODE_B} add_mapped_luns=false"),
+                    format!("/iscsi/{IQN}/tpg1/acls/{NODE_B} set auth userid=u password=p"),
+                    format!("/iscsi/{IQN}/tpg1 enable"),
+                    format!(
+                        "/iscsi/{IQN}/tpg1/acls/{NODE_B} create mapped_lun=0 tpg_lun_or_backstore=lun0"
+                    ),
+                    "saveconfig".to_string(),
+                ],
+                "cut={cut:?}"
+            );
+            assert!(c.is_active());
+        }
+        // LUN-less: the ACL and the enable first, then the in-place LUN
+        // rebuild (which holds here: the test device is not a real volume).
+        let (mut c, log) = with_listing(
+            Box::leak(
+                DISABLED_LS
+                    .replace("[LUNs: 1]", "[LUNs: 0]")
+                    .into_boxed_str(),
+            ),
+            Some(true),
+        );
+        assert!(c.start(&chap_cfg()).await.is_err());
+        let cmds = log.lock().unwrap().clone();
+        assert!(
+            cmds.contains(&format!("/iscsi/{IQN}/tpg1 enable")),
+            "{cmds:?}"
+        );
+        assert!(c.released_in_place);
+        assert!(
+            !cmds
+                .iter()
+                .any(|l| l.contains("clearconfig") || l.contains("portals")),
+            "{cmds:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_damaged_target_without_a_cut_takes_the_clean_rebuild() {
+        let (mut c, log) = with_listing(DISABLED_LS, Some(false));
+        // The rebuild holds on the test device; what matters is the path.
+        assert!(c.start(&chap_cfg()).await.is_err());
+        let cmds = log.lock().unwrap().clone();
+        assert_eq!(cmds, ["ls /iscsi", "clearconfig confirm=True"]);
+        // A healthy target is still adopted without a command.
+        let (mut c, log) = with_listing(HEALTHY_LS, Some(false));
+        c.start(&chap_cfg()).await.unwrap();
+        assert_eq!(*log.lock().unwrap(), ["ls /iscsi"]);
     }
 
     #[test]
