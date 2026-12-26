@@ -21,6 +21,7 @@ mod preflight;
 mod readiness;
 mod reboot_drain;
 mod render;
+mod repair;
 mod sd_notify;
 mod setup;
 mod state_machine;

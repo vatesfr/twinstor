@@ -126,9 +126,26 @@ pub struct PeerBeacon {
     /// `acked=1` while the file exists and `acked=0` otherwise, read at each
     /// connection so it is never older than the file. Always served, so a
     /// reader tells "no record" (`acked=0`) from a version that predates the
-    /// line (no such line).
+    /// line (no such line). While it exists, its time and how it was found
+    /// follow on a line of their own (`acked_at=`), so the peer can name the
+    /// interval a `--keep-this-copy` there would give up.
     acked_path: Arc<std::sync::Mutex<String>>,
+    /// The note `twinstor verify-and-repair --keep-this-copy` leaves on this
+    /// host after it resynced over (or found equal) the peer's copy with the
+    /// peer's record standing (`acked_kept=` line): the peer's daemon reads
+    /// it and clears its own record, since a resync of a few hundred blocks
+    /// can end between two of its status reads.
+    kept_path: Arc<std::sync::Mutex<String>>,
+    /// The guests running here with a disk on the SR, as the daemon's local
+    /// scan last counted them, and when (`guests_on_sr=` line). The peer's
+    /// `--keep-this-copy` refuses unless this host runs none of them, since a
+    /// resync onto this copy changes blocks under any guest reading it.
+    guests_on_sr: Arc<std::sync::Mutex<Option<(u32, std::time::Instant)>>>,
 }
+
+/// How long a guest count stays servable: the daemon recounts every few
+/// seconds while a record stands, and an older count is served as `?`.
+const GUESTS_ON_SR_FRESH: Duration = Duration::from_secs(15);
 
 /// A split-brain claim this node attests about the current fork, bound to its
 /// own current generation UUID (bit 0 masked) so it cannot outlive the fork.
@@ -172,7 +189,74 @@ impl PeerBeacon {
             acked_path: Arc::new(std::sync::Mutex::new(
                 crate::state_machine::acked_record_marker(),
             )),
+            kept_path: Arc::new(std::sync::Mutex::new(
+                crate::state_machine::acked_kept_note(),
+            )),
+            guests_on_sr: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    /// Where the `--keep-this-copy` note served as `acked_kept=` lives.
+    pub fn set_kept_path(&self, path: &str) {
+        if let Ok(mut p) = self.kept_path.lock() {
+            *p = path.to_string();
+        }
+    }
+
+    /// The daemon's latest count of guests running here with a disk on the
+    /// SR; `None` when the scan failed (served as `?`).
+    pub fn set_guests_on_sr(&self, count: Option<u32>) {
+        if let Ok(mut g) = self.guests_on_sr.lock() {
+            *g = count.map(|n| (n, std::time::Instant::now()));
+        }
+    }
+
+    fn guests_on_sr_token(&self) -> String {
+        self.guests_on_sr
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .filter(|(_, t)| t.elapsed() <= GUESTS_ON_SR_FRESH)
+            .map_or_else(|| "?".to_string(), |(n, _)| n.to_string())
+    }
+
+    /// The record line, and the line naming its time and origin while one
+    /// stands. The origin is a fixed lowercase token: no space and no
+    /// capital, so the fence-peer handlers' bounce glob (a space then `B`,
+    /// matched over the whole reply they read) can never match it.
+    fn record_lines(&self) -> String {
+        let path = self
+            .acked_path
+            .lock()
+            .map(|p| p.clone())
+            .unwrap_or_default();
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let r = crate::state_machine::parse_acked_record(&text);
+                let at = if r.at > 0 {
+                    format!(
+                        "{ACKED_AT_LINE_PREFIX}{} why={}\n",
+                        r.at,
+                        crate::state_machine::acked_why_token(r.why.as_deref())
+                    )
+                } else {
+                    String::new()
+                };
+                format!("{ACKED_LINE_PREFIX}1\n{at}")
+            }
+            Err(_) if std::path::Path::new(&path).exists() => format!("{ACKED_LINE_PREFIX}1\n"),
+            Err(_) => format!("{ACKED_LINE_PREFIX}0\n"),
+        }
+    }
+
+    fn kept_line(&self) -> String {
+        let path = self.kept_path.lock().map(|p| p.clone()).unwrap_or_default();
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|t| crate::state_machine::parse_kept_note(&t))
+            .map_or(String::new(), |(at, outcome)| {
+                format!("{KEPT_LINE_PREFIX}{at}:{}\n", outcome.as_str())
+            })
     }
 
     /// Where the record served as `acked=` lives (the daemon's own path).
@@ -180,13 +264,6 @@ impl PeerBeacon {
         if let Ok(mut p) = self.acked_path.lock() {
             *p = path.to_string();
         }
-    }
-
-    fn acked(&self) -> bool {
-        self.acked_path
-            .lock()
-            .ok()
-            .is_some_and(|p| std::path::Path::new(p.as_str()).exists())
     }
 
     /// Set (or clear) the split-brain claim served on the beacon line.
@@ -292,18 +369,23 @@ impl PeerBeacon {
             .and_then(|c| *c)
             .map(|c| format!(" {}", c.token()))
             .unwrap_or_default();
-        // The list line follows only with a probe set. The `acked=` line
-        // comes last, after it: readers up to 0.7.7 read the first line only,
-        // the probe readers since take the second line as the list only when
-        // it starts with `probe=`, so neither sees it.
+        // The list line follows only with a probe set. The record lines come
+        // after it, and the guest count last: readers up to 0.7.7 read the
+        // first line only, the probe readers since take the second line as
+        // the list only when it starts with `probe=`, and the 0.7.8-rc.7
+        // reader takes the first line that starts with `acked=` exactly
+        // (`acked_at=` and `acked_kept=` do not), so none of them sees what
+        // it does not know.
         let list = self.list();
         format!(
-            "{} twinstor1 {node} {res} {}{claim}{bounce}\n{}{ACKED_LINE_PREFIX}{}\n",
+            "{} twinstor1 {node} {res} {}{claim}{bounce}\n{}{}{}{GUESTS_LINE_PREFIX}{}\n",
             crate::client_probe::gateway_byte(self.gw_served(), crate::client_probe::tag(&list))
                 as char,
             self.backing.load(Ordering::Relaxed) as char,
             crate::client_probe::list_line(&list),
-            u8::from(self.acked()),
+            self.record_lines(),
+            self.kept_line(),
+            self.guests_on_sr_token(),
         )
     }
 }
@@ -453,42 +535,180 @@ pub enum PeerAcked {
     Unreachable,
 }
 
+/// The line naming the record's time and origin: `acked_at=<unix>
+/// why=<token>`. A line of its own, not fields on the `acked=` line: the
+/// 0.7.8-rc.7 reader takes anything but a bare `0` or `1` after `acked=` as
+/// "a version that cannot say", so `acked=1 at=...` would read there as an
+/// older peer.
+const ACKED_AT_LINE_PREFIX: &str = "acked_at=";
+
+/// The `--keep-this-copy` note: `acked_kept=<the peer's record time>:<resynced|match>`.
+const KEPT_LINE_PREFIX: &str = "acked_kept=";
+
+/// The guest count, always the last line: `guests_on_sr=<n>` or `?`.
+const GUESTS_LINE_PREFIX: &str = "guests_on_sr=";
+
+/// What a `--keep-this-copy` on the peer did to this host's copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeptOutcome {
+    /// The blocks that differed were resynced from the peer onto this copy.
+    Resynced,
+    /// The verify found the copies equal: nothing was resynced.
+    Match,
+}
+
+impl KeptOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            KeptOutcome::Resynced => "resynced",
+            KeptOutcome::Match => "match",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "resynced" => Some(KeptOutcome::Resynced),
+            "match" => Some(KeptOutcome::Match),
+            _ => None,
+        }
+    }
+}
+
+/// The peer's count of guests running there with a disk on the SR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerGuests {
+    Count(u32),
+    /// The peer serves the line but could not count lately (`?`).
+    Unknown,
+    /// The peer answered without the line: a version before 0.7.8-rc.8.
+    Absent,
+    /// No answer, or one cut short.
+    Unreachable,
+}
+
+/// Everything the peer's beacon says about its record and its guests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerRecord {
+    pub acked: PeerAcked,
+    /// The record's time (unix seconds), when the peer names it.
+    pub at: Option<u64>,
+    /// How the record was found, as the peer's token (see
+    /// `state_machine::acked_why_token`).
+    pub why: Option<String>,
+    /// The note of a `--keep-this-copy` the peer ran over this host's
+    /// record: that record's time and what was done.
+    pub kept: Option<(u64, KeptOutcome)>,
+    pub guests_on_sr: PeerGuests,
+}
+
+impl PeerRecord {
+    pub fn unreachable() -> Self {
+        Self {
+            acked: PeerAcked::Unreachable,
+            at: None,
+            why: None,
+            kept: None,
+            guests_on_sr: PeerGuests::Unreachable,
+        }
+    }
+}
+
+/// The whole lines after the first of a reply (a reply cut short could end
+/// inside its last line, which is never taken), or `None` for no reply.
+fn tail_lines(text: &str) -> Option<Vec<&str>> {
+    let lines: Vec<&str> = text.split('\n').collect();
+    // The last element follows the last newline: never a whole line.
+    let whole = &lines[..lines.len() - 1];
+    if whole.is_empty() {
+        return None;
+    }
+    Some(whole.iter().skip(1).map(|l| l.trim_end()).collect())
+}
+
 /// The `acked=` line of a whole reply: only a line after the first, ended by
-/// its newline (a reply cut short could end inside it). Pure.
+/// its newline. Its first word only, so a later version may add fields to
+/// it. Pure.
 pub fn parse_acked(bytes: &[u8]) -> PeerAcked {
     if bytes.is_empty() {
         return PeerAcked::Unreachable;
     }
     let text = String::from_utf8_lossy(bytes);
-    let lines: Vec<&str> = text.split('\n').collect();
-    // The last element follows the last newline: never a whole line.
-    let whole = &lines[..lines.len() - 1];
-    match whole
-        .iter()
-        .skip(1)
-        .find_map(|l| l.trim_end().strip_prefix(ACKED_LINE_PREFIX))
-    {
-        Some("1") => PeerAcked::Record,
-        Some("0") => PeerAcked::NoRecord,
-        Some(_) => PeerAcked::Absent,
-        None if whole.is_empty() => PeerAcked::Unreachable,
+    let Some(tail) = tail_lines(&text) else {
+        return PeerAcked::Unreachable;
+    };
+    match tail.iter().find_map(|l| l.strip_prefix(ACKED_LINE_PREFIX)) {
+        Some(v) => match v.split_whitespace().next() {
+            Some("1") => PeerAcked::Record,
+            Some("0") => PeerAcked::NoRecord,
+            _ => PeerAcked::Absent,
+        },
         None => PeerAcked::Absent,
+    }
+}
+
+/// [`parse_acked`] and the lines that go with it. Unknown fields and lines
+/// are ignored. Pure.
+pub fn parse_peer_record(bytes: &[u8]) -> PeerRecord {
+    let acked = parse_acked(bytes);
+    if acked == PeerAcked::Unreachable {
+        return PeerRecord::unreachable();
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let tail = tail_lines(&text).unwrap_or_default();
+    let field = |line: &str, key: &str| -> Option<String> {
+        line.split_whitespace()
+            .find_map(|w| w.strip_prefix(key))
+            .map(str::to_string)
+    };
+    let at_line = tail
+        .iter()
+        .find(|l| l.starts_with(ACKED_AT_LINE_PREFIX))
+        .copied();
+    let at = at_line
+        .and_then(|l| l.strip_prefix(ACKED_AT_LINE_PREFIX))
+        .and_then(|v| v.split_whitespace().next())
+        .and_then(|v| v.parse().ok())
+        .filter(|_| acked == PeerAcked::Record);
+    let why = at_line
+        .and_then(|l| field(l, "why="))
+        .filter(|w| !w.is_empty() && acked == PeerAcked::Record);
+    let kept = tail
+        .iter()
+        .find_map(|l| l.strip_prefix(KEPT_LINE_PREFIX))
+        .and_then(|v| v.split_whitespace().next())
+        .and_then(|v| {
+            let (at, outcome) = v.split_once(':')?;
+            Some((at.parse().ok()?, KeptOutcome::parse(outcome)?))
+        });
+    let guests_on_sr = match tail.iter().find_map(|l| l.strip_prefix(GUESTS_LINE_PREFIX)) {
+        Some(v) => match v.split_whitespace().next().map(str::parse::<u32>) {
+            Some(Ok(n)) => PeerGuests::Count(n),
+            _ => PeerGuests::Unknown,
+        },
+        None => PeerGuests::Absent,
+    };
+    PeerRecord {
+        acked,
+        at,
+        why,
+        kept,
+        guests_on_sr,
     }
 }
 
 /// Ask the peer's beacon (at `peer_ip`) whether it holds a record. A reply
 /// whose first line does not name the expected peer and resource (another
 /// host behind that address, a bare byte of an old daemon) is no answer.
-pub async fn peer_acked(peer_ip: &str, expect_node: &str, expect_resource: &str) -> PeerAcked {
+pub async fn peer_record(peer_ip: &str, expect_node: &str, expect_resource: &str) -> PeerRecord {
     let Some(b) = peer_reply_bytes(peer_ip, GATEWAY_SIGNAL_PORT).await else {
-        return PeerAcked::Unreachable;
+        return PeerRecord::unreachable();
     };
     let text = String::from_utf8_lossy(&b);
     let first = text.split('\n').next().unwrap_or("");
     if parse_tail(first, expect_node, expect_resource).is_none() {
-        return PeerAcked::Unreachable;
+        return PeerRecord::unreachable();
     }
-    parse_acked(&b)
+    parse_peer_record(&b)
 }
 
 async fn query(peer_dl_ip: &str) -> Option<u8> {
@@ -749,6 +969,7 @@ mod tests {
     fn test_beacon() -> PeerBeacon {
         let b = PeerBeacon::new("peer-node", "data");
         b.set_acked_path("/nonexistent/twinstor-test-acked-record");
+        b.set_kept_path("/nonexistent/twinstor-test-acked-kept");
         b
     }
 
@@ -772,9 +993,15 @@ mod tests {
         b.set_gateway(true);
         assert_eq!(b.wire_line().as_bytes()[0], b'1');
         b.set_backing(crate::drbd::BackingMeta::Destroyed);
-        assert_eq!(b.wire_line(), "1 twinstor1 peer-node data D\nacked=0\n");
+        assert_eq!(
+            b.wire_line(),
+            "1 twinstor1 peer-node data D\nacked=0\nguests_on_sr=?\n"
+        );
         b.set_gateway(false);
-        assert_eq!(b.wire_line(), "0 twinstor1 peer-node data D\nacked=0\n");
+        assert_eq!(
+            b.wire_line(),
+            "0 twinstor1 peer-node data D\nacked=0\nguests_on_sr=?\n"
+        );
     }
 
     #[test]
@@ -825,7 +1052,8 @@ mod tests {
         b.set_gateway(false);
         assert_eq!(b.gw_wire_byte(), gateway_byte(Served::Down, tag(&a)));
         assert!(
-            b.wire_line().ends_with("\nprobe=192.0.2.10\nacked=0\n"),
+            b.wire_line()
+                .ends_with("\nprobe=192.0.2.10\nacked=0\nguests_on_sr=?\n"),
             "{}",
             b.wire_line()
         );
@@ -850,7 +1078,10 @@ mod tests {
         b.set_gateway(false);
         assert_eq!(b.gw_wire_byte(), b'?');
         b.set_gateway(true);
-        assert_eq!(b.wire_line(), "1 twinstor1 peer-node data ?\nacked=0\n");
+        assert_eq!(
+            b.wire_line(),
+            "1 twinstor1 peer-node data ?\nacked=0\nguests_on_sr=?\n"
+        );
     }
 
     #[test]
@@ -883,23 +1114,80 @@ mod tests {
     }
 
     /// The `acked=` line: `1` while the record file exists, `0` otherwise,
-    /// always the last line, read whole only.
+    /// read whole only; with a record, its time and origin on a line of
+    /// their own; the keep note while it stands; the guest count last, `?`
+    /// unless fresh.
     #[test]
     fn the_record_line_says_whether_the_record_stands() {
         let dir = crate::heal_state::test_tmp_dir()
             .join(format!("twinstor-test-acked-line-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let rec = dir.join("acked-while-disconnected");
+        let kept = dir.join("acked-kept-over-peer");
         let _ = std::fs::remove_file(&rec);
+        let _ = std::fs::remove_file(&kept);
         let b = test_beacon();
         b.set_acked_path(rec.to_str().unwrap());
+        b.set_kept_path(kept.to_str().unwrap());
         b.set_gateway(true);
         assert_eq!(parse_acked(b.wire_line().as_bytes()), PeerAcked::NoRecord);
+        let none = parse_peer_record(b.wire_line().as_bytes());
+        assert_eq!((none.at, none.kept), (None, None));
+        assert_eq!(none.guests_on_sr, PeerGuests::Unknown);
         std::fs::write(&rec, "at=1\n").unwrap();
-        assert!(b.wire_line().ends_with("\nacked=1\n"), "{}", b.wire_line());
+        assert!(
+            b.wire_line()
+                .ends_with("\nacked=1\nacked_at=1 why=recorded\nguests_on_sr=?\n"),
+            "{}",
+            b.wire_line()
+        );
         assert_eq!(parse_acked(b.wire_line().as_bytes()), PeerAcked::Record);
         b.reset_list(&["192.0.2.10".parse().unwrap()]);
         assert_eq!(parse_acked(b.wire_line().as_bytes()), PeerAcked::Record);
+        std::fs::write(
+            &rec,
+            "at=1798175791\nwhy=DRBD cleared the freeze of this disconnect\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &kept,
+            crate::state_machine::kept_note_body(1_798_175_790, KeptOutcome::Resynced),
+        )
+        .unwrap();
+        b.set_guests_on_sr(Some(0));
+        let line = b.wire_line();
+        assert!(
+            line.ends_with(
+                "\nacked=1\nacked_at=1798175791 why=drbd_cleared_freeze\n\
+                 acked_kept=1798175790:resynced\nguests_on_sr=0\n"
+            ),
+            "{line}"
+        );
+        assert_eq!(
+            parse_peer_record(line.as_bytes()),
+            PeerRecord {
+                acked: PeerAcked::Record,
+                at: Some(1_798_175_791),
+                why: Some("drbd_cleared_freeze".into()),
+                kept: Some((1_798_175_790, KeptOutcome::Resynced)),
+                guests_on_sr: PeerGuests::Count(0),
+            }
+        );
+        b.set_guests_on_sr(Some(3));
+        assert_eq!(
+            parse_peer_record(b.wire_line().as_bytes()).guests_on_sr,
+            PeerGuests::Count(3)
+        );
+        b.set_guests_on_sr(None);
+        assert_eq!(
+            parse_peer_record(b.wire_line().as_bytes()).guests_on_sr,
+            PeerGuests::Unknown
+        );
+        // A later version's fields on the record line are ignored.
+        assert_eq!(
+            parse_acked(b"1 twinstor1 peer-node data O\nacked=1 at=5 more=x\n"),
+            PeerAcked::Record
+        );
         // A version before the line, a reply cut short, nothing at all.
         assert_eq!(
             parse_acked(b"1 twinstor1 peer-node data O\n"),
@@ -915,10 +1203,16 @@ mod tests {
         );
         assert_eq!(parse_acked(b"1"), PeerAcked::Unreachable);
         assert_eq!(parse_acked(b""), PeerAcked::Unreachable);
+        assert_eq!(parse_peer_record(b""), PeerRecord::unreachable());
+        // An rc.7 peer: the record line, no guest count.
+        let rc7 = parse_peer_record(b"1 twinstor1 peer-node data O\nacked=1\n");
+        assert_eq!(rc7.acked, PeerAcked::Record);
+        assert_eq!(rc7.at, None);
+        assert_eq!(rc7.guests_on_sr, PeerGuests::Absent);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Readers of earlier versions never see the `acked=` line, with or
+    /// Readers of earlier versions never see the lines they do not know, with or
     /// without a probe list and whatever the first line carries. Each reader
     /// below is copied verbatim from git history: the 0.7.7 daemon reads the
     /// first line only (`query_line`, a byte loop that stops at the newline)
@@ -1002,12 +1296,47 @@ mod tests {
                 .unwrap();
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         };
+        // The 0.7.8-rc.7 daemon's reader of the record line, verbatim from
+        // 4d7d2e34 (src/peer_signal.rs `parse_acked`).
+        fn parse_acked_rc7(bytes: &[u8]) -> PeerAcked {
+            if bytes.is_empty() {
+                return PeerAcked::Unreachable;
+            }
+            let text = String::from_utf8_lossy(bytes);
+            let lines: Vec<&str> = text.split('\n').collect();
+            // The last element follows the last newline: never a whole line.
+            let whole = &lines[..lines.len() - 1];
+            match whole
+                .iter()
+                .skip(1)
+                .find_map(|l| l.trim_end().strip_prefix(ACKED_LINE_PREFIX))
+            {
+                Some("1") => PeerAcked::Record,
+                Some("0") => PeerAcked::NoRecord,
+                Some(_) => PeerAcked::Absent,
+                None if whole.is_empty() => PeerAcked::Unreachable,
+                None => PeerAcked::Absent,
+            }
+        }
         let dir = crate::heal_state::test_tmp_dir()
             .join(format!("twinstor-test-acked-old-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let rec = dir.join("acked-while-disconnected");
-        std::fs::write(&rec, "at=1\n").unwrap();
-        for probe in [false, true] {
+        let kept = dir.join("acked-kept-over-peer");
+        std::fs::write(
+            &rec,
+            "at=1798175791\nwhy=DRBD cleared the freeze of this disconnect\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &kept,
+            crate::state_machine::kept_note_body(1_798_175_790, KeptOutcome::Match),
+        )
+        .unwrap();
+        let long_list: Vec<std::net::Ipv4Addr> = (10..18)
+            .map(|n| std::net::Ipv4Addr::new(192, 0, 2, n))
+            .collect();
+        for probe in [0, 1, 8] {
             for (claim, bounce) in [
                 (None, false),
                 (Some(ForkClaim::Won(0x711F_99C5_62B8_1B52)), false),
@@ -1015,16 +1344,27 @@ mod tests {
             ] {
                 let b = test_beacon();
                 b.set_acked_path(rec.to_str().unwrap());
-                if probe {
-                    b.reset_list(&["192.0.2.10".parse().unwrap()]);
+                b.set_kept_path(kept.to_str().unwrap());
+                b.set_guests_on_sr(Some(2));
+                if probe > 0 {
+                    b.reset_list(&long_list[..probe]);
                 }
                 b.set_gateway(true);
                 b.set_backing(crate::drbd::BackingMeta::Attached);
                 b.set_claim(claim);
                 b.set_bouncing(bounce);
                 let with = b.wire_line();
-                assert!(with.contains("acked=1"), "{with}");
-                let without = with.replace("acked=1\n", "");
+                assert!(with.contains("acked=1\nacked_at="), "{with}");
+                assert!(with.contains("acked_kept="), "{with}");
+                assert!(with.ends_with("guests_on_sr=2\n"), "{with}");
+                // What a 0.7.7 to rc.6 responder served: the first line and
+                // the probe line.
+                let without: String = with
+                    .split_inclusive('\n')
+                    .enumerate()
+                    .filter(|(i, l)| *i == 0 || l.starts_with("probe="))
+                    .map(|(_, l)| l)
+                    .collect();
                 let tag = format!("probe={probe} claim={claim:?} bounce={bounce}");
                 // 0.7.7 daemon.
                 let first = first_line_077(with.as_bytes());
@@ -1041,7 +1381,19 @@ mod tests {
                     crate::client_probe::parse_reply(without.as_bytes()),
                     "{tag}"
                 );
-                // Handlers 0.7.7 to rc.6.
+                // rc.7 daemon: still reads the record flag, both ways.
+                assert_eq!(parse_acked_rc7(with.as_bytes()), PeerAcked::Record, "{tag}");
+                let no_record = with
+                    .replace("acked=1\n", "acked=0\n")
+                    .split_inclusive('\n')
+                    .filter(|l| !l.starts_with("acked_at="))
+                    .collect::<String>();
+                assert_eq!(
+                    parse_acked_rc7(no_record.as_bytes()),
+                    PeerAcked::NoRecord,
+                    "{tag}"
+                );
+                // Handlers 0.7.7 to rc.8 (these readers are unchanged).
                 assert_eq!(run_handler(&with), run_handler(&without), "{tag}");
                 let expect_bounce = if bounce { "bounce" } else { "nobounce" };
                 assert!(run_handler(&with).starts_with(expect_bounce), "{tag}");
@@ -1266,12 +1618,21 @@ mod tests {
         let b = test_beacon();
         b.set_gateway(true);
         b.set_backing(crate::drbd::BackingMeta::Attached);
-        assert_eq!(b.wire_line(), "1 twinstor1 peer-node data O\nacked=0\n");
+        assert_eq!(
+            b.wire_line(),
+            "1 twinstor1 peer-node data O\nacked=0\nguests_on_sr=?\n"
+        );
         b.set_bouncing(true);
-        assert_eq!(b.wire_line(), "1 twinstor1 peer-node data O B\nacked=0\n");
+        assert_eq!(
+            b.wire_line(),
+            "1 twinstor1 peer-node data O B\nacked=0\nguests_on_sr=?\n"
+        );
         assert_eq!(b.wire_line().as_bytes()[0], b'1');
         b.set_bouncing(false);
-        assert_eq!(b.wire_line(), "1 twinstor1 peer-node data O\nacked=0\n");
+        assert_eq!(
+            b.wire_line(),
+            "1 twinstor1 peer-node data O\nacked=0\nguests_on_sr=?\n"
+        );
     }
 
     #[test]
@@ -1281,27 +1642,30 @@ mod tests {
         b.set_backing(crate::drbd::BackingMeta::Attached);
         assert_eq!(
             b.wire_line(),
-            "1 twinstor1 peer-node data O\nacked=0\n",
+            "1 twinstor1 peer-node data O\nacked=0\nguests_on_sr=?\n",
             "no claim outside an episode"
         );
         b.set_claim(Some(ForkClaim::Yielded(0x35F4_1E02_F8DB_6890)));
         assert_eq!(
             b.wire_line(),
-            "1 twinstor1 peer-node data O Y35F41E02F8DB6890\nacked=0\n"
+            "1 twinstor1 peer-node data O Y35F41E02F8DB6890\nacked=0\nguests_on_sr=?\n"
         );
         b.set_bouncing(true);
         assert_eq!(
             b.wire_line(),
-            "1 twinstor1 peer-node data O Y35F41E02F8DB6890 B\nacked=0\n"
+            "1 twinstor1 peer-node data O Y35F41E02F8DB6890 B\nacked=0\nguests_on_sr=?\n"
         );
         b.set_bouncing(false);
         b.set_claim(Some(ForkClaim::Won(1)));
         assert_eq!(
             b.wire_line(),
-            "1 twinstor1 peer-node data O W0000000000000001\nacked=0\n"
+            "1 twinstor1 peer-node data O W0000000000000001\nacked=0\nguests_on_sr=?\n"
         );
         b.set_claim(None);
-        assert_eq!(b.wire_line(), "1 twinstor1 peer-node data O\nacked=0\n");
+        assert_eq!(
+            b.wire_line(),
+            "1 twinstor1 peer-node data O\nacked=0\nguests_on_sr=?\n"
+        );
     }
 
     #[test]

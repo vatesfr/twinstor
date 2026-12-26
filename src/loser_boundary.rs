@@ -638,6 +638,88 @@ pub fn classify_record(
     }
 }
 
+/// What to do with an owed guest XAPI records as `suspended`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SuspendedAction {
+    /// Not suspended: the start goes ahead as usual.
+    NotSuspended,
+    /// Suspended with no suspend image to resume from: reset it to halted
+    /// (`xe vm-shutdown --force`), then start it.
+    Reset,
+    /// Suspended with a suspend image: someone may have suspended it on
+    /// purpose, so it is never touched.
+    KeepImage(String),
+    /// An operation runs on it (a suspend or resume in progress).
+    Busy(String),
+    /// XAPI did not answer one of the reads.
+    Unknown(String),
+    /// Already reset this many times by this daemon and still suspended.
+    CapReached(u32),
+}
+
+/// Resets to halted of one suspended guest with no suspend image, per
+/// daemon life, before the restart only reports it.
+pub const SUSPENDED_RESET_MAX: u32 = 3;
+
+/// The action for an owed guest from XAPI's `power-state`,
+/// `suspend-VDI-uuid` and `current-operations` (`None`: no answer) and the
+/// resets already done. Seen on the arbitrated rig: after the boundary's
+/// hypervisor poweroff and a destroy, xenopsd read the gone domain as
+/// suspended and XAPI recorded it so with no suspend image; every `vm-start`
+/// then failed (a start needs halted) until a forced shutdown reset it.
+/// XAPI sets a suspend image before the suspend itself and destroys it on a
+/// failed suspend, so "suspended with none" is no guest anyone can resume.
+/// A dangling image reference reads `<not in database>` like a null one.
+/// Pure.
+pub fn suspended_action(
+    power: Option<&str>,
+    suspend_vdi: Option<&str>,
+    current_ops: Option<&str>,
+    resets: u32,
+) -> SuspendedAction {
+    if power != Some("suspended") {
+        return SuspendedAction::NotSuspended;
+    }
+    let Some(vdi) = suspend_vdi.map(str::trim) else {
+        return SuspendedAction::Unknown("XAPI did not report its suspend image".into());
+    };
+    if !matches!(vdi, "" | "<not in database>" | "OpaqueRef:NULL") {
+        return SuspendedAction::KeepImage(vdi.to_string());
+    }
+    let Some(ops) = current_ops.map(str::trim) else {
+        return SuspendedAction::Unknown("XAPI did not report its current operations".into());
+    };
+    if !ops.is_empty() {
+        return SuspendedAction::Busy(ops.to_string());
+    }
+    if resets >= SUSPENDED_RESET_MAX {
+        return SuspendedAction::CapReached(resets);
+    }
+    SuspendedAction::Reset
+}
+
+/// The restart failure for a suspended guest that is not reset (`None` for
+/// `NotSuspended` and `Reset`).
+pub fn suspended_refusal(a: &SuspendedAction, uuid: &str) -> Option<String> {
+    Some(match a {
+        SuspendedAction::NotSuspended | SuspendedAction::Reset => return None,
+        SuspendedAction::KeepImage(vdi) => format!(
+            "XAPI records it suspended with a suspend image (suspend-VDI {vdi}): it may have been \
+             suspended on purpose, so it is left as it is; resume it (`xe vm-resume uuid={uuid}`) \
+             or shut it down (`xe vm-shutdown --force uuid={uuid}`), and the owed restart takes \
+             it from there"
+        ),
+        SuspendedAction::Busy(ops) => {
+            format!("XAPI records it suspended with an operation running ({ops}); retried")
+        }
+        SuspendedAction::Unknown(e) => format!("XAPI records it suspended, but {e}; retried"),
+        SuspendedAction::CapReached(n) => format!(
+            "XAPI still records it suspended with no suspend image after {n} resets to halted by \
+             TwinStor; run `xe vm-shutdown --force uuid={uuid}`, then `xe vm-start uuid={uuid}`"
+        ),
+    })
+}
+
 /// Whether a domain for a guest exists on this host, and in what state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocalDomain {
@@ -3304,6 +3386,129 @@ pub fn restart_host(rec: &Record) -> RestartHost {
 /// after it, at a slower pace; an owed restart is never silently dropped.
 pub const MAX_START_ATTEMPTS: u32 = 10;
 
+/// An owed restart that failed at least once, for `twinstor status`: the
+/// escalation alert alone is easy to miss, and a guest TwinStor stopped
+/// stays down meanwhile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailingRestart {
+    pub guest: GuestRef,
+    pub attempts: u32,
+    /// The last failure in words, when the restart step recorded it.
+    pub last_error: Option<String>,
+    /// When it first failed (unix seconds), when recorded.
+    pub since: Option<u64>,
+}
+
+impl FailingRestart {
+    pub fn label(&self) -> String {
+        guest_label(&self.guest)
+    }
+
+    pub fn detail(&self) -> String {
+        let since = self.since.map_or(String::new(), |t| {
+            format!(
+                ", failing since {}",
+                crate::state_machine::unix_time_text(t)
+            )
+        });
+        format!(
+            "{} failed start attempt{}{since}; last error: {}. TwinStor keeps retrying it{}; \
+             start it by hand if it should run (`xe vm-start uuid={}`).",
+            self.attempts,
+            if self.attempts == 1 { "" } else { "s" },
+            self.last_error.as_deref().unwrap_or("not recorded"),
+            if self.attempts >= MAX_START_ATTEMPTS {
+                " at a slower pace (alerted)"
+            } else {
+                ""
+            },
+            self.guest.uuid
+        )
+    }
+}
+
+/// Where the restart step keeps each failing guest's first failure time and
+/// last error: next to the record, not in it, because the record's parser is
+/// strict (an unknown line fails the whole record), so a new line there
+/// would make an older binary drop the restart obligation after a downgrade.
+fn restart_errors_path(store: &Store) -> PathBuf {
+    let mut p = store.path.clone().into_os_string();
+    p.push(".restart-errors");
+    PathBuf::from(p)
+}
+
+/// Each line: `<uuid> <first failure, unix seconds> <last error>`. Pure.
+fn parse_restart_errors(text: &str) -> Vec<(String, u64, String)> {
+    text.lines()
+        .filter_map(|l| {
+            let mut it = l.splitn(3, ' ');
+            let uuid = it.next()?;
+            let since = it.next()?.parse().ok()?;
+            let err = it.next().unwrap_or("").to_string();
+            looks_like_uuid(uuid).then(|| (uuid.to_ascii_lowercase(), since, err))
+        })
+        .collect()
+}
+
+/// Record (`Some(error)`) or forget (`None`) a guest's restart failure.
+/// Best-effort: status reads it, nothing decides on it.
+fn note_restart_error(store: &Store, uuid: &str, error: Option<&str>) {
+    let path = restart_errors_path(store);
+    let mut rows = std::fs::read_to_string(&path)
+        .map(|t| parse_restart_errors(&t))
+        .unwrap_or_default();
+    let since = rows
+        .iter()
+        .find(|(u, _, _)| same_uuid(u, uuid))
+        .map(|(_, s, _)| *s);
+    rows.retain(|(u, _, _)| !same_uuid(u, uuid));
+    if let Some(e) = error {
+        let one_line: String = e
+            .chars()
+            .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+            .collect();
+        rows.push((
+            uuid.to_ascii_lowercase(),
+            since.unwrap_or_else(crate::heal_state::unix_now),
+            one_line,
+        ));
+    }
+    if rows.is_empty() {
+        let _ = std::fs::remove_file(&path);
+        return;
+    }
+    let body: String = rows
+        .iter()
+        .map(|(u, s, e)| format!("{u} {s} {e}\n"))
+        .collect();
+    let _ = crate::state_machine::write_file_durably(&path.to_string_lossy(), &body);
+}
+
+/// The owed restarts that failed at least once, from the record and the
+/// restart step's notes. Empty when there is no record or it cannot be read
+/// (the malformed record raises its own alert).
+pub fn failing_restarts(store: &Store) -> Vec<FailingRestart> {
+    let Ok(Some(rec)) = store.load() else {
+        return Vec::new();
+    };
+    let notes = std::fs::read_to_string(restart_errors_path(store))
+        .map(|t| parse_restart_errors(&t))
+        .unwrap_or_default();
+    rec.owed
+        .iter()
+        .filter(|o| o.start_tries > 0)
+        .map(|o| {
+            let note = notes.iter().find(|(u, _, _)| same_uuid(u, &o.guest.uuid));
+            FailingRestart {
+                guest: o.guest.clone(),
+                attempts: o.start_tries,
+                last_error: note.map(|(_, _, e)| e.clone()).filter(|e| !e.is_empty()),
+                since: note.map(|(_, s, _)| *s),
+            }
+        })
+        .collect()
+}
+
 /// One owed-restart step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RestartTick {
@@ -3360,7 +3565,11 @@ pub async fn run_restarts_ext(
 ) -> RestartTick {
     let mut rec = match store.load() {
         Ok(Some(r)) => r,
-        Ok(None) => return RestartTick::Idle,
+        Ok(None) => {
+            // The obligation is over: its failure notes go with it.
+            let _ = std::fs::remove_file(restart_errors_path(store));
+            return RestartTick::Idle;
+        }
         Err(e) => return RestartTick::Malformed(e),
     };
     // This step runs off the daemon tick, across long awaits: it works on
@@ -3590,6 +3799,14 @@ pub async fn run_restarts_ext(
     if failed {
         o.start_tries = o.start_tries.saturating_add(1);
     }
+    note_restart_error(
+        store,
+        &o.guest.uuid,
+        match &outcome {
+            StartOutcome::Failed(why) => Some(why.as_str()),
+            _ => None,
+        },
+    );
     delta.guest = Some((o.guest.uuid.clone(), failed));
     let remaining = match delta.apply(store) {
         Ok(Some(n)) => n,
@@ -3899,6 +4116,9 @@ pub struct RealGuests {
     drbd: crate::drbd::DrbdController,
     /// The peer's storage address (which multipath path is this node's own).
     peer_ip: String,
+    /// Resets to halted done per guest (`suspended_action`), bounded per
+    /// daemon life.
+    suspended_resets: std::sync::Mutex<std::collections::HashMap<String, u32>>,
 }
 
 #[cfg_attr(test, allow(dead_code))]
@@ -3908,6 +4128,67 @@ impl RealGuests {
             iqn: config.iscsi.target_iqn.clone(),
             drbd: crate::drbd::DrbdController::new(config),
             peer_ip: config.network.peer_address.to_string(),
+            suspended_resets: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    async fn suspended_read(&self, g: &GuestRef) -> SuspendedAction {
+        let power = crate::xapi::vm_power_state(&g.uuid).await;
+        if power.as_deref() != Some("suspended") {
+            return suspended_action(power.as_deref(), None, None, 0);
+        }
+        let vdi = crate::xapi::vm_param(&g.uuid, "suspend-VDI-uuid", None).await;
+        let ops = crate::xapi::vm_param(&g.uuid, "current-operations", None).await;
+        let resets = self
+            .suspended_resets
+            .lock()
+            .map(|m| m.get(&g.uuid.to_ascii_lowercase()).copied().unwrap_or(0))
+            .unwrap_or(0);
+        suspended_action(power.as_deref(), vdi.as_deref(), ops.as_deref(), resets)
+    }
+
+    /// An owed guest XAPI records as suspended with no suspend image (see
+    /// `suspended_action`): reset it to halted, so the start can run.
+    /// `Some(outcome)` when the start must not run now.
+    async fn reset_suspended_without_image(&self, g: &GuestRef) -> Option<StartOutcome> {
+        let first = self.suspended_read(g).await;
+        if first != SuspendedAction::Reset {
+            return suspended_refusal(&first, &g.uuid).map(StartOutcome::Failed);
+        }
+        // Read again after a moment: a state seen once may still be moving
+        // (a resume or a crash action that has not registered yet).
+        tokio::time::sleep(STALE_SETTLE).await;
+        let again = self.suspended_read(g).await;
+        if again != SuspendedAction::Reset {
+            return suspended_refusal(&again, &g.uuid).map(StartOutcome::Failed);
+        }
+        let n = self
+            .suspended_resets
+            .lock()
+            .map(|mut m| {
+                let n = m.entry(g.uuid.to_ascii_lowercase()).or_insert(0);
+                *n += 1;
+                *n
+            })
+            .unwrap_or(SUSPENDED_RESET_MAX);
+        warn!(heal_event = "suspended_without_image", step = "reset", vm = %guest_label(g),
+              reset = n, max = SUSPENDED_RESET_MAX,
+              "an owed guest this node powered off is recorded suspended with no suspend image \
+               (nothing to resume from): resetting it to halted with xe vm-shutdown --force, then \
+               starting it");
+        let ok = crate::xapi::hard_shutdown_vm(&g.uuid).await;
+        let after = crate::xapi::vm_power_state(&g.uuid).await;
+        info!(heal_event = "suspended_without_image", step = "reset_done", vm = %guest_label(g),
+              ok, power_after = ?after,
+              "reset of a suspended guest with no suspend image");
+        match after.as_deref() {
+            Some("halted") => None,
+            other => Some(StartOutcome::Failed(format!(
+                "XAPI recorded it suspended with no suspend image; `xe vm-shutdown --force` {} \
+                 and it reads {} now; retried",
+                if ok { "returned" } else { "failed" },
+                other.unwrap_or("unknown")
+            ))),
         }
     }
 
@@ -4335,6 +4616,9 @@ impl GuestControl for RealGuests {
             Ok(Some(o)) => return o,
             Ok(None) => {}
             Err(e) => return StartOutcome::Failed(e),
+        }
+        if let Some(o) = self.reset_suspended_without_image(g).await {
+            return o;
         }
         let why = match crate::xapi::start_vm_on(&g.uuid, target_host).await {
             Ok(()) => return StartOutcome::Started,
@@ -8438,17 +8722,104 @@ pid=674526 minor=3 state=0x100 args=vhd:/dev/VG_XenStorage-69d74be5-f2e1-6989-dd
             ctl.calls(),
             ["start a on peer", "start b on peer", "start c on peer"]
         );
+        // `twinstor status` names the failing guest, its attempts and the
+        // last error.
+        let f = failing_restarts(&s);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!((f[0].guest.name.as_str(), f[0].attempts), ("c", 1));
+        assert_eq!(f[0].last_error.as_deref(), Some("no room"));
+        let since = f[0].since.expect("first failure time");
+        assert!(
+            f[0].detail().contains("last error: no room"),
+            "{}",
+            f[0].detail()
+        );
         // Far past the escalation threshold the obligation is still there.
+        *ctl.start.lock().unwrap() = vec![StartOutcome::Failed("still\nno room".into())];
         for _ in 0..MAX_START_ATTEMPTS + 2 {
             let _ = run_restarts(&ctl, &s, false, false).await;
         }
         assert!(s.exists(), "an owed restart is never silently dropped");
+        let f = failing_restarts(&s);
+        assert!(f[0].attempts > MAX_START_ATTEMPTS, "{f:?}");
+        assert_eq!(f[0].last_error.as_deref(), Some("still no room"));
+        assert_eq!(f[0].since, Some(since), "the first failure time is kept");
+        assert!(f[0].detail().contains("slower pace"), "{}", f[0].detail());
         *ctl.start.lock().unwrap() = vec![StartOutcome::Started];
         assert!(matches!(
             run_restarts(&ctl, &s, false, false).await,
             RestartTick::Step { remaining: 0, .. }
         ));
         assert!(!s.exists(), "nothing owed: record cleared");
+        assert!(failing_restarts(&s).is_empty());
+        assert!(
+            !restart_errors_path(&s).exists(),
+            "a started guest's note goes with it"
+        );
+    }
+
+    /// A guest XAPI records as suspended: reset only with no suspend image,
+    /// no operation running, and fewer than the bounded resets; never with
+    /// an image; an unanswered read never resets.
+    #[test]
+    fn only_a_suspended_guest_with_no_image_is_reset() {
+        use SuspendedAction as A;
+        let none = Some("<not in database>");
+        assert_eq!(
+            suspended_action(Some("halted"), None, None, 0),
+            A::NotSuspended
+        );
+        assert_eq!(
+            suspended_action(Some("running"), none, Some(""), 0),
+            A::NotSuspended
+        );
+        assert_eq!(suspended_action(None, None, None, 0), A::NotSuspended);
+        assert_eq!(
+            suspended_action(Some("suspended"), none, Some(""), 0),
+            A::Reset
+        );
+        assert_eq!(
+            suspended_action(Some("suspended"), Some(""), Some(""), 2),
+            A::Reset
+        );
+        assert_eq!(
+            suspended_action(Some("suspended"), Some("OpaqueRef:NULL"), Some(""), 0),
+            A::Reset
+        );
+        let vdi = "c969350b-89d6-4021-9c0c-a2b1f7fdddcd";
+        assert_eq!(
+            suspended_action(Some("suspended"), Some(vdi), Some(""), 0),
+            A::KeepImage(vdi.into())
+        );
+        assert!(matches!(
+            suspended_action(Some("suspended"), none, Some("resume"), 0),
+            A::Busy(_)
+        ));
+        assert!(matches!(
+            suspended_action(Some("suspended"), None, Some(""), 0),
+            A::Unknown(_)
+        ));
+        assert!(matches!(
+            suspended_action(Some("suspended"), none, None, 0),
+            A::Unknown(_)
+        ));
+        assert_eq!(
+            suspended_action(Some("suspended"), none, Some(""), SUSPENDED_RESET_MAX),
+            A::CapReached(SUSPENDED_RESET_MAX)
+        );
+        let uuid = "77ae345e-5024-76bb-79fb-6322bf55f65b";
+        assert_eq!(suspended_refusal(&A::Reset, uuid), None);
+        let keep = suspended_refusal(&A::KeepImage(vdi.into()), uuid).unwrap();
+        assert!(keep.contains("left as it is"), "{keep}");
+        assert!(
+            keep.contains(&format!("xe vm-resume uuid={uuid}")),
+            "{keep}"
+        );
+        let cap = suspended_refusal(&A::CapReached(3), uuid).unwrap();
+        assert!(
+            cap.contains(&format!("xe vm-shutdown --force uuid={uuid}")),
+            "{cap}"
+        );
     }
 
     #[tokio::test]

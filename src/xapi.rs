@@ -1048,6 +1048,15 @@ pub async fn disable_local_host() -> bool {
 #[cfg_attr(test, allow(dead_code))]
 pub async fn local_guests_on_sr(sr: &str) -> Option<Vec<crate::loser_boundary::GuestRef>> {
     let host = local_host_uuid().await?;
+    guests_on_sr_of_host(&host, sr).await
+}
+
+/// [`local_guests_on_sr`] for any host of the pool (XAPI host uuid).
+#[cfg_attr(test, allow(dead_code))]
+pub async fn guests_on_sr_of_host(
+    host: &str,
+    sr: &str,
+) -> Option<Vec<crate::loser_boundary::GuestRef>> {
     let vms = xe_raw(&[
         "vm-list",
         &format!("resident-on={host}"),

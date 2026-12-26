@@ -1244,6 +1244,21 @@ pub struct UnfrozenWindow {
     /// The reconnect was `no-sync by rule=reconnected` with these `bits:`
     /// (self, peer): DRBD dropped that many out-of-sync blocks unsynced.
     pub no_sync_bits: Option<(u64, u64)>,
+    /// DRBD's stale after-fencing step cleared the fencing suspend while a
+    /// user suspend still held the I/O (`susp-io( user,fencing -> user )`),
+    /// which also clears the pending new data generation, and a later lift
+    /// while still disconnected ran with no `new current UUID` line between
+    /// the two: this copy then served under its old generation.
+    pub unguarded_lift: bool,
+}
+
+impl UnfrozenWindow {
+    /// Whether this host's copy took the writes of the interval (and so is
+    /// the one whose blocks the repair copies to the peer): it ran unfrozen
+    /// itself, or the closing handshake dropped bits on this side.
+    pub fn took_writes_here(&self) -> bool {
+        self.stale_clear || self.unguarded_lift || self.no_sync_bits.is_some_and(|(s, _)| s > 0)
+    }
 }
 
 /// The interval `scan_unfrozen_windows` is in: the window so far, whether a
@@ -1256,6 +1271,10 @@ struct OpenWindow {
     self_bits: Option<u64>,
     peer_bits: Option<u64>,
     no_sync: bool,
+    /// A stale clear that left a user suspend in place, waiting for a lift.
+    held_clear: bool,
+    /// A new data generation was started since that clear.
+    rotated: bool,
 }
 
 /// The kernel stamp of a raw `dmesg` line (`[ 1433.324123] ...`).
@@ -1290,12 +1309,15 @@ pub fn scan_unfrozen_windows(dmesg: &str, resource: &str) -> Vec<UnfrozenWindow>
                     reconnected_at: None,
                     stale_clear: false,
                     no_sync_bits: None,
+                    unguarded_lift: false,
                 },
                 answered: false,
                 acted: false,
                 self_bits: None,
                 peer_bits: None,
                 no_sync: false,
+                held_clear: false,
+                rotated: false,
             });
             continue;
         }
@@ -1315,14 +1337,29 @@ pub fn scan_unfrozen_windows(dmesg: &str, resource: &str) -> Vec<UnfrozenWindow>
             }
         } else if line.contains(&resource_level)
             && line.contains("susp-io( ")
-            && line.contains(" -> no )")
             && line.contains("[after-fencing]")
             && !o.answered
         {
-            o.w.stale_clear = true;
+            if line.contains(" -> no )") {
+                o.w.stale_clear = true;
+            } else {
+                // Cleared under a hold: nothing ran unfrozen yet, but the
+                // pending generation went with the fencing suspend.
+                o.held_clear = true;
+                o.rotated = false;
+            }
+        } else if line.contains(&resource_level)
+            && line.contains("susp-io( ")
+            && line.contains(" -> no )")
+            && o.held_clear
+            && !o.rotated
+        {
+            o.w.unguarded_lift = true;
         } else if let Some(record) = line.split_once(&volume).map(|(_, r)| r) {
             let message = record.split_once(": ").map_or("", |(_, m)| m.trim());
-            if let Some((is_peer, g)) = parse_gen_line(message) {
+            if message.starts_with("new current UUID") {
+                o.rotated = true;
+            } else if let Some((is_peer, g)) = parse_gen_line(message) {
                 if is_peer {
                     o.peer_bits = Some(g.bits);
                 } else {
@@ -1348,12 +1385,25 @@ pub fn scan_unfrozen_windows(dmesg: &str, resource: &str) -> Vec<UnfrozenWindow>
             if no_sync && (bits.0 > 0 || bits.1 > 0) {
                 w.no_sync_bits = Some(bits);
             }
-            if !acted && (w.stale_clear || w.no_sync_bits.is_some()) {
+            if !acted && (w.stale_clear || w.unguarded_lift || w.no_sync_bits.is_some()) {
                 out.push(w);
             }
         }
     }
     out
+}
+
+/// Whether this boot's kernel log shows this copy entering a resync as its
+/// target (`repl( ... -> WFBitMapT )` or `-> SyncTarget )` of the resource's
+/// volume) at a kernel stamp later than `since`. Pure.
+pub fn sync_target_since(dmesg: &str, resource: &str, since: f64) -> bool {
+    let volume = format!("drbd {resource}/");
+    dmesg.lines().any(|l| {
+        l.contains(&volume)
+            && l.contains("repl( ")
+            && (l.contains("-> WFBitMapT )") || l.contains("-> SyncTarget )"))
+            && kernel_stamp(l).is_some_and(|t| t > since)
+    })
 }
 
 /// The bitmap generation of a `drbdsetup get-gi` line (its second field):
@@ -3349,6 +3399,68 @@ exists path name:twinstor-data peer-node-id:1 conn-name:twinstor-2 local:ipv4:19
 [  955.000003] drbd twinstor-data/0 drbd0 twinstor-2: uuid_compare()=no-sync by rule=reconnected
 [  955.100000] drbd twinstor-data twinstor-2: conn( Connecting -> Connected ) peer( Unknown -> Primary ) [connected]
 ";
+
+    /// A stale clear under a hold ("-> user"), then a lift while still
+    /// disconnected with no new generation between them: reported. With the
+    /// generation guard's (or DRBD's) "new current UUID" line before the
+    /// lift: not reported. A held clear followed by the reconnect alone (no
+    /// lift): not reported.
+    #[test]
+    fn a_lift_after_a_clear_under_a_hold_is_found_only_without_a_new_generation() {
+        let base = "\
+[  940.100001] drbd twinstor-data twinstor-2: conn( Connected -> NetworkFailure ) peer( Primary -> Unknown )
+[  940.100100] drbd twinstor-data: susp-io( user,fencing -> user ) [after-fencing]
+[  941.000000] drbd twinstor-data twinstor-2: helper command: /sbin/drbdadm fence-peer
+LIFT[  950.000000] drbd twinstor-data/0 drbd0 twinstor-2: uuid_compare()=bitmap-self
+[  950.100000] drbd twinstor-data twinstor-2: conn( Connecting -> Connected ) peer( Unknown -> Primary ) [connected]
+";
+        let unguarded = base.replace(
+            "LIFT",
+            "[  945.000000] drbd twinstor-data: susp-io( user -> no ) [resume-io]\n",
+        );
+        let found = scan_unfrozen_windows(&unguarded, "twinstor-data");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].unguarded_lift && !found[0].stale_clear);
+        assert!(found[0].took_writes_here());
+        let guarded = base.replace(
+            "LIFT",
+            "[  944.900000] drbd twinstor-data/0 drbd0: new current UUID: 1111222233334444 weak: FFFFFFFFFFFFFFFD\n\
+             [  945.000000] drbd twinstor-data: susp-io( user -> no ) [resume-io]\n",
+        );
+        assert!(scan_unfrozen_windows(&guarded, "twinstor-data").is_empty());
+        let no_lift = base.replace("LIFT", "");
+        assert!(scan_unfrozen_windows(&no_lift, "twinstor-data").is_empty());
+    }
+
+    #[test]
+    fn the_bitmap_generation_and_a_resync_as_target_are_read_from_their_lines() {
+        assert_eq!(
+            parse_gi_bitmap(
+                "5F12914C7723CBA1:0000000000000000:C02ABC42EBB4E4C4:0AC12B31A9D35152:1:1:0:0:0:0:0:0:0:1:0:1\n"
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            parse_gi_bitmap("1111222233334444:5F12914C7723CBA1:0:0:1:1:0:0:0:0:0:0:0:1:0:1"),
+            Some(0x5F12_914C_7723_CBA1)
+        );
+        for bad in [
+            "",
+            "No such peer device",
+            "5F12:0000",
+            "exists connection name:x",
+        ] {
+            assert_eq!(parse_gi_bitmap(bad), None, "{bad}");
+        }
+        let log = "\
+[  100.000000] drbd twinstor-data/0 drbd0 demo-2: repl( Established -> WFBitMapT )
+[  200.000000] drbd twinstor-data/0 drbd0 demo-2: repl( Established -> WFBitMapS )
+[  300.000000] drbd twinstor-other/0 drbd1 demo-2: repl( WFBitMapT -> SyncTarget )
+";
+        assert!(sync_target_since(log, "twinstor-data", 99.0));
+        assert!(!sync_target_since(log, "twinstor-data", 100.0));
+        assert!(!sync_target_since(log, "twinstor-data", 150.0));
+    }
 
     #[test]
     fn an_unfrozen_window_closed_by_a_no_sync_reconnect_is_found() {

@@ -150,6 +150,49 @@ enum Command {
         #[arg(long, default_value_t = false)]
         discard_kept_copy: bool,
     },
+    /// Compare the two copies and resync what differs from this one, after it
+    /// ran unfrozen for a moment while the hosts were disconnected
+    ///
+    /// Run it on the host whose `twinstor status` names a record of writes
+    /// acknowledged while the hosts were disconnected (DRBD 9.2.16 can lift
+    /// the freeze of a disconnect by itself, and its next reconnect can call
+    /// the copies identical without copying those writes). Needs the pair
+    /// Connected with both copies UpToDate. It runs DRBD's online verify
+    /// (read-only, with progress); if blocks differ it resyncs them from this
+    /// copy to the peer (both hosts keep serving), then clears the record; if
+    /// none differ it clears the record and says so. It refuses when the peer
+    /// holds such a record too (see --keep-this-copy), or cannot say, and
+    /// while a guest that ran here at the record's time now runs on the
+    /// peer. Without a record here, or with --verify-only, it only compares.
+    /// Safe to interrupt: DRBD finishes the verify, and a run after a link
+    /// drop starts over.
+    #[command(display_order = 5)]
+    VerifyAndRepair {
+        /// Compare only: report how many blocks differ, resync nothing,
+        /// clear nothing.
+        #[arg(long, default_value_t = false)]
+        verify_only: bool,
+        /// Both hosts hold a record: keep this host's copy. The writes the
+        /// other host acknowledged alone in its interval are given up where
+        /// the copies differ. Refused unless the other host runs no guest
+        /// with a disk on the TwinStor SR (checked before the verify and
+        /// again right before the resync); asks for a typed confirmation.
+        #[arg(long, default_value_t = false)]
+        keep_this_copy: bool,
+        /// The record does not list the guests that ran here at its time (or
+        /// XAPI cannot say where they run now): proceed on your word that
+        /// none of them runs on the peer.
+        #[arg(long, default_value_t = false)]
+        guests_checked: bool,
+        /// Skip the confirmation prompt of --keep-this-copy (the refusals
+        /// still apply).
+        #[arg(long, default_value_t = false)]
+        yes: bool,
+        /// Stop waiting after this many minutes without verify or resync
+        /// progress (DRBD carries on).
+        #[arg(long, default_value_t = 10)]
+        stall_minutes: u64,
+    },
     /// Show cluster and storage health at a glance (--json / --plain for scripts)
     ///
     /// One-line verdict first (healthy / degraded / critical), then DRBD,
@@ -413,6 +456,7 @@ pub fn print_overview() {
     println!("  replace-backing        re-point at a replaced backing disk, start the resync");
     println!("  failback-replication   move replication back to the direct link now");
     println!("  regenerate-config      refresh the DRBD resource file after an upgrade");
+    println!("  verify-and-repair      compare both copies and resync what differs (see status)");
     println!();
     println!("`twinstor --help` lists all commands; `twinstor <command> --help` explains each.");
 }
@@ -558,6 +602,21 @@ impl Cli {
                         yes,
                         discard_kept_copy,
                     } => run_discard_and_resync(config, yes, discard_kept_copy).await,
+                    Command::VerifyAndRepair {
+                        verify_only,
+                        keep_this_copy,
+                        guests_checked,
+                        yes,
+                        stall_minutes,
+                    } => {
+                        let mode = crate::repair::Mode {
+                            verify_only,
+                            keep_this_copy,
+                            guests_checked,
+                            yes,
+                        };
+                        crate::repair::run(&config, mode, stall_minutes).await
+                    }
                     Command::SupportBundle { output } => {
                         crate::diagnostics::run(&config, &config_path, output).await
                     }
@@ -828,17 +887,6 @@ async fn run_discard_and_resync(
             _ => (None, false),
         };
         let scan = guests.local_scan().await;
-        if std::path::Path::new(&crate::state_machine::acked_record_marker()).exists()
-            && !discard_kept_copy
-        {
-            return Err(crate::render::CliError::new(
-                "this copy acknowledged writes while the hosts were disconnected, which the peer \
-                 may lack (/var/lib/twinstor/acked-while-disconnected); discarding it here loses \
-                 them",
-                "keep this copy: run this on the other node instead; if you decided to give up \
-                 these writes anyway, re-run with --discard-kept-copy",
-            ));
-        }
         match discard_refusal(
             daemon_may_be_running(&daemon),
             status.as_ref().map(|s| s.connection),
@@ -994,9 +1042,16 @@ async fn run_discard_and_resync(
         crate::render::CliError::new(what, next)
     })?;
 
-    // The operator decided to give this copy up: the record of writes it
-    // acknowledged while disconnected no longer guards it.
-    let _ = std::fs::remove_file(crate::state_machine::acked_record_marker());
+    // The operator decided to give this copy up: the writes its record names
+    // (acknowledged while disconnected, possibly lacking on the peer) go
+    // with it, so the record goes too, and is said so.
+    if std::fs::remove_file(crate::state_machine::acked_record_marker()).is_ok() {
+        println!(
+            "this copy's record of writes acknowledged while the hosts were disconnected is \
+             removed: those writes, if {} lacks them, are given up with this copy",
+            config.node.peer
+        );
+    }
     let armed = discard_armed_note(&crate::state_machine::operator_discard_marker());
     // Disk handles left on the SR by guests destroyed earlier (a crash
     // boundary, a manual `xl destroy`): XAPI's storage layer keeps their
@@ -1795,6 +1850,7 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
         ha_enabled,
         capacity,
         res_version,
+        peer_record,
     ) = tokio::join!(
         // DRBD status
         async { drbd.status().await.ok() },
@@ -1886,7 +1942,11 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
                 .ok()
                 .map(|text| crate::setup::res_config_version(&text))
         },
+        // The peer's record of writes acknowledged while disconnected (its
+        // beacon's `acked=` line), for the record lines below.
+        crate::state_machine::read_peer_record(&config)
     );
+    let peer_acked = peer_record.acked;
     let arbitrated = !direct_ips.is_empty();
     // No capacity: XAPI did not answer, or there is no SR yet (between the
     // two hosts' setup steps). Only a positive answer reads as the latter.
@@ -2210,7 +2270,29 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
     // healthy, whatever storage says.
     let ha_view_degrades =
         partition_view_status().filter(|(v, _)| crate::arbitration::degrades_health(v));
+    // A record of writes acknowledged while disconnected, on either host:
+    // the copies may differ, so the peer is not a redundant copy of this one
+    // until the repair has run, whatever DRBD says.
+    let own_record = std::fs::read_to_string(crate::state_machine::acked_record_marker())
+        .ok()
+        .map(|t| crate::state_machine::parse_acked_record(&t));
+    let record_reason = acked_record_headline(
+        &config.node.name,
+        &config.node.peer,
+        own_record.is_some(),
+        peer_acked,
+    );
+    // An owed guest restart that keeps failing (the loser boundary's): a
+    // guest TwinStor stopped is still down.
+    let owed_failing = crate::loser_boundary::failing_restarts(&crate::loser_boundary::Store::new(
+        crate::loser_boundary::default_record_path(),
+    ));
+    let owed_escalated = owed_failing
+        .iter()
+        .any(|f| f.attempts >= crate::loser_boundary::MAX_START_ATTEMPTS);
     let degraded = ha_view_degrades.is_some()
+        || record_reason.is_some()
+        || owed_escalated
         || drbd_sev > Sev::Good
         || readiness_sev > Sev::Good
         || iscsi_active.is_none()
@@ -2254,6 +2336,18 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
                 .to_string()
             } else if let Some(h) = &heal {
                 format!("auto-heal in progress: {}", h.summary)
+            } else if let Some(r) = &record_reason {
+                r.clone()
+            } else if let Some(f) = owed_failing
+                .iter()
+                .find(|f| f.attempts >= crate::loser_boundary::MAX_START_ATTEMPTS)
+            {
+                format!(
+                    "a guest TwinStor stopped is still down: {} not restarted after {} attempts \
+                     (see owed restart)",
+                    f.label(),
+                    f.attempts
+                )
             } else if ha_enabled == Some(false) {
                 "pool HA disabled (no automatic host failover)".to_string()
             } else if ha_enabled.is_none() {
@@ -2412,6 +2506,17 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
         }
         if std::path::Path::new(&crate::state_machine::acked_record_marker()).exists() {
             println!("acked_while_disconnected\ttrue");
+        }
+        println!(
+            "peer_acked_while_disconnected\t{}",
+            peer_acked_key(peer_acked)
+        );
+        for f in &owed_failing {
+            println!(
+                "owed_restart_failing\t{} attempts={}",
+                f.label(),
+                f.attempts
+            );
         }
         if let Some(v) = res_version {
             println!("config_deployed\t{v}");
@@ -2682,9 +2787,14 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
     match &readiness {
         crate::readiness::Readiness::Ready => {
             println!(
-                "{}readiness:   {} (local serving, peer redundant)",
+                "{}readiness:   {} ({})",
                 st.marker(Sev::Good),
-                st.paint(Sev::Good, "ready")
+                st.paint(Sev::Good, "ready"),
+                if record_reason.is_some() {
+                    "local serving; the copies may differ, see acked writes"
+                } else {
+                    "local serving, peer redundant"
+                }
             );
         }
         other => {
@@ -2749,19 +2859,51 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
             ),
         }
     }
-    if let Ok(text) = std::fs::read_to_string(crate::state_machine::acked_record_marker()) {
-        let rec = crate::state_machine::parse_acked_record(&text);
+    // The record lines: this host's own record, the peer's (from its
+    // beacon), or both, each in the words of what was read, never a claim
+    // about a state not read.
+    let own = own_record;
+    if let Some(line) = acked_status_text(
+        &config.node.name,
+        &config.node.peer,
+        own.as_ref(),
+        &peer_record,
+    ) {
         println!();
         println!(
             "{}acked writes: {}",
-            st.marker(Sev::Bad),
+            st.marker(Sev::Warn),
             st.paint(
-                Sev::Bad,
-                "this copy acknowledged writes while the hosts were disconnected"
+                Sev::Warn,
+                match (own.is_some(), peer_acked) {
+                    (true, crate::peer_signal::PeerAcked::Record) => {
+                        "each copy may hold writes the other copy lacks"
+                    }
+                    (true, _) => "this copy may hold writes the other copy lacks",
+                    (false, _) => "the other copy may hold writes this copy lacks",
+                }
             )
         );
-        let line = acked_status_text(&config.node.name, &config.node.peer, &rec);
         for l in crate::client_probe::wrapped(&line, 76).lines() {
+            println!("{g}             {l}");
+        }
+    }
+    // An owed guest restart that failed: the guest, the attempts, the last
+    // error, as the escalation alert names them (the alert alone is easy to
+    // miss, and status said "healthy" throughout).
+    for f in &owed_failing {
+        let sev = if f.attempts >= crate::loser_boundary::MAX_START_ATTEMPTS {
+            Sev::Bad
+        } else {
+            Sev::Warn
+        };
+        println!();
+        println!(
+            "{}owed restart: {}",
+            st.marker(sev),
+            st.paint(sev, &format!("{} not started yet", f.label()))
+        );
+        for l in crate::client_probe::wrapped(&f.detail(), 76).lines() {
             println!("{g}             {l}");
         }
     }
@@ -3760,24 +3902,72 @@ fn client_net_headline(
     }
 }
 
-/// What status says about the acknowledged-while-disconnected record.
-fn acked_status_text(node: &str, peer: &str, r: &crate::state_machine::AckedRecord) -> String {
-    let verify = if r.verify {
-        " No new data generation could be started before the hosts reconnected: run an online \
-         verify (`drbdadm verify`) and resync what it finds."
-    } else {
-        ""
+/// The word `twinstor status --plain` prints for the peer's record.
+fn peer_acked_key(p: crate::peer_signal::PeerAcked) -> &'static str {
+    use crate::peer_signal::PeerAcked;
+    match p {
+        PeerAcked::Record => "true",
+        PeerAcked::NoRecord => "false",
+        PeerAcked::Absent => "unknown-version",
+        PeerAcked::Unreachable => "unreachable",
+    }
+}
+
+/// The headline reason while a record of writes acknowledged while
+/// disconnected stands on either host (`None`: no record known). The peer's
+/// record counts only when its beacon said so.
+fn acked_record_headline(
+    node: &str,
+    peer: &str,
+    own: bool,
+    peer_acked: crate::peer_signal::PeerAcked,
+) -> Option<String> {
+    let peer_has = peer_acked == crate::peer_signal::PeerAcked::Record;
+    let on = match (own, peer_has) {
+        (true, true) => format!("{node} and {peer}"),
+        (true, false) => node.to_string(),
+        (false, true) => peer.to_string(),
+        (false, false) => return None,
     };
-    format!(
-        "This copy ran unfrozen while the hosts were disconnected ({}, recorded at unix time {}), \
-         so it may hold acknowledged writes that the copy on {peer} lacks. TwinStor never \
-         discards this copy automatically while this stands; it clears by itself once {peer} \
-         has resynced from it. To keep this copy ({node}): on {peer} run `twinstor \
-         discard-and-resync`, or the steps of the split-brain wedge below on this node. {}{verify}",
-        r.why.as_deref().unwrap_or("reason not recorded"),
-        r.at,
-        crate::state_machine::both_records_text(node, peer)
-    )
+    Some(format!(
+        "serving; the copies may differ until `twinstor verify-and-repair` has run (record on \
+         {on})"
+    ))
+}
+
+/// What status says about the records of writes acknowledged while
+/// disconnected: this host's (`own`), the peer's (its beacon), or both.
+/// `None` when neither host holds one (or this host holds none and the
+/// peer cannot say). With both, only the two-record text; with the peer's
+/// state unknown, words that say so, never the one-record advice.
+fn acked_status_text(
+    node: &str,
+    peer: &str,
+    own: Option<&crate::state_machine::AckedRecord>,
+    peer_record: &crate::peer_signal::PeerRecord,
+) -> Option<String> {
+    use crate::peer_signal::PeerAcked;
+    match (own, peer_record.acked) {
+        (Some(r), _) => Some(crate::state_machine::own_record_text(
+            node,
+            peer,
+            r,
+            &crate::state_machine::PeerRecordView::of(peer_record),
+        )),
+        (None, PeerAcked::Record) => {
+            let when = crate::state_machine::peer_record_when(peer_record)
+                .map_or(String::new(), |w| format!(" (from {w})"));
+            Some(format!(
+                "{peer} holds a record{when} that its copy ran unfrozen for a moment while the \
+                 hosts were disconnected: writes acknowledged then are on {peer}'s copy, and \
+                 this copy may lack them. Nothing was changed automatically. Until the repair \
+                 has run on {peer}, this copy may lack that interval's writes. Run `twinstor \
+                 verify-and-repair` on {peer} once the pair is Connected and both copies are \
+                 UpToDate (see `twinstor status` there for the interval)."
+            ))
+        }
+        (None, _) => None,
+    }
 }
 
 /// The daemon's split-brain wedge advice, unless DRBD is Connected (the
@@ -4403,6 +4593,95 @@ fn status_fresh(text: &str, max_age_secs: u64) -> Option<()> {
 }
 #[cfg(test)]
 mod tests {
+
+    /// The status block per shape: with a record on both hosts only the
+    /// two-record text, never the one-record advice before it; with the
+    /// peer's state unknown, words that say so; the peer's record alone
+    /// names the host to run the repair on.
+    #[test]
+    fn the_record_block_never_gives_the_one_record_advice_with_a_second_record() {
+        use super::acked_status_text;
+        use crate::peer_signal::{PeerAcked, PeerGuests, PeerRecord};
+        let r = crate::state_machine::parse_acked_record(
+            "at=1798175791\nwhy=DRBD cleared the freeze of this disconnect\n",
+        );
+        let peer = |acked| PeerRecord {
+            acked,
+            at: (acked == PeerAcked::Record).then_some(1_798_175_790),
+            why: (acked == PeerAcked::Record).then(|| "drbd_cleared_freeze".to_string()),
+            kept: None,
+            guests_on_sr: PeerGuests::Count(0),
+        };
+        let advice = "run `twinstor verify-and-repair` on demo-1";
+        let both =
+            acked_status_text("demo-1", "demo-2", Some(&r), &peer(PeerAcked::Record)).unwrap();
+        assert!(!both.contains(advice), "{both}");
+        assert!(
+            both.contains("demo-2 holds such a record too (from about"),
+            "{both}"
+        );
+        assert!(both.contains("--keep-this-copy"), "{both}");
+        assert_eq!(both.matches("ran unfrozen").count(), 1, "{both}");
+        let one =
+            acked_status_text("demo-1", "demo-2", Some(&r), &peer(PeerAcked::NoRecord)).unwrap();
+        assert!(one.contains(advice), "{one}");
+        for (acked, word) in [
+            (PeerAcked::Absent, "does not say"),
+            (PeerAcked::Unreachable, "did not answer"),
+        ] {
+            let t = acked_status_text("demo-1", "demo-2", Some(&r), &peer(acked)).unwrap();
+            assert!(t.contains("is unknown"), "{t}");
+            assert!(t.contains(word), "{t}");
+            assert!(!t.contains(advice), "{t}");
+        }
+        let theirs = acked_status_text("demo-1", "demo-2", None, &peer(PeerAcked::Record)).unwrap();
+        assert!(
+            theirs.contains("`twinstor verify-and-repair` on demo-2"),
+            "{theirs}"
+        );
+        assert!(theirs.contains("(from about 2026-12-25"), "{theirs}");
+        for acked in [
+            PeerAcked::NoRecord,
+            PeerAcked::Absent,
+            PeerAcked::Unreachable,
+        ] {
+            assert_eq!(
+                acked_status_text("demo-1", "demo-2", None, &peer(acked)),
+                None
+            );
+        }
+    }
+
+    /// The headline is degraded while a record stands on either host (the
+    /// peer's only when its beacon said so), and names where.
+    #[test]
+    fn the_headline_names_a_record_on_either_host() {
+        use super::acked_record_headline;
+        use crate::peer_signal::PeerAcked;
+        assert_eq!(
+            acked_record_headline("demo-1", "demo-2", false, PeerAcked::NoRecord),
+            None
+        );
+        for p in [PeerAcked::Absent, PeerAcked::Unreachable] {
+            assert_eq!(acked_record_headline("demo-1", "demo-2", false, p), None);
+        }
+        let own = acked_record_headline("demo-1", "demo-2", true, PeerAcked::Unreachable).unwrap();
+        assert_eq!(
+            own,
+            "serving; the copies may differ until `twinstor verify-and-repair` has run (record \
+             on demo-1)"
+        );
+        assert!(
+            acked_record_headline("demo-1", "demo-2", false, PeerAcked::Record)
+                .unwrap()
+                .ends_with("(record on demo-2)")
+        );
+        assert!(
+            acked_record_headline("demo-1", "demo-2", true, PeerAcked::Record)
+                .unwrap()
+                .ends_with("(record on demo-1 and demo-2)")
+        );
+    }
 
     #[test]
     fn the_client_net_line_is_green_only_on_a_fresh_answer() {
