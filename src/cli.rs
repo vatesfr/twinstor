@@ -828,6 +828,17 @@ async fn run_discard_and_resync(
             _ => (None, false),
         };
         let scan = guests.local_scan().await;
+        if std::path::Path::new(&crate::state_machine::acked_record_marker()).exists()
+            && !discard_kept_copy
+        {
+            return Err(crate::render::CliError::new(
+                "this copy acknowledged writes while the hosts were disconnected, which the peer \
+                 may lack (/var/lib/twinstor/acked-while-disconnected); discarding it here loses \
+                 them",
+                "keep this copy: run this on the other node instead; if you decided to give up \
+                 these writes anyway, re-run with --discard-kept-copy",
+            ));
+        }
         match discard_refusal(
             daemon_may_be_running(&daemon),
             status.as_ref().map(|s| s.connection),
@@ -978,6 +989,9 @@ async fn run_discard_and_resync(
         crate::render::CliError::new(what, next)
     })?;
 
+    // The operator decided to give this copy up: the record of writes it
+    // acknowledged while disconnected no longer guards it.
+    let _ = std::fs::remove_file(crate::state_machine::acked_record_marker());
     let armed = discard_armed_note(&crate::state_machine::operator_discard_marker());
     // Disk handles left on the SR by guests destroyed earlier (a crash
     // boundary, a manual `xl destroy`): XAPI's storage layer keeps their
@@ -2363,6 +2377,9 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
         if wedge_advice(connected).is_some() {
             println!("split_brain_wedge\ttrue");
         }
+        if std::path::Path::new(&crate::state_machine::acked_record_marker()).exists() {
+            println!("acked_while_disconnected\ttrue");
+        }
         if let Some(v) = res_version {
             println!("config_deployed\t{v}");
             println!("config_binary\t{}", crate::setup::CONFIG_VERSION);
@@ -2693,6 +2710,22 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
                      other than one named on the next: line"
                 )
             ),
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string(crate::state_machine::acked_record_marker()) {
+        let rec = crate::state_machine::parse_acked_record(&text);
+        println!();
+        println!(
+            "{}acked writes: {}",
+            st.marker(Sev::Bad),
+            st.paint(
+                Sev::Bad,
+                "this copy acknowledged writes while the hosts were disconnected"
+            )
+        );
+        let line = acked_status_text(&config.node.name, &config.node.peer, &rec);
+        for l in crate::client_probe::wrapped(&line, 76).lines() {
+            println!("{g}             {l}");
         }
     }
     if let Some(crate::state_machine::WedgeAdvice::Wedge(text)) = wedge_advice(conn_connected) {
@@ -3668,6 +3701,26 @@ fn client_net_headline(
         )),
         ClientNetState::Ok | ClientNetState::Unknown => None,
     }
+}
+
+/// What status says about the acknowledged-while-disconnected record.
+fn acked_status_text(node: &str, peer: &str, r: &crate::state_machine::AckedRecord) -> String {
+    let verify = if r.verify {
+        " No new data generation could be started before the hosts reconnected: run an online \
+         verify (`drbdadm verify`) and resync what it finds."
+    } else {
+        ""
+    };
+    format!(
+        "This copy ran unfrozen while the hosts were disconnected ({}, recorded at unix time {}), \
+         so it may hold acknowledged writes that the copy on {peer} lacks. TwinStor never \
+         discards this copy automatically while this stands; it clears by itself once {peer} \
+         has resynced from it. To keep this copy ({node}): on {peer} run `twinstor \
+         discard-and-resync`, or the steps of the split-brain wedge below on this node. {}{verify}",
+        r.why.as_deref().unwrap_or("reason not recorded"),
+        r.at,
+        crate::state_machine::both_records_text(node, peer)
+    )
 }
 
 /// The daemon's split-brain wedge advice, unless DRBD is Connected (the

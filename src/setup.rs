@@ -3849,7 +3849,7 @@ mod tests {
             let root = crate::heal_state::test_tmp_dir()
                 .join(format!("twinstor-test-fence-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
-            for d in ["bin", "etc", "run", "state"] {
+            for d in ["bin", "etc", "run", "state", "varlib"] {
                 std::fs::create_dir_all(root.join(d)).unwrap();
             }
             let script = static_artifacts()
@@ -3868,14 +3868,15 @@ mod tests {
                 (
                     "drbdadm",
                     format!(
-                        "#!/bin/sh\nS={st}\necho \"$*\" >> $S/drbdadm.calls\ncase \"$1\" in\n\
+                        "#!/bin/sh\nS={st}\necho \"$*\" >> $S/drbdadm.calls\n[ -f $S/newest_after_start ] && [ -f $S/../run/fence-peer.newest ] && cp $S/newest_after_start $S/../run/fence-peer.newest\ncase \"$1\" in\n\
                      role) [ -f $S/role_fails ] && exit 1; cat $S/role ;;\n\
-                     status) [ -f $S/status_fails ] && exit 1; echo \"$2 role:$(cat $S/role) suspended:$(cat $S/susp)\" ;;\n\
+                     status) [ -f $S/status_fails ] && exit 1; s=$(cat $S/susp); [ \"$(cat $S/cstate 2>/dev/null)\" = Connected ] && [ ! -f $S/keep_fencing ] && s=$(echo \"$s\" | sed 's/,*fencing//; s/^,//'); [ -n \"$s\" ] || s=no; [ \"$(cat $S/susp)\" = \"\" ] && s=; echo \"$2 role:$(cat $S/role) suspended:$s\" ;;\n\
                      cstate) cat $S/cstate 2>/dev/null || echo StandAlone ;;\n\
                      get-gi) cat $S/gi 2>/dev/null ;;\n\
                      dstate) cat $S/dstate 2>/dev/null || echo UpToDate/UpToDate ;;\n\
                      suspend-io) [ -f $S/suspend_rc ] && exit $(cat $S/suspend_rc); echo user,fencing > $S/susp; [ -f $S/suspend_hangs ] && sleep 30 ;;\n\
-                     resume-io) echo no > $S/susp ;;\n\
+                     resume-io) echo no > $S/susp; [ -f $S/drop_on_resume ] && {{ echo '[9.9] drbd twinstor-data x: conn( Connected -> NetworkFailure )' >> $S/dmesg_after; echo Connecting > $S/cstate; }} ;;\n\
+                     new-current-uuid) [ -f $S/ncu_rc ] && {{ echo 'Failure: (151) Device is connected' >&2; exit $(cat $S/ncu_rc); }}; cat $S/gi_new > $S/gi ;;\n\
                      esac\nexit 0\n",
                         st = st.display()
                     ),
@@ -3897,7 +3898,7 @@ mod tests {
                 (
                     "dmesg",
                     format!(
-                        "#!/bin/sh\ncat {s}/dmesg 2>/dev/null; cat {s}/kmsg 2>/dev/null; cat {s}/dmesg_after 2>/dev/null\n",
+                        "#!/bin/sh\n[ -f {s}/dmesg_fails ] && exit 1\ncat {s}/dmesg 2>/dev/null; cat {s}/kmsg 2>/dev/null; cat {s}/dmesg_after 2>/dev/null\nexit 0\n",
                         s = st.display()
                     ),
                 ),
@@ -3934,6 +3935,7 @@ mod tests {
                 .env("TWINSTOR_FENCE_LOCK_WAIT", lock_wait.to_string())
                 .env("TWINSTOR_LINGER_SECS", "1")
                 .env("TWINSTOR_KMSG", self.root.join("state/kmsg"))
+                .env("TWINSTOR_VARLIB_DIR", self.root.join("varlib"))
                 .env("DRBD_RESOURCE", "twinstor-data")
                 .env("TWINSTOR_DAEMON_EXE", self.daemon_exe());
             c
@@ -4050,6 +4052,110 @@ mod tests {
         rig.set("ping_rc", "1");
         assert_eq!(rig.run(5), 1, "{}", rig.log());
         assert!(rig.marker().exists(), "an isolated node records its yield");
+    }
+
+    /// A yield is bound to the disconnect its run decides: with a loss of
+    /// the link after the run's start mark, no yield marker (the run for the
+    /// newer disconnect decides). A yield that stands names its run and start,
+    /// and marks the kernel log beside the run's start mark.
+    #[test]
+    fn fence_peer_yields_only_for_the_disconnect_it_decides() {
+        if !fence_rig_usable() {
+            return;
+        }
+        let rig = FenceRig::new("yieldbound");
+        let daemon = rig.fake_process("daemon");
+        rig.flag(daemon.pid());
+        rig.set("ping_rc", "1");
+        assert_eq!(rig.run(5), 1, "{}", rig.log());
+        let marker = std::fs::read_to_string(rig.marker()).expect("yield recorded");
+        let run = rig
+            .log()
+            .lines()
+            .find(|l| l.contains("verdict=isolated_yield"))
+            .and_then(|l| l.split_once('[').and_then(|(_, r)| r.split_once(']')))
+            .map(|(pid, _)| pid.to_string())
+            .expect("the run's pid");
+        assert!(marker.contains(&format!("run={run}\n")), "{marker}");
+        assert!(marker.contains("start="), "{marker}");
+        let kmsg = std::fs::read_to_string(rig.root.join("state/kmsg")).unwrap();
+        let start = kmsg
+            .find(&format!("twinstor-fence-peer run {run} "))
+            .expect("start mark");
+        let mark = kmsg
+            .find(&format!("twinstor-fence-peer yield twinstor-data {run} "))
+            .expect("yield mark");
+        assert!(start < mark, "{kmsg}");
+        // A loss after this run's start mark: no yield, exit 1.
+        let rig = FenceRig::new("yieldsuperseded");
+        let daemon = rig.fake_process("daemon");
+        rig.flag(daemon.pid());
+        rig.set("ping_rc", "1");
+        rig.set(
+            "dmesg_after",
+            "[200.000001] drbd twinstor-data twinstor-2: conn( Connected -> NetworkFailure ) peer( Primary -> Unknown )\n",
+        );
+        assert_eq!(rig.run(5), 1, "{}", rig.log());
+        assert!(
+            rig.log().contains("verdict=superseded_yield exit=1"),
+            "{}",
+            rig.log()
+        );
+        assert!(!rig.marker().exists(), "{}", rig.log());
+        assert!(
+            !drbdadm_calls(&rig).contains("suspend-io"),
+            "{}",
+            drbdadm_calls(&rig)
+        );
+    }
+
+    /// The yield texts say "served nobody" only when the kernel log shows
+    /// the copy frozen since the disconnect.
+    #[test]
+    fn fence_peer_says_served_nobody_only_when_the_log_shows_it() {
+        if !fence_rig_usable() {
+            return;
+        }
+        let drop = "[100.000001] drbd twinstor-data: susp-io( no -> fencing )\n\
+                    [100.000002] drbd twinstor-data twinstor-2: conn( Connected -> NetworkFailure ) peer( Primary -> Unknown )\n";
+        let rig = FenceRig::new("servedfrozen");
+        let daemon = rig.fake_process("daemon");
+        rig.flag(daemon.pid());
+        rig.set("ping_rc", "1");
+        rig.set("dmesg", drop);
+        let _ = std::fs::remove_file(rig.root.join("run/fence-peer.newest"));
+        assert_eq!(rig.run(5), 1, "{}", rig.log());
+        assert!(
+            rig.log()
+                .contains("frozen since the disconnect, served nobody"),
+            "{}",
+            rig.log()
+        );
+        let rig = FenceRig::new("servedunfrozen");
+        let daemon = rig.fake_process("daemon");
+        rig.flag(daemon.pid());
+        rig.set("ping_rc", "1");
+        rig.set("susp", "no");
+        rig.set(
+            "dmesg",
+            &format!(
+                "{drop}[100.000100] drbd twinstor-data: susp-io( fencing -> no ) [after-fencing]\n"
+            ),
+        );
+        let _ = rig.run(5);
+        assert!(!rig.log().contains("served nobody"), "{}", rig.log());
+        assert!(
+            rig.log()
+                .contains("ran unfrozen for a moment after the disconnect"),
+            "{}",
+            rig.log()
+        );
+        // The record path marks the kernel log for the daemon's check.
+        let kmsg = std::fs::read_to_string(rig.root.join("state/kmsg")).unwrap();
+        assert!(
+            kmsg.contains("twinstor-fence-peer acked twinstor-data "),
+            "{kmsg}"
+        );
     }
 
     /// A `ping` for the rig that records its arguments and answers only
@@ -4741,7 +4847,13 @@ mod tests {
             rig.log()
         );
         assert!(rig.log().contains("waiting up to 33s"), "{}", rig.log());
-        assert!(drbdadm_calls(&rig).contains("resume-io"));
+        // DRBD lifted its own fencing suspend on the reconnect, and the
+        // keeper holds no user suspend: nothing for the run to lift.
+        assert!(
+            !drbdadm_calls(&rig).contains("resume-io"),
+            "{}",
+            drbdadm_calls(&rig)
+        );
         assert!(!rig.marker().exists());
     }
 
@@ -4753,6 +4865,19 @@ mod tests {
              [110.000001] drbd twinstor-data twinstor-2: conn( Connecting -> Connected ) peer( Unknown -> Primary )\n\
              [110.000002] drbd twinstor-data/0 drbd0 twinstor-2: uuid_compare()={strategy} by rule=bitmap-peer\n"
         )
+    }
+
+    /// The loss that started a run, logged before the run's own marks.
+    const RECONNECT_DROP: &str = "[100.000001] drbd twinstor-data twinstor-2: conn( Connected -> NetworkFailure ) peer( Primary -> Unknown )\n";
+
+    /// The reconnect of `reconnect_kmsg` without its loss: what the kernel
+    /// logs after a run started (and after its marks).
+    fn reconnect_after(strategy: &str) -> String {
+        reconnect_kmsg(strategy)
+            .lines()
+            .skip(1)
+            .map(|l| format!("{}\n", l.trim_start()))
+            .collect()
     }
 
     #[test]
@@ -4837,13 +4962,17 @@ mod tests {
         };
         // The kernel log after this run's hold mark (the shim prints the
         // run's own kernel log lines before `dmesg_after`).
-        let reset = |dmesg: &str| {
+        // The loss that started the run comes before the run's marks; what
+        // came after them is the reconnect. A loss after this run's start
+        // mark is a newer disconnect, which no lift of this run may follow.
+        let reset = |before: &str, after: &str| {
             let _ = std::fs::remove_file(rig.root.join("state/drbdadm.calls"));
             rig.set("susp", "fencing");
-            rig.set("dmesg_after", dmesg);
+            rig.set("dmesg", before);
+            rig.set("dmesg_after", after);
         };
         // A resync handshake: held, exit 1, no lift, no yield marker.
-        reset(&reconnect_kmsg("target-use-bitmap"));
+        reset(RECONNECT_DROP, &reconnect_after("target-use-bitmap"));
         assert_eq!(run_window(&rig, 1), 1, "{}", rig.log());
         assert!(
             rig.log().contains("verdict=survive_unproven exit=1"),
@@ -4871,16 +5000,17 @@ mod tests {
         reset(
             "[90.000001] drbd twinstor-data/0 drbd0 twinstor-2: uuid_compare()=no-sync by rule=reconnected\n\
              [100.000001] drbd twinstor-data twinstor-2: conn( Connected -> NetworkFailure ) peer( Primary -> Unknown )\n",
+            "",
         );
         assert_eq!(run_window(&rig, 1), 1, "{}", rig.log());
         assert!(!drbdadm_calls(&rig).contains("resume-io"));
         assert!(rig.log().contains("no handshake in the kernel log"));
         // No kernel log at all: no proof.
-        reset("");
+        reset("", "");
         assert_eq!(run_window(&rig, 1), 1, "{}", rig.log());
         assert!(!drbdadm_calls(&rig).contains("resume-io"));
         // A no-sync reconnect: DRBD resent the held writes, lifted here.
-        reset(&reconnect_kmsg("no-sync"));
+        reset(RECONNECT_DROP, &reconnect_after("no-sync"));
         assert_eq!(run_window(&rig, 1), 1, "{}", rig.log());
         assert!(
             rig.log().contains("verdict=survive_connected exit=1"),
@@ -4893,7 +5023,10 @@ mod tests {
         // The keeper's lift goes through the same proof: after a resync
         // handshake it takes the user suspend itself and holds.
         rig.set("hostname", "twinstor-1");
-        reset(&reconnect_kmsg("source-use-bitmap"));
+        reset(RECONNECT_DROP, &reconnect_after("source-use-bitmap"));
+        // No earlier run in the flap window, so no entry freeze of its own:
+        // the hold is taken by the refusal.
+        let _ = std::fs::remove_file(rig.root.join("run/fence-peer.newest"));
         assert_eq!(run_window(&rig, 1), 1, "{}", rig.log());
         assert!(
             rig.log().contains("user suspend taken now"),
@@ -4903,10 +5036,12 @@ mod tests {
         assert!(!drbdadm_calls(&rig).contains("resume-io"));
         assert!(susp_user());
         // Fate-shared without freeze mode: unchanged, the survive verdict
-        // lifts the freeze while Connected whatever the handshake.
+        // lifts a user suspend while Connected whatever the handshake (DRBD
+        // lifts its own fencing suspend on the reconnect).
         std::fs::remove_file(rig.root.join("etc/direct-peer")).unwrap();
         rig.set("hostname", "twinstor-3");
-        reset(&reconnect_kmsg("target-use-bitmap"));
+        reset(RECONNECT_DROP, &reconnect_after("target-use-bitmap"));
+        rig.set("susp", "user,fencing");
         assert_eq!(run_window(&rig, 1), 4, "{}", rig.log());
         assert!(drbdadm_calls(&rig).contains("resume-io"));
         assert!(!rig.log().lines().last().unwrap().contains("unproven"));
@@ -4979,6 +5114,7 @@ mod tests {
         // before (an older target handshake does not count).
         rig.set("hostname", "twinstor-1");
         let _ = std::fs::remove_file(rig.root.join("state/drbdadm.calls"));
+        let _ = std::fs::remove_file(rig.root.join("run/fence-peer.newest"));
         rig.set("susp", "fencing");
         rig.set("dmesg", &two);
         assert_eq!(run_window(&rig, 1), 1, "{}", rig.log());
@@ -4987,7 +5123,9 @@ mod tests {
             "{}",
             rig.log()
         );
-        assert!(drbdadm_calls(&rig).contains("resume-io"));
+        // DRBD lifted its own fencing suspend on the reconnect and this
+        // keeper holds no user suspend: nothing is left to lift.
+        assert!(!drbdadm_calls(&rig).contains("resume-io"));
     }
 
     #[test]
@@ -5276,6 +5414,189 @@ mod tests {
         std::fs::read_to_string(rig.root.join("state/drbdadm.calls")).unwrap_or_default()
     }
 
+    /// The kernel log of the lab rig's loss: a reconnect, its unfence, our
+    /// resume while still connected, the drop, then DRBD's own after-fencing
+    /// clear of the new disconnect's freeze, with no fence-peer answer
+    /// between the drop and it.
+    const STALE_CLEAR_DMESG: &str = "\
+[ 5000.100000] drbd twinstor-data xcp-ng-demo-2: conn( Connecting -> Connected ) peer( Unknown -> Primary ) [connected]\n\
+[ 5000.400000] drbd twinstor-data: susp-io( fencing -> no ) [resume-io]\n\
+[ 5000.400100] drbd twinstor-data xcp-ng-demo-2: conn( Connected -> NetworkFailure ) peer( Primary -> Unknown )\n\
+[ 5000.400200] drbd twinstor-data: susp-io( fencing -> no ) [after-fencing]\n\
+[ 5000.400300] drbd twinstor-data xcp-ng-demo-2: helper command: /sbin/drbdadm unfence-peer\n";
+
+    fn acked_rig(tag: &str, dmesg: &str, gi: &str) -> (FenceRig, FakeProc) {
+        let (rig, daemon) = unfrozen_flap_rig(tag);
+        rig.set("dmesg", dmesg);
+        rig.set("cstate", "Connecting");
+        rig.set("gi", gi);
+        rig.set("gi_new", "1111222233334444:5F12914C7723CBA1:C02ABC42EBB4E4C4:0AC12B31A9D35152:1:1:0:0:0:0:0:0:0:1:0:1\n");
+        (rig, daemon)
+    }
+
+    const GI_NO_NEW_GEN: &str = "5F12914C7723CBA1:0000000000000000:C02ABC42EBB4E4C4:0AC12B31A9D35152:1:1:0:0:0:0:0:0:0:1:0:1\n";
+
+    /// DRBD cleared the freeze of this very disconnect: the copy is frozen,
+    /// recorded durably (before the new generation), and a new data
+    /// generation is started while still disconnected, so the next handshake
+    /// resyncs the writes instead of calling the copies identical.
+    #[test]
+    fn fence_peer_records_and_regenerates_a_copy_drbd_unfroze() {
+        if !fence_rig_usable() {
+            return;
+        }
+        let (rig, _daemon) = acked_rig("ackedwin", STALE_CLEAR_DMESG, GI_NO_NEW_GEN);
+        let _ = rig.run(5);
+        let calls = drbdadm_calls(&rig);
+        let susp = calls.find("suspend-io").expect("frozen");
+        let ncu = calls.find("new-current-uuid").expect("new generation");
+        assert!(susp < ncu, "{calls}");
+        let rec = std::fs::read_to_string(rig.root.join("varlib/acked-while-disconnected"))
+            .expect("recorded");
+        assert!(rec.contains("old_current=5F12914C7723CBA1"), "{rec}");
+        assert!(rec.contains("new_current=1111222233334444"), "{rec}");
+        assert!(!rec.contains("verify=1"), "{rec}");
+        assert!(
+            rig.log().contains("a new data generation started"),
+            "{}",
+            rig.log()
+        );
+    }
+
+    /// A generation already started for this disconnect carries the writes:
+    /// recorded, no second generation.
+    #[test]
+    fn fence_peer_records_without_a_second_generation_when_one_exists() {
+        if !fence_rig_usable() {
+            return;
+        }
+        let gi = "1111222233334444:5F12914C7723CBA1:C02ABC42EBB4E4C4:0AC12B31A9D35152:1:1:0:0:0:0:0:0:0:1:0:1\n";
+        let (rig, _daemon) = acked_rig("ackedgen", STALE_CLEAR_DMESG, gi);
+        let _ = rig.run(5);
+        assert!(!drbdadm_calls(&rig).contains("new-current-uuid"));
+        let rec = std::fs::read_to_string(rig.root.join("varlib/acked-while-disconnected"))
+            .expect("recorded");
+        assert!(rec.contains("new_current=1111222233334444"), "{rec}");
+    }
+
+    /// The pair reconnected before the new generation: recorded with the
+    /// online verify flag, and said so.
+    #[test]
+    fn fence_peer_flags_a_window_it_could_not_regenerate() {
+        if !fence_rig_usable() {
+            return;
+        }
+        let (rig, _daemon) = acked_rig("ackedconn", STALE_CLEAR_DMESG, GI_NO_NEW_GEN);
+        rig.set("ncu_rc", "10");
+        let _ = rig.run(5);
+        let rec = std::fs::read_to_string(rig.root.join("varlib/acked-while-disconnected"))
+            .expect("recorded");
+        assert!(rec.contains("verify=1"), "{rec}");
+        assert!(rig.log().contains("online verify"), "{}", rig.log());
+    }
+
+    /// A lift that belongs is not a window: a survive answer (fence-peer exit
+    /// code 4) before the after-fencing line, or no drop at all.
+    #[test]
+    fn fence_peer_does_not_record_a_lift_that_belongs() {
+        if !fence_rig_usable() {
+            return;
+        }
+        let survive = "\
+[ 5000.100000] drbd twinstor-data xcp-ng-demo-2: conn( Connected -> NetworkFailure ) peer( Primary -> Unknown )\n\
+[ 5007.000000] drbd twinstor-data xcp-ng-demo-2: helper command: /sbin/drbdadm fence-peer exit code 4 (0x400)\n\
+[ 5007.000100] drbd twinstor-data: susp-io( fencing -> no ) [after-fencing]\n";
+        for (tag, dmesg) in [("ackedsurv", survive), ("ackednone", "")] {
+            let (rig, _daemon) = acked_rig(tag, dmesg, GI_NO_NEW_GEN);
+            let _ = rig.run(5);
+            assert!(
+                !rig.root.join("varlib/acked-while-disconnected").exists(),
+                "{tag}: {}",
+                rig.log()
+            );
+            assert!(!drbdadm_calls(&rig).contains("new-current-uuid"), "{tag}");
+        }
+        // A promote-time run (Secondary) never records.
+        let (rig, _daemon) = acked_rig("ackedsec", STALE_CLEAR_DMESG, GI_NO_NEW_GEN);
+        rig.set("role", "Secondary");
+        let _ = rig.run(5);
+        assert!(!rig.root.join("varlib/acked-while-disconnected").exists());
+    }
+
+    /// The reconnect lift waits for DRBD's own after-fencing (only the user
+    /// suspend left): while the fencing suspend stands on a Connected pair,
+    /// nothing is lifted; once it is gone, the lift follows the hold-down.
+    #[test]
+    fn fence_peer_lifts_on_a_settled_link_only() {
+        if !fence_rig_usable() {
+            return;
+        }
+        let rig = FenceRig::new("settledno");
+        let daemon = rig.fake_process("daemon");
+        rig.flag(daemon.pid());
+        rig.set("cstate", "Connected");
+        rig.set("susp", "user,fencing");
+        rig.set("keep_fencing", "");
+        let _ = rig.run(5);
+        assert!(
+            !drbdadm_calls(&rig).contains("resume-io"),
+            "{}",
+            drbdadm_calls(&rig)
+        );
+        assert!(rig.log().contains("not settled"), "{}", rig.log());
+        let rig = FenceRig::new("settledyes");
+        let daemon = rig.fake_process("daemon");
+        rig.flag(daemon.pid());
+        rig.set("cstate", "Connected");
+        rig.set("susp", "user,fencing");
+        let _ = rig.run(5);
+        assert_eq!(
+            drbdadm_calls(&rig).matches("resume-io").count(),
+            1,
+            "one lift per run: {}\n{}",
+            drbdadm_calls(&rig),
+            rig.log()
+        );
+        assert!(
+            drbdadm_calls(&rig).contains("resume-io"),
+            "{}",
+            drbdadm_calls(&rig)
+        );
+        assert!(!rig.root.join("varlib/acked-while-disconnected").exists());
+    }
+
+    /// A lift whose resume lands just after a drop: found by the check after
+    /// the resume, the copy is frozen again and recorded.
+    #[test]
+    fn fence_peer_records_a_lift_that_landed_after_a_drop() {
+        if !fence_rig_usable() {
+            return;
+        }
+        let rig = FenceRig::new("liftraced");
+        let daemon = rig.fake_process("daemon");
+        rig.flag(daemon.pid());
+        rig.set("cstate", "Connected");
+        rig.set("susp", "user,fencing");
+        rig.set("drop_on_resume", "");
+        rig.set("gi", GI_NO_NEW_GEN);
+        rig.set(
+            "gi_new",
+            "1111222233334444:5F12914C7723CBA1:C02ABC42EBB4E4C4:0AC12B31A9D35152:1:1:0:0:0:0:0:0:0:1:0:1\n",
+        );
+        let _ = rig.run(5);
+        let calls = drbdadm_calls(&rig);
+        let resume = calls.find("resume-io").expect("lifted");
+        let refreeze = calls[resume..].find("suspend-io").expect("frozen again");
+        assert!(refreeze > 0, "{calls}");
+        let rec = std::fs::read_to_string(rig.root.join("varlib/acked-while-disconnected"))
+            .expect("recorded");
+        assert!(
+            rec.contains("a lift on a settled link landed after a drop"),
+            "{rec}"
+        );
+        assert!(rec.contains("new_current=1111222233334444"), "{rec}");
+    }
+
     #[test]
     fn fence_peer_refreezes_an_unfrozen_flap_and_lifts_it_to_survive() {
         if !fence_rig_usable() {
@@ -5442,7 +5763,8 @@ mod tests {
         // A run lifted while Connected again (a replayed reconnect) leaves
         // the episode open.
         rig.set("cstate", "Connected");
-        rig.set("dmesg_after", &reconnect_kmsg("no-sync"));
+        rig.set("dmesg", RECONNECT_DROP);
+        rig.set("dmesg_after", &reconnect_after("no-sync"));
         assert_eq!(keeper_run(&rig, "fencing"), 1, "{}", rig.log());
         assert!(rig.log().contains("verdict=survive_connected exit=1"));
         assert!(episode.exists());
@@ -5473,12 +5795,31 @@ mod tests {
             std::fs::read_to_string(&decided).unwrap().trim(),
             "711F99C562B81B53"
         );
-        // Gateway down: the keeper never survives; it yields frozen.
+        // Gateway down: the keeper never survives; it yields frozen (for the
+        // disconnect it decides: the loss is the one that started it).
         let _ = std::fs::remove_file(&decided);
         keeper_episode_aged(&rig, 50);
         rig.set("ping_rc", "1");
+        rig.set("dmesg", KEEPER_DROP);
+        let _ = std::fs::remove_file(rig.root.join("state/dmesg_after"));
         assert_eq!(keeper_run(&rig, "fencing"), 1, "{}", rig.log());
         assert!(!rig.log().lines().last().unwrap().contains("superseded"));
+        assert!(rig.marker().exists(), "{}", rig.log());
+        // The same with a loss after this run's start mark: the yield would
+        // decide a disconnect that is no longer the current one.
+        let _ = std::fs::remove_file(rig.marker());
+        rig.set("dmesg_after", KEEPER_DROP);
+        assert_eq!(keeper_run(&rig, "fencing"), 1, "{}", rig.log());
+        assert!(
+            rig.log()
+                .lines()
+                .last()
+                .unwrap()
+                .contains("superseded_yield"),
+            "{}",
+            rig.log()
+        );
+        assert!(!rig.marker().exists());
         assert!(!drbdadm_calls(&rig).contains("resume-io"));
         assert!(!decided.exists());
         rig.set("ping_rc", "0");
@@ -5545,7 +5886,8 @@ mod tests {
         while !st.join("held").exists() {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        rig.set("dmesg_after", KEEPER_DROP);
+        // The loss that started this run, before its start mark.
+        rig.set("dmesg", KEEPER_DROP);
         let t0 = std::time::Instant::now();
         assert_eq!(keeper_run(&rig, "no"), 4, "{}", rig.log());
         assert!(
@@ -5566,6 +5908,18 @@ mod tests {
         // Frozen by DRBD: the sticky run lifts it.
         assert_eq!(keeper_run(&rig, "fencing"), 4, "{}", rig.log());
         assert!(drbdadm_calls(&rig).contains("resume-io"));
+        // A loss after this run's start mark: the sticky lift is bound to the
+        // disconnect the run decides, so it decides in full instead.
+        rig.set("dmesg_after", KEEPER_DROP);
+        let _ = keeper_run(&rig, "fencing");
+        assert!(
+            rig.log()
+                .contains("keeper_sticky: a newer disconnect or a newer run since this run began"),
+            "{}",
+            rig.log()
+        );
+        let _ = std::fs::remove_file(rig.root.join("state/dmesg_after"));
+        let _ = std::fs::remove_file(rig.marker());
         // Gateway down: the full path, frozen as today.
         rig.set("ping_rc", "1");
         assert_eq!(keeper_run(&rig, "fencing"), 1, "{}", rig.log());
@@ -5601,7 +5955,8 @@ mod tests {
         keeper_episode_aged(&rig, 10);
         std::fs::write(&decided, "711F99C562B81B53\n").unwrap();
         rig.set("cstate", "Connected");
-        rig.set("dmesg_after", &reconnect_kmsg("no-sync"));
+        rig.set("dmesg", RECONNECT_DROP);
+        rig.set("dmesg_after", &reconnect_after("no-sync"));
         let stickies = rig.log().matches("verdict=keeper_sticky").count();
         let _ = keeper_run(&rig, "no");
         assert_eq!(rig.log().matches("verdict=keeper_sticky").count(), stickies);
@@ -5750,10 +6105,13 @@ mod tests {
         if !fence_rig_usable() {
             return;
         }
+        // A user suspend held (a run froze this copy itself): lifted by the
+        // verdict.
         let rig = FenceRig::new("connlift");
         let daemon = rig.fake_process("daemon");
         rig.flag(daemon.pid());
         rig.set("cstate", "Connected");
+        rig.set("susp", "user,fencing");
         // Freeze mode: no fencing reported to DRBD (exit 1), so it keeps no
         // stale "peer fenced" answer for the next disconnect.
         assert_eq!(rig.run(5), 1, "{}", rig.log());
@@ -5763,8 +6121,20 @@ mod tests {
             "{}",
             drbdadm_calls(&rig)
         );
-        // Lifted by the reconnect watcher or by the verdict itself.
         assert!(rig.log().contains("lifted now"), "{}", rig.log());
+        // DRBD's fencing suspend alone: DRBD lifts it itself on the
+        // reconnect, so the run has nothing to lift.
+        let rig = FenceRig::new("connliftdrbd");
+        let daemon = rig.fake_process("daemon");
+        rig.flag(daemon.pid());
+        rig.set("cstate", "Connected");
+        assert_eq!(rig.run(5), 1, "{}", rig.log());
+        assert!(rig.log().contains("no fencing reported"), "{}", rig.log());
+        assert!(
+            !drbdadm_calls(&rig).contains("resume-io"),
+            "{}",
+            drbdadm_calls(&rig)
+        );
         // Not connected: DRBD's own handling, unchanged.
         let rig = FenceRig::new("connliftno");
         let daemon = rig.fake_process("daemon");
@@ -5778,10 +6148,11 @@ mod tests {
     }
 
     #[test]
-    fn fence_peer_lifts_the_freeze_when_the_link_comes_back_while_it_waits() {
+    fn fence_peer_does_not_lift_while_it_waits_for_the_lock() {
         // Freeze mode: another run holds the lock; the pair reconnects
-        // meanwhile. The held writes must replicate now, not be released by
-        // DRBD onto this copy alone at the next disconnect.
+        // meanwhile. A run queued on the lock lifts nothing: its read of the
+        // link can be older than a drop that lands before its resume. It
+        // lifts at its own verdict, once it decides.
         if !fence_rig_usable() {
             return;
         }
@@ -5789,13 +6160,18 @@ mod tests {
         let daemon = rig.fake_process("daemon");
         rig.flag(daemon.pid());
         rig.set("cstate", "Connected");
+        rig.set("susp", "user,fencing");
         let st = rig.root.join("state");
         let mut holder = std::process::Command::new("flock")
             .arg(rig.lock())
             .args([
                 "sh",
                 "-c",
-                &format!("touch {}; sleep 3", st.join("held").display()),
+                &format!(
+                    "touch {}; sleep 3; echo released >> {}",
+                    st.join("held").display(),
+                    st.join("drbdadm.calls").display()
+                ),
             ])
             .spawn()
             .unwrap();
@@ -5804,11 +6180,81 @@ mod tests {
         }
         rig.run(10);
         holder.wait().unwrap();
-        assert!(rig.log().contains("freeze lifted now"), "{}", rig.log());
+        let calls = drbdadm_calls(&rig);
+        let released = calls
+            .find("released")
+            .expect("the holder released the lock");
+        let resume = calls.find("resume-io").expect("lifted at the verdict");
+        assert!(released < resume, "{calls}");
+        assert_eq!(calls.matches("resume-io").count(), 1, "{calls}");
+    }
+
+    /// A run that is not the newest, or whose start mark is followed by a
+    /// drop in the kernel log, never lifts.
+    #[test]
+    fn fence_peer_lifts_only_as_the_newest_run_of_the_current_disconnect() {
+        if !fence_rig_usable() {
+            return;
+        }
+        // A newer run is live: its verdict decides.
+        let rig = FenceRig::new("liftnewer");
+        let daemon = rig.fake_process("daemon");
+        rig.flag(daemon.pid());
+        rig.set("cstate", "Connected");
+        rig.set("susp", "user,fencing");
+        let newer = rig.fake_process("fence-peer");
+        rig.set("newest_after_start", &newer.pid().to_string());
+        let _ = rig.run(5);
         assert!(
-            drbdadm_calls(&rig).contains("resume-io"),
+            !drbdadm_calls(&rig).contains("resume-io"),
             "{}",
             drbdadm_calls(&rig)
+        );
+        assert!(
+            rig.log().contains("a newer fence-peer run decides"),
+            "{}",
+            rig.log()
+        );
+        // The link came back and dropped again after this run's start mark.
+        let rig = FenceRig::new("liftdropped");
+        let daemon = rig.fake_process("daemon");
+        rig.flag(daemon.pid());
+        rig.set("cstate", "Connected");
+        rig.set("susp", "user,fencing");
+        rig.set(
+            "dmesg_after",
+            "[200.000001] drbd twinstor-data twinstor-2: conn( Connected -> NetworkFailure ) peer( Primary -> Unknown )\n\
+             [205.000001] drbd twinstor-data twinstor-2: conn( Connecting -> Connected ) peer( Unknown -> Primary )\n",
+        );
+        let _ = rig.run(5);
+        assert!(
+            !drbdadm_calls(&rig).contains("resume-io"),
+            "{}",
+            drbdadm_calls(&rig)
+        );
+        assert!(
+            rig.log()
+                .contains("the link dropped again since this run began"),
+            "{}",
+            rig.log()
+        );
+        // The kernel log cannot be read: no proof, no lift.
+        let rig = FenceRig::new("liftnolog");
+        let daemon = rig.fake_process("daemon");
+        rig.flag(daemon.pid());
+        rig.set("cstate", "Connected");
+        rig.set("susp", "user,fencing");
+        rig.set("dmesg_fails", "");
+        let _ = rig.run(5);
+        assert!(
+            !drbdadm_calls(&rig).contains("resume-io"),
+            "{}",
+            drbdadm_calls(&rig)
+        );
+        assert!(
+            rig.log().contains("the kernel log could not be read whole"),
+            "{}",
+            rig.log()
         );
     }
 

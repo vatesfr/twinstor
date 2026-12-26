@@ -1207,6 +1207,137 @@ pub fn parse_handshake_gen(dmesg: &str, resource: &str) -> Option<HandshakeGen> 
 /// an earlier connection (evidence only, never the trigger).
 const NO_SYNC_RECONNECTED: &str = "uuid_compare()=no-sync by rule=reconnected";
 
+/// An interval of this boot's kernel log in which this copy may have taken
+/// writes that the next reconnect did not resync (`scan_unfrozen_windows`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnfrozenWindow {
+    /// The record of the loss that opened it, trimmed: its kernel stamp makes
+    /// it unique within a boot (the alert key).
+    pub key: String,
+    /// Kernel stamps (seconds since boot) of the loss and of the reconnect
+    /// that closed the interval, when the log carries them.
+    pub lost_at: Option<f64>,
+    pub reconnected_at: Option<f64>,
+    /// DRBD lifted the fencing suspend after the loss with no fence-peer
+    /// answer of 3 to 7 before it: its after-fencing work acted on the
+    /// state of an earlier connection, and this copy ran unfrozen while
+    /// disconnected under its old generation.
+    pub stale_clear: bool,
+    /// The reconnect was `no-sync by rule=reconnected` with these `bits:`
+    /// (self, peer): DRBD dropped that many out-of-sync blocks unsynced.
+    pub no_sync_bits: Option<(u64, u64)>,
+}
+
+/// The interval `scan_unfrozen_windows` is in: the window so far, whether a
+/// fence-peer answer of 3 to 7 or a run's record came in it, and the last
+/// handshake's bits and verdict.
+struct OpenWindow {
+    w: UnfrozenWindow,
+    answered: bool,
+    acted: bool,
+    self_bits: Option<u64>,
+    peer_bits: Option<u64>,
+    no_sync: bool,
+}
+
+/// The kernel stamp of a raw `dmesg` line (`[ 1433.324123] ...`).
+fn kernel_stamp(line: &str) -> Option<f64> {
+    let rest = &line[line.find('[')? + 1..];
+    rest.split_once(']')?.0.trim().parse().ok()
+}
+
+/// Walk this boot's kernel log for intervals, each from a loss of the
+/// Connected link of `resource` to the reconnect that ends it, in which no
+/// fence-peer run recorded this copy (`twinstor-fence-peer acked` mark) and
+/// either DRBD cleared the new disconnect's freeze from an earlier
+/// connection's state (`stale_clear`) or the reconnect dropped a non-empty
+/// bitmap (`no-sync by rule=reconnected` with bits on either side). Only
+/// intervals a reconnect has closed are returned: an open one is still the
+/// handler's to catch. Evidence for an alert only, never for an action:
+/// writes in flight at the loss are also counted in the bitmap and are
+/// resent on the reconnect, so the copies may well be identical.
+pub fn scan_unfrozen_windows(dmesg: &str, resource: &str) -> Vec<UnfrozenWindow> {
+    let named = format!("drbd {resource} ");
+    let resource_level = format!("drbd {resource}: ");
+    let volume = format!("drbd {resource}/0 ");
+    let acked_mark = format!("twinstor-fence-peer acked {resource} ");
+    let mut out = Vec::new();
+    let mut open: Option<OpenWindow> = None;
+    for line in dmesg.lines() {
+        if line.contains(&named) && line.contains("conn( Connected -> ") {
+            open = Some(OpenWindow {
+                w: UnfrozenWindow {
+                    key: line.trim().to_string(),
+                    lost_at: kernel_stamp(line),
+                    reconnected_at: None,
+                    stale_clear: false,
+                    no_sync_bits: None,
+                },
+                answered: false,
+                acted: false,
+                self_bits: None,
+                peer_bits: None,
+                no_sync: false,
+            });
+            continue;
+        }
+        let Some(o) = open.as_mut() else {
+            continue;
+        };
+        if line.contains(&acked_mark) {
+            o.acted = true;
+        } else if line.contains(&named) && line.contains("fence-peer exit code ") {
+            let code = line
+                .split("fence-peer exit code ")
+                .nth(1)
+                .and_then(|r| r.split_whitespace().next())
+                .and_then(|c| c.parse::<u32>().ok());
+            if code.is_some_and(|c| (3..=7).contains(&c)) {
+                o.answered = true;
+            }
+        } else if line.contains(&resource_level)
+            && line.contains("susp-io( ")
+            && line.contains(" -> no )")
+            && line.contains("[after-fencing]")
+            && !o.answered
+        {
+            o.w.stale_clear = true;
+        } else if let Some(record) = line.split_once(&volume).map(|(_, r)| r) {
+            let message = record.split_once(": ").map_or("", |(_, m)| m.trim());
+            if let Some((is_peer, g)) = parse_gen_line(message) {
+                if is_peer {
+                    o.peer_bits = Some(g.bits);
+                } else {
+                    o.self_bits = Some(g.bits);
+                }
+            } else if message == NO_SYNC_RECONNECTED {
+                o.no_sync = true;
+            }
+        } else if line.contains(&named) && line.contains(" -> Connected )") {
+            let Some(OpenWindow {
+                mut w,
+                acted,
+                self_bits,
+                peer_bits,
+                no_sync,
+                ..
+            }) = open.take()
+            else {
+                continue;
+            };
+            w.reconnected_at = kernel_stamp(line);
+            let bits = (self_bits.unwrap_or(0), peer_bits.unwrap_or(0));
+            if no_sync && (bits.0 > 0 || bits.1 > 0) {
+                w.no_sync_bits = Some(bits);
+            }
+            if !acted && (w.stale_clear || w.no_sync_bits.is_some()) {
+                out.push(w);
+            }
+        }
+    }
+    out
+}
+
 /// The kernel message DRBD logs when it clears the bitmap and its base
 /// generation (evidence only).
 const CLEARED_BITMAP: &str = "cleared bm UUID and bitmap";
@@ -3158,6 +3289,110 @@ exists path name:twinstor-data peer-node-id:1 conn-name:twinstor-2 local:ipv4:19
             Some(Replication::StartingSyncS)
         );
         assert_eq!(parse_replication("StartingSyncT"), Some(Replication::Other));
+    }
+
+    /// A fate-shared test pool under 40 % packet loss (host names made
+    /// generic): a lift while Connected, DRBD drops the link itself, its
+    /// stale after-fencing clears the new disconnect's freeze, and the next
+    /// reconnect drops 574 out-of-sync blocks.
+    const UNFROZEN_WINDOW: &str = "\
+[  940.100000] drbd twinstor-data: susp-io( no -> fencing )
+[  940.100001] drbd twinstor-data twinstor-2: conn( Connected -> NetworkFailure ) peer( Primary -> Unknown )
+[  940.100100] drbd twinstor-data twinstor-2: helper command: /sbin/drbdadm fence-peer
+[  947.000000] drbd twinstor-data/0 drbd0 twinstor-2: drbd_sync_handshake:
+[  947.000001] drbd twinstor-data/0 drbd0 twinstor-2: self 5F12914C7723CBA1:0000000000000000:C02ABC42EBB4E4C4:0AC12B31A9D35152 bits:0 flags:120
+[  947.000002] drbd twinstor-data/0 drbd0 twinstor-2: peer 5F12914C7723CBA1:0000000000000000:C158042DA0A8FF7E:E94F509E0F38EC02 bits:0 flags:1120
+[  947.000003] drbd twinstor-data/0 drbd0 twinstor-2: uuid_compare()=no-sync by rule=reconnected
+[  947.100000] drbd twinstor-data twinstor-2: conn( Connecting -> Connected ) peer( Unknown -> Primary ) [connected]
+[  947.200000] drbd twinstor-data: susp-io( fencing -> no ) [resume-io]
+[  947.200100] drbd twinstor-data twinstor-2: peer request with dagtag 56959736 not found
+[  947.200200] drbd twinstor-data: susp-io( no -> fencing )
+[  947.200201] drbd twinstor-data twinstor-2: conn( Connected -> NetworkFailure ) peer( Primary -> Unknown )
+[  947.214000] drbd twinstor-data: susp-io( fencing -> no ) [after-fencing]
+[  947.300000] drbd twinstor-data twinstor-2: helper command: /sbin/drbdadm fence-peer
+[  947.540000] drbd twinstor-data: susp-io( no -> user ) [suspend-io]
+[  955.000000] drbd twinstor-data/0 drbd0 twinstor-2: drbd_sync_handshake:
+[  955.000001] drbd twinstor-data/0 drbd0 twinstor-2: self 5F12914C7723CBA1:0000000000000000:C02ABC42EBB4E4C4:0AC12B31A9D35152 bits:574 flags:120
+[  955.000002] drbd twinstor-data/0 drbd0 twinstor-2: peer 5F12914C7723CBA1:0000000000000000:C158042DA0A8FF7E:E94F509E0F38EC02 bits:0 flags:1120
+[  955.000003] drbd twinstor-data/0 drbd0 twinstor-2: uuid_compare()=no-sync by rule=reconnected
+[  955.100000] drbd twinstor-data twinstor-2: conn( Connecting -> Connected ) peer( Unknown -> Primary ) [connected]
+";
+
+    #[test]
+    fn an_unfrozen_window_closed_by_a_no_sync_reconnect_is_found() {
+        let found = scan_unfrozen_windows(UNFROZEN_WINDOW, "twinstor-data");
+        assert_eq!(found.len(), 1, "{found:?}");
+        let w = &found[0];
+        assert!(w.stale_clear);
+        assert_eq!(w.no_sync_bits, Some((574, 0)));
+        assert_eq!(w.lost_at, Some(947.200201));
+        assert_eq!(w.reconnected_at, Some(955.1));
+        assert!(w.key.starts_with("[  947.200201]"), "{}", w.key);
+        // Another resource's records are not this one's.
+        assert!(scan_unfrozen_windows(UNFROZEN_WINDOW, "twinstor-other").is_empty());
+    }
+
+    #[test]
+    fn an_unfrozen_window_a_run_recorded_or_drbd_answered_is_not_reported() {
+        // A fence-peer run recorded this copy (and started a new
+        // generation): the record's own alert covers it.
+        let acted = UNFROZEN_WINDOW.replace(
+            "[  947.300000]",
+            "[  947.250000] twinstor-fence-peer acked twinstor-data 4242 947250000000\n[  947.300000]",
+        );
+        assert!(scan_unfrozen_windows(&acted, "twinstor-data").is_empty());
+        // A fence-peer answer of 4 before the after-fencing line (the peer
+        // was outdated: the lift belongs) and an empty bitmap: nothing.
+        let answered = UNFROZEN_WINDOW
+            .replace(
+                "[  947.214000]",
+                "[  947.210000] drbd twinstor-data twinstor-2: helper command: /sbin/drbdadm fence-peer exit code 4 (0x400)\n[  947.214000]",
+            )
+            .replace("bits:574", "bits:0");
+        assert!(scan_unfrozen_windows(&answered, "twinstor-data").is_empty());
+        // Still open (no reconnect yet): the handler's to catch.
+        let open: String = UNFROZEN_WINDOW
+            .lines()
+            .take_while(|l| !l.starts_with("[  955.000000]"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert!(scan_unfrozen_windows(&open, "twinstor-data").is_empty());
+    }
+
+    #[test]
+    fn a_no_sync_reconnect_over_bits_alone_is_reported_on_either_side() {
+        // No stale clear in the log (the window was on the peer), but the
+        // reconnect dropped the peer's bits.
+        let peer_only = UNFROZEN_WINDOW
+            .replace(
+                "[  947.214000] drbd twinstor-data: susp-io( fencing -> no ) [after-fencing]\n",
+                "",
+            )
+            .replace("bits:574 flags:120", "bits:0 flags:120")
+            .replace(
+                "E94F509E0F38EC02 bits:0 flags:1120\n[  955.000003]",
+                "E94F509E0F38EC02 bits:755 flags:1120\n[  955.000003]",
+            );
+        let found = scan_unfrozen_windows(&peer_only, "twinstor-data");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(!found[0].stale_clear);
+        assert_eq!(found[0].no_sync_bits, Some((0, 755)));
+        // A no-sync reconnect over empty bitmaps is the normal one.
+        let clean = UNFROZEN_WINDOW
+            .replace(
+                "[  947.214000] drbd twinstor-data: susp-io( fencing -> no ) [after-fencing]\n",
+                "",
+            )
+            .replace("bits:574", "bits:0");
+        assert!(scan_unfrozen_windows(&clean, "twinstor-data").is_empty());
+        // The syslog-prefixed form carries the same stamps.
+        let syslog: String = UNFROZEN_WINDOW
+            .lines()
+            .map(|l| format!("2026-12-24T23:58:04.000000+01:00 twinstor-1 kernel: {l}\n"))
+            .collect();
+        let found = scan_unfrozen_windows(&syslog, "twinstor-data");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].lost_at, Some(947.200201));
     }
 }
 

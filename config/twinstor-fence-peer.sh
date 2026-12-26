@@ -43,6 +43,9 @@ ETC="${TWINSTOR_ETC_DIR:-/etc/twinstor}"
 RUN="${TWINSTOR_RUN_DIR:-/run/twinstor}"
 LOG="${TWINSTOR_FENCE_LOG:-/var/log/twinstor-fence-peer.log}"
 YIELD_MARKER="$RUN/fence-yielded"
+# Durable: survives the reboot that pool HA may give this host.
+VARLIB="${TWINSTOR_VARLIB_DIR:-/var/lib/twinstor}"
+ACKED_RECORD="$VARLIB/acked-while-disconnected"
 FS_FREEZE_FLAG="$RUN/fs-freeze"
 
 # Every line names its run ([pid]): DRBD can start a second run while one is
@@ -51,6 +54,186 @@ FS_FREEZE_FLAG="$RUN/fs-freeze"
 log() {
     echo "$(date '+%Y-%m-%dT%H:%M:%S%z') [$$] $1" >> "$LOG"
     logger -t twinstor "fence-peer[$$]: $1"
+}
+
+# DRBD 9.2.16 can also lift the freeze of this very disconnect: the work it
+# queues when a connection is established clears the fencing suspend (and the
+# mark that makes the next write start a new data generation) from the state
+# it saw then, so when the link drops again before that work runs, it clears
+# the new disconnect's freeze ("susp-io( fencing -> no ) [after-fencing]" after
+# the drop, with no fence-peer answer in between). Writes then complete onto
+# this copy alone, acknowledged, under the old generation, and the next
+# reconnect can call the copies identical and drop the bitmap ("no-sync by
+# rule=reconnected"): a test pool lost acknowledged writes that way. The kernel
+# log tells this apart from a lift that belongs (a fence-peer answer of 3 to 7
+# before an after-fencing line, a resume while connected): in log order, after
+# the latest drop of this resource, an after-fencing line not preceded by such
+# an answer.
+stale_fencing_clear() {
+    timeout 5 dmesg 2>/dev/null | awk -v r="drbd $RESOURCE" '
+        index($0, r) && index($0, "conn( Connected -> ") { drop = 1; answered = 0; cleared = 0; next }
+        drop && index($0, r) && index($0, "fence-peer exit code") && $0 ~ /exit code [3-7] / { answered = 1 }
+        drop && index($0, r) && index($0, "[after-fencing]") && !answered { cleared = 1 }
+        END { exit !cleared }'
+}
+# This copy acknowledged writes while disconnected ($1 says how it was found):
+# freeze it, record that durably, then make the next handshake honest. The
+# record comes first and survives a reboot: while it stands the daemon never
+# discards this copy by any automatic path. `new-current-uuid` is accepted only
+# while disconnected (DRBD refuses it on a connected peer); without its bitmap
+# option it rotates the current generation into the peer's bitmap slot and
+# keeps every dirty bit, so the next handshake reads this copy as ahead of the
+# peer (or a fork) and resyncs those blocks, never "no-sync". It runs only when
+# no generation was started since the disconnect (bitmap generation still 0):
+# one that exists already carries the writes.
+acked_window() {
+    local gi cur bm out rc newgi
+    suspend_io_live || log "WARNING: $1: suspend-io failed; this copy's I/O may still flow"
+    # Marks the window as one a run acted on, for the daemon's after-the-fact
+    # check of the kernel log (it alerts only on windows nobody recorded).
+    echo "twinstor-fence-peer acked $RESOURCE $$ $(date +%s%N)" >> "$KMSG" 2>/dev/null
+    gi=$(timeout 10 drbdadm get-gi "$RESOURCE" 2>/dev/null | head -1)
+    cur=$(echo "$gi" | cut -d: -f1)
+    bm=$(echo "$gi" | cut -d: -f2)
+    mkdir -p "$VARLIB" 2>/dev/null
+    {
+        echo "# this copy acknowledged writes while disconnected; never discard it automatically"
+        echo "old_current=$cur"
+        echo "at=$(date +%s)"
+        echo "run=$$"
+        echo "why=$1"
+    } > "$ACKED_RECORD.tmp" 2>/dev/null && sync && mv -f "$ACKED_RECORD.tmp" "$ACKED_RECORD" 2>/dev/null && sync
+    if [ "$bm" = "0000000000000000" ] && is_gen "$cur"; then
+        out=$(timeout 10 drbdadm new-current-uuid "$RESOURCE" 2>&1 9>&-)
+        rc=$?
+        if [ "$rc" = 0 ]; then
+            newgi=$(timeout 10 drbdadm get-gi "$RESOURCE" 2>/dev/null | head -1)
+            echo "new_current=$(echo "$newgi" | cut -d: -f1)" >> "$ACKED_RECORD" 2>/dev/null && sync
+            log "$1: this copy acknowledged writes while disconnected; frozen, recorded, and a new data generation started ($cur -> $(echo "$newgi" | cut -d: -f1)), so the next handshake resyncs them instead of calling the copies identical"
+        else
+            echo "verify=1" >> "$ACKED_RECORD" 2>/dev/null && sync
+            log "WARNING: $1: this copy acknowledged writes while disconnected and no new data generation could be started (rc=$rc: $(echo "$out" | head -1)); if the pair reconnected meanwhile without a resync, the copies may differ: run an online verify (drbdadm verify $RESOURCE)"
+        fi
+    else
+        echo "new_current=$cur" >> "$ACKED_RECORD" 2>/dev/null && sync
+        log "$1: this copy acknowledged writes while disconnected; frozen and recorded (a data generation was already started for this disconnect: $cur over $bm)"
+    fi
+}
+
+# Only the user suspend is left: DRBD has applied its own after-fencing for
+# this connection.
+only_user_suspended() {
+    local tok
+    tok=$(timeout 3 drbdadm status "$RESOURCE" 2>/dev/null | head -1 | grep -o 'suspended:[^ ]*' | head -1)
+    [ "${tok#suspended:}" = "user" ]
+}
+# The kernel log, whole or not at all: `timeout` cuts a slow read short, and a
+# cut read holds the oldest lines only, so it would hide the newest drop.
+# Status 1 when the read failed or timed out.
+kernel_log() {
+    local out
+    out=$(timeout 5 dmesg 2>/dev/null) || return 1
+    [ -n "$out" ] || return 1
+    printf '%s\n' "$out"
+}
+# A drop of this resource in the kernel log after mark $1 (status 0). A log
+# that cannot be read, or that no longer holds the mark, is no drop found
+# (status 1); callers that must not act without proof use `lift_is_mine`.
+dropped_since() {
+    local klog
+    klog=$(kernel_log) || return 1
+    printf '%s\n' "$klog" | awk -v m="$1" -v r="drbd $RESOURCE " '
+        index($0, m) { seen = 1; next }
+        seen && index($0, r) && index($0, "conn( Connected -> ") { found = 1 }
+        END { exit !found }'
+}
+# Whether this run may lift: it is the newest run, and the kernel log, read
+# whole, holds this run's start mark with no drop of this resource after it.
+# A newer run writes fence-peer.newest only after its own start work (up to
+# about 1.5 s on a busy dom0), while DRBD logs the drop before it even calls
+# the handler, so the log closes that gap. Without proof (log unreadable or cut
+# short, mark gone from the ring) there is no lift: the daemon lifts a freeze
+# left on a pair Connected for 5 s. LIFT_REFUSED says why, for the log.
+LIFT_REFUSED=""
+lift_is_mine() {
+    local klog
+    LIFT_REFUSED=""
+    if [ "$(cat "$RUN/fence-peer.newest" 2>/dev/null)" != "$$" ]; then
+        LIFT_REFUSED="a newer fence-peer run decides"
+        return 1
+    fi
+    if ! klog=$(kernel_log); then
+        LIFT_REFUSED="the kernel log could not be read whole"
+        return 1
+    fi
+    printf '%s\n' "$klog" | awk -v m="$RUN_MARK" -v r="drbd $RESOURCE " '
+        index($0, m) { seen = 1; drop = 0; next }
+        seen && index($0, r) && index($0, "conn( Connected -> ") { drop = 1 }
+        END { exit (seen ? (drop ? 2 : 0) : 3) }'
+    case $? in
+        0) return 0 ;;
+        2) LIFT_REFUSED="the link dropped again since this run began" ;;
+        *) LIFT_REFUSED="this run's start mark is not in the kernel log" ;;
+    esac
+    return 1
+}
+# Lift this run's freeze once the link is back and settled, at most once per
+# run: Connected with both copies UpToDate, DRBD's own after-fencing for this
+# connection applied (only the user suspend left, so no stale clear of its is
+# still queued), still Connected after a 0.5 s hold-down, and `lift_is_mine`
+# before the hold-down and again just before the resume. Then check again: a
+# drop that came in between makes this copy one that may have taken writes
+# while disconnected (`acked_window`). No check can be atomic with the link;
+# this bounds the gap to the time between the last check and the resume, and
+# a resume that lands on a disconnected Primary starts a new data generation
+# (DRBD consumes its pending one), so the fork is visible, never silent.
+SETTLE_HOLD_TENTHS="${TWINSTOR_SETTLE_HOLD_TENTHS:-5}"
+LIFTED=0
+settled_lift() {
+    local i
+    [ "$LIFTED" = 0 ] || return 1
+    [ "$(timeout 2 drbdadm cstate "$RESOURCE" 2>/dev/null | head -1)" = "Connected" ] || return 1
+    [ "$(timeout 2 drbdadm dstate "$RESOURCE" 2>/dev/null | head -1)" = "UpToDate/UpToDate" ] || return 1
+    only_user_suspended || return 1
+    lift_is_mine || return 1
+    i=0
+    while [ "$i" -lt "$SETTLE_HOLD_TENTHS" ]; do
+        sleep 0.1
+        [ "$(timeout 2 drbdadm cstate "$RESOURCE" 2>/dev/null | head -1)" = "Connected" ] || return 1
+        i=$((i + 1))
+    done
+    only_user_suspended || return 1
+    lift_is_mine || return 1
+    LIFTED=1
+    timeout 10 drbdadm resume-io "$RESOURCE" >/dev/null 2>&1 9>&-
+    if ! connected_now || dropped_since "$RUN_MARK"; then
+        io_suspended
+        [ $? = 1 ] && acked_window "a lift on a settled link landed after a drop"
+        return 1
+    fi
+    rm -f "$ENTRY_FREEZE" 2>/dev/null
+    return 0
+}
+
+# Whether this copy ran with no suspend at all after the latest loss of the
+# link (a `susp-io( ... -> no )` line of this resource after it): it may then
+# hold acknowledged writes the peer lacks. Prints "frozen", "unfrozen" or
+# "unknown" (log unreadable or no loss in it), for the texts that would
+# otherwise claim that nothing was written here.
+frozen_since_drop() {
+    local klog
+    klog=$(kernel_log) || { echo unknown; return; }
+    printf '%s\n' "$klog" | awk -v r="drbd $RESOURCE" '
+        index($0, r " ") && index($0, "conn( Connected -> ") { drop = 1; ran = 0; next }
+        drop && index($0, r ": susp-io( ") && index($0, " -> no )") { ran = 1 }
+        END { print (!drop ? "unknown" : (ran ? "unfrozen" : "frozen")) }'
+}
+served_text() {
+    case "$(frozen_since_drop)" in
+        frozen) echo "frozen since the disconnect, served nobody" ;;
+        unfrozen) echo "but this copy ran unfrozen for a moment after the disconnect (kernel log), so writes acknowledged then may be on it alone" ;;
+        *) echo "whether this copy stayed frozen since the disconnect cannot be read from the kernel log" ;;
+    esac
 }
 
 # Every exit goes through here: one line naming the verdict (a stable id),
@@ -82,6 +265,20 @@ entry_freeze_release() {
     # held writes (`reconnect_replayed`).
     if arb_lift_refused; then
         log "arbitrated: connected again but DRBD did not replay the held writes ($REPLAY_SEEN): the entry freeze stays; the daemon lifts it behind a cut of this host's portal"
+        return 0
+    fi
+    # Connected again: only the settled lift, with its checks, releases it.
+    if connected_now; then
+        settled_lift && { log "connected again and settled: the entry freeze is lifted"; return 0; }
+        user_suspended || { rm -f "$ENTRY_FREEZE" 2>/dev/null; return 0; }
+        log "connected again but the lift is not proven safe here (${LIFT_REFUSED:-not settled}): the entry freeze stays; the daemon lifts it once the pair has been Connected for 5 s"
+        return 0
+    fi
+    # Disconnected (the survivor's lift): not when the link came back and
+    # dropped again since this run began; the run for the newer disconnect
+    # decides. An unreadable log does not hold a survivor frozen.
+    if [ "$ARB_KEEPER" != 1 ] && dropped_since "$RUN_MARK"; then
+        log "the link came back and dropped again since this run began: the entry freeze stays for the run deciding the newer disconnect"
         return 0
     fi
     local pid
@@ -137,7 +334,8 @@ superseded_survive() {
 # freeze here while still Connected, so they replicate; the next disconnect
 # then freezes afresh.
 resume_if_connected() {
-    local pid
+    # One lift decision per run: refused or spent stays so.
+    { [ "$LIFTED" = 1 ] || [ -n "$LIFT_REFUSED" ]; } && return 0
     case "$(timeout 5 drbdadm cstate "$RESOURCE" 2>/dev/null | head -1)" in
         Connected|Sync*) ;;
         *) return 0 ;;
@@ -147,14 +345,21 @@ resume_if_connected() {
         log "arbitrated: connected again but DRBD did not replay the held writes ($REPLAY_SEEN): the freeze is not lifted here"
         return 0
     fi
-    timeout 10 drbdadm resume-io "$RESOURCE" >/dev/null 2>&1 9>&- &
-    pid=$!
-    for _ in $(seq 1 20); do
-        sleep 0.5
-        io_suspended || { rm -f "$ENTRY_FREEZE" 2>/dev/null; log "connected again: the freeze is lifted now, so the held writes replicate"; return 0; }
-        kill -0 "$pid" 2>/dev/null || break
+    for _ in $(seq 1 10); do
+        if settled_lift; then
+            log "connected again and settled: the freeze is lifted now, so the held writes replicate"
+            return 0
+        fi
+        # A refusal by `lift_is_mine` never turns into a lift later, nor does
+        # a resume already issued.
+        if [ -n "$LIFT_REFUSED" ] || [ "$LIFTED" = 1 ]; then
+            io_suspended && log "connected again but this run does not lift (${LIFT_REFUSED:-its one lift is spent}): the freeze stays; the daemon lifts it once the pair has been Connected for 5 s"
+            return 0
+        fi
+        io_suspended || return 0
+        sleep 0.3
     done
-    io_suspended && log "WARNING: connected again but the freeze could not be lifted here (drbdadm resume-io); DRBD lifts it at its next state change"
+    io_suspended && log "connected again but not settled within about 8 s: the freeze stays; the daemon lifts it once the pair has been Connected for 5 s"
     return 0
 }
 
@@ -433,6 +638,12 @@ keeper_sticky_try() {
     fi
     if keeper_peer_objects; then
         log "keeper_sticky: the peer's beacon claims the win or a bounce: deciding in full"
+        return 0
+    fi
+    # The sticky lift is this run's verdict, before it waits for the lock; it
+    # is still bound to the disconnect this run decides.
+    if [ "$(cat "$RUN/fence-peer.newest" 2>/dev/null)" != "$$" ] || dropped_since "$RUN_MARK"; then
+        log "keeper_sticky: a newer disconnect or a newer run since this run began: deciding in full"
         return 0
     fi
     log "keeper_sticky: this freeze episode's survive decision stands (episode $(keeper_episode_age)s old, a gateway answers): lifting the freeze -> exit 4"
@@ -776,6 +987,14 @@ other_run_deciding() {
     (exec 8>>"$RUN/fence-peer.lock" && ! flock -n 8) 2>/dev/null
 }
 if { [ "$FREEZE" = 1 ] || [ -n "$DIRECT_PEER" ]; } && [ "$LOCAL_ROLE" = "Primary" ] \
+    && ! connected_now && stale_fencing_clear; then
+    io_suspended
+    if [ $? = 1 ] && [ "$(timeout 10 drbdadm dstate "$RESOURCE" 2>/dev/null | head -1 | cut -d/ -f1)" != "Diskless" ]; then
+        acked_window "DRBD cleared the freeze of this disconnect"
+        user_suspended && { ENTRY_FROZE=1; echo "$$" > "$ENTRY_FREEZE" 2>/dev/null; }
+    fi
+fi
+if { [ "$FREEZE" = 1 ] || [ -n "$DIRECT_PEER" ]; } && [ "$LOCAL_ROLE" = "Primary" ] \
     && { [ "$RECENT_RUN" = 1 ] || other_run_deciding; }; then
     io_suspended
     if [ $? = 1 ] && [ "$(timeout 10 drbdadm dstate "$RESOURCE" 2>/dev/null | head -1 | cut -d/ -f1)" != "Diskless" ]; then
@@ -815,33 +1034,13 @@ if [ -n "$DIRECT_PEER" ] && [ "$LOCAL_ROLE" = "Primary" ] && ! user_suspended \
     fi
 fi
 
-# Fate-shared freeze mode: while this run decides, a link that comes back
-# (Connected, both copies UpToDate) gets its freeze lifted at once, so the
-# writes held since the disconnect replicate. DRBD keeps the freeze while the
-# pair is Connected and lifts it at its next state change; when that is the
-# link dropping again, the held writes complete onto this copy alone, already
-# acknowledged, and the next run's freeze comes too late for them (a test pool
-# under 40% packet loss lost writes that way, twice). The daemon lifts such a
-# leftover freeze too, but only after the connection has held for 5 s.
-reconnect_watch() {
-    local said=0
-    while :; do
-        sleep 0.3
-        [ "$(timeout 2 drbdadm cstate "$RESOURCE" 2>/dev/null | head -1)" = "Connected" ] || continue
-        [ "$(timeout 2 drbdadm dstate "$RESOURCE" 2>/dev/null | head -1)" = "UpToDate/UpToDate" ] || continue
-        io_suspended || continue
-        timeout 10 drbdadm resume-io "$RESOURCE" >/dev/null 2>&1
-        if [ "$said" = 0 ]; then
-            log "the link is back (Connected, both UpToDate) while this run decides: freeze lifted now, so the held writes replicate"
-            said=1
-        fi
-    done
-}
-if [ "$FREEZE" = 1 ] && [ "$LOCAL_ROLE" = "Primary" ]; then
-    reconnect_watch 9>&- &
-    WATCH_PID=$!
-    trap 'kill "$WATCH_PID" 2>/dev/null' EXIT
-fi
+# No run lifts a freeze while it is still deciding: a lift by a run that is
+# queued on the lock, or that already decided and lingers, read the link as
+# Connected and then resumed the I/O of a disconnect that came after its read
+# (a test pair served disconnected on both hosts and forked that way). Only the
+# deciding run lifts, once, at its verdict (`settled_lift`); DRBD lifts its own
+# fencing suspend when the connection comes back, and the daemon lifts a user
+# suspend left on a pair Connected for 5 s.
 
 # Fate-shared mode (no direct link): this node's copy keeps taking writes
 # while this handler decides (resource-only fencing), so from here on it may
@@ -897,7 +1096,22 @@ fi
 # command applies the suspend within seconds but may not return before its
 # timeout (and a second call then fails on the suspend already in place), so
 # the yield was logged as failed and recorded ~10 s late.
+# A yield is bound to the disconnect this run decides: when the link came
+# back and dropped again since this run began, the run for the newer
+# disconnect decides, and a yield written here would be adopted by it (and by
+# the daemon) as that disconnect's, with evidence gathered before it (a test
+# pair discarded the copy holding acknowledged writes on such a yield). So no
+# yield then: stay frozen, exit 1, no marker, as for a stale survive verdict.
+# An unreadable log reads as no newer disconnect (the yield freezes, which is
+# the safe side; the daemon re-checks from the marks below).
+superseded_yield() {
+    [ "$LOCAL_ROLE" = "Primary" ] || return 1
+    dropped_since "$RUN_MARK" || return 1
+    log "the connection came back and dropped again while this run decided: its yield would decide a disconnect that is no longer the current one -> stay frozen, no yield marker (exit 1); the run for the newer disconnect decides"
+    verdict superseded_yield 1
+}
 suspend_and_mark() {
+    superseded_yield
     suspend_io_live
     SUSP_RC=$?
     if [ "$SUSP_RC" != 0 ]; then
@@ -906,7 +1120,12 @@ suspend_and_mark() {
         SUSP_RC=$?
     fi
     mkdir -p "$RUN" 2>/dev/null
-    date '+%Y-%m-%d %H:%M:%S' > "$YIELD_MARKER" 2>/dev/null
+    # The run and its start go with the yield, and the kernel log gets a mark
+    # beside the run's start mark: the daemon sets aside a yield whose run
+    # started before a keep it recorded for the same fork, or whose start and
+    # yield marks have a loss of the link between them.
+    echo "twinstor-fence-peer yield $RESOURCE $$ $(date +%s%N)" >> "$KMSG" 2>/dev/null
+    { date '+%Y-%m-%d %H:%M:%S'; echo "run=$$"; echo "start=$START_EPOCH"; } > "$YIELD_MARKER" 2>/dev/null
     [ "$FREEZE" = 1 ] && touch -d "@$START_EPOCH" "$YIELD_MARKER" 2>/dev/null
     [ "$SUSP_RC" = 0 ] || log "WARNING: drbdadm suspend-io failed (rc=$SUSP_RC, retried once): this yield's own suspend did not take (under resource-only the I/O keeps flowing; under resource-and-stonith only the fencing suspend holds it)"
     [ -f "$YIELD_MARKER" ] || log "WARNING: the yield marker could not be written ($YIELD_MARKER): the daemon cannot see this yield"
@@ -1164,7 +1383,7 @@ peer_listening_within_window() {
         esac
         sleep 0.2
     done
-    log "the peer stayed silent for ${PEER_SILENT_SECS}s: the peer is gone"
+    log "the peer stayed silent for ${PEER_SILENT_SECS}s (its DRBD port$([ "$FREEZE" = 1 ] || echo ' and portal') never answered): reading the peer as gone"
     return 1
 }
 
@@ -1330,7 +1549,7 @@ for target in $TARGETS; do
                 CSTATE=$(timeout 5 drbdadm cstate "$RESOURCE" 2>/dev/null | head -1)
                 case "$CSTATE" in
                     Connected|Sync*)
-                        log "tiebreak: reconnected while yielding ($CSTATE) -> exit 4 (no divergence, nothing was written here)"
+                        log "tiebreak: reconnected while yielding ($CSTATE) -> exit 4 ($(served_text))"
                         verdict tiebreak_reconnected 4
                         ;;
                 esac
@@ -1340,7 +1559,7 @@ for target in $TARGETS; do
             # -suspend resume on reconnect; stuck-suspended-Primary demote
             # if the freeze persists).
             suspend_and_mark
-            log "tiebreak YIELD ($MY_NAME vs $PEER_NAME$([ "$FREEZE" = 1 ] && echo ', freeze mode'), peer portal alive): staying frozen, served nobody (exit 1, yield recorded)"
+            log "tiebreak YIELD ($MY_NAME vs $PEER_NAME$([ "$FREEZE" = 1 ] && echo ', freeze mode'), peer portal alive): staying frozen, $(served_text) (exit 1, yield recorded)"
             verdict tiebreak_yield 1
         fi
         # An earlier yield marker is deliberately NOT removed here. The
@@ -1379,7 +1598,7 @@ if [ "$LOCAL_ROLE" = "Secondary" ]; then
 fi
 suspend_and_mark
 if [ "$BRIEFLY_CUT" = 1 ]; then
-    log "freeze mode: cut off until moments ago -> stay frozen, served nobody (exit 1, yield recorded)"
+    log "freeze mode: cut off until moments ago -> stay frozen, $(served_text) (exit 1, yield recorded)"
     verdict briefly_cut_yield 1
 elif [ -n "$DIRECT_PEER" ] && ping -c 2 -W 1 "$DIRECT_PEER" >/dev/null 2>&1; then
     log "gateway unreachable, peer ALIVE on direct link ($DIRECT_PEER) -> yield to peer, stay frozen (exit 1, yield recorded)"
@@ -1388,7 +1607,7 @@ elif [ -z "$TARGETS" ]; then
     log "no gateway and no ping-target configured: nothing proves this node can serve -> stay frozen (exit 1, yield recorded)"
     verdict isolated_yield 1
 elif [ -z "$DIRECT_PEER" ]; then
-    log "gateway unreachable (fate-shared: the peer shares that network, not probed) -> isolated, stay frozen (exit 1, yield recorded)"
+    log "gateway unreachable (fate-shared: the peer shares that network, not probed) -> isolated, stay frozen, $(served_text) (exit 1, yield recorded)"
     verdict isolated_yield 1
 else
     log "gateway unreachable, peer not reachable -> isolated, stay frozen (exit 1, yield recorded)"
