@@ -803,6 +803,12 @@ pub struct LocalScan {
 /// tested without XAPI or Xen.
 #[async_trait::async_trait]
 pub trait GuestControl: Send + Sync {
+    /// Why this host cannot reach the SR now, if it cannot: the restart
+    /// step's reasons then say the restart waits for it instead of sending
+    /// the operator to release disks by hand, which fails meanwhile.
+    fn storage_down_here(&self) -> Option<crate::lio_hang::StorageDown> {
+        None
+    }
     /// Whether this node's iSCSI target is exported in the kernel right now
     /// (`None` = unreadable).
     async fn local_target_exported(&self) -> Option<bool>;
@@ -2342,12 +2348,13 @@ pub fn rebuilt_alert_body(rebuilt: &[Rebuilt], sr: Option<&str>) -> String {
         "\nBefore starting each one, once the pair has converged and with the guest halted, check \
          every VDI on this host. First make sure no datapath of a dead domain still holds it: `{}` \
          must not list the VDI under a `vbd/<domid>/` of a domain `xl list` no longer shows \
-         (release such a datapath with `{}`). Then `lvchange -ay /dev/{vg}/VHD-<vdi>; vhd-util check \
+         (release such a datapath with `{}`; {}). Then `lvchange -ay /dev/{vg}/VHD-<vdi>; vhd-util check \
          -n /dev/{vg}/VHD-<vdi>; lvchange -an /dev/{vg}/VHD-<vdi>`. A VDI that is not valid \
          (\"clobbers\" or a bad block map) must be restored from a backup; then check the guest's \
          file systems.\n",
         crate::xapi_storage::diagnostics_command(),
-        crate::xapi_storage::destroy_command("vbd/<domid>/<device>")
+        crate::xapi_storage::destroy_command("vbd/<domid>/<device>"),
+        crate::xapi_storage::RESULT_NOTE
     ));
     s
 }
@@ -2954,6 +2961,17 @@ pub async fn prove_local_start_clean(
     ctl: &dyn GuestControl,
     g: &GuestRef,
 ) -> Result<Vec<String>, String> {
+    // Text only: the same checks, and while this host cannot reach the SR
+    // the reason says the restart waits for it, not how to release by hand.
+    prove_local_start_clean_checks(ctl, g)
+        .await
+        .map_err(|e| crate::lio_hang::restart_reason(&e, ctl.storage_down_here()))
+}
+
+async fn prove_local_start_clean_checks(
+    ctl: &dyn GuestControl,
+    g: &GuestRef,
+) -> Result<Vec<String>, String> {
     let vdis = ctl
         .guest_sr_vdis(g)
         .await
@@ -2974,9 +2992,10 @@ pub async fn prove_local_start_clean(
              would write VHD metadata cached before the discard into the resynced disk, so \
              twinstor does not. Kill each without a close (`kill -9 <pid>`), then release its \
              datapath (`{}` with the dp `tap-ctl list` no longer shows; `DP.diagnostics` lists \
-             them), and check the disk with `vhd-util check -n <device>` before starting it",
+             them; {}), and check the disk with `vhd-util check -n <device>` before starting it",
             tapdisk_labels(&taps),
-            crate::xapi_storage::destroy_command("vbd/<domid>/<device>")
+            crate::xapi_storage::destroy_command("vbd/<domid>/<device>"),
+            crate::xapi_storage::RESULT_NOTE
         ));
     }
     let (_, remaining) = release_pass(ctl, &vdis)
@@ -2992,9 +3011,10 @@ pub async fn prove_local_start_clean(
         Err(format!(
             "XAPI's storage layer on this host still holds datapaths of destroyed domains on its \
              disks ({}), so a start here would reuse a stale attachment; release them on this host \
-             with: {}",
+             with: {} ({})",
             datapath_labels(&remaining),
-            cmds.join(" ; ")
+            cmds.join(" ; "),
+            crate::xapi_storage::RESULT_NOTE
         ))
     }
 }
@@ -3404,7 +3424,14 @@ impl FailingRestart {
         guest_label(&self.guest)
     }
 
-    pub fn detail(&self) -> String {
+    /// `down`: this host cannot reach the SR now; the last error, recorded
+    /// perhaps before that began, is then shown with the wait instead of its
+    /// release runbook.
+    pub fn detail(&self, down: Option<crate::lio_hang::StorageDown>) -> String {
+        let last_error = self
+            .last_error
+            .as_deref()
+            .map(|e| crate::lio_hang::restart_reason(e, down));
         let since = self.since.map_or(String::new(), |t| {
             format!(
                 ", failing since {}",
@@ -3416,7 +3443,7 @@ impl FailingRestart {
              start it by hand if it should run (`xe vm-start uuid={}`).",
             self.attempts,
             if self.attempts == 1 { "" } else { "s" },
-            self.last_error.as_deref().unwrap_or("not recorded"),
+            last_error.as_deref().unwrap_or("not recorded"),
             if self.attempts >= MAX_START_ATTEMPTS {
                 " at a slower pace (alerted)"
             } else {
@@ -4202,6 +4229,10 @@ impl RealGuests {
 
 #[async_trait::async_trait]
 impl GuestControl for RealGuests {
+    fn storage_down_here(&self) -> Option<crate::lio_hang::StorageDown> {
+        crate::lio_hang::storage_down()
+    }
+
     async fn lift_deadline_refusal(&self) -> Option<String> {
         crate::state_machine::lift_deadline_refusal().await
     }
@@ -4748,6 +4779,7 @@ pub mod fake {
     #[derive(Default)]
     pub struct FakeGuests {
         pub exported: Option<bool>,
+        pub storage_down: Option<crate::lio_hang::StorageDown>,
         /// Successive `sr_guests` answers (the last one repeats).
         pub listings: Mutex<Vec<Result<Vec<GuestRef>, String>>>,
         pub disable_fails: bool,
@@ -4902,6 +4934,9 @@ pub mod fake {
 
     #[async_trait::async_trait]
     impl GuestControl for FakeGuests {
+        fn storage_down_here(&self) -> Option<crate::lio_hang::StorageDown> {
+            self.storage_down
+        }
         async fn local_target_exported(&self) -> Option<bool> {
             self.exported
         }
@@ -5336,6 +5371,9 @@ pub mod fake {
 #[cfg(test)]
 #[async_trait::async_trait]
 impl GuestControl for std::sync::Arc<fake::FakeGuests> {
+    fn storage_down_here(&self) -> Option<crate::lio_hang::StorageDown> {
+        self.as_ref().storage_down_here()
+    }
     async fn local_target_exported(&self) -> Option<bool> {
         self.as_ref().local_target_exported().await
     }
@@ -5977,7 +6015,25 @@ old 3 0 1 -----d 9.9 11111111-0e92-8ef9-e8bc-c04ab12160da - -\n";
             vec![StartOutcome::VdiHeldHere("SR_BACKEND_FAILURE_46".into())];
         assert!(matches!(run_restarts(&ctl, &s, true, false).await,
             RestartTick::Step { outcome: StartOutcome::Failed(why), .. }
-                if why.contains("vbd/3/xvda") && why.contains("\"method\":\"DP.destroy\"")));
+                if why.contains("vbd/3/xvda") && why.contains("\"method\":\"DP.destroy\"")
+                    && why.contains("an `error` field")));
+        assert!(!ctl.calls().contains(&"start a on this".to_string()));
+        // The same while this host's kernel target is hung: the reason says
+        // the restart waits for the storage, never the release runbook (it
+        // fails while the SR is unreachable), and nothing else changes.
+        let ctl = FakeGuests {
+            dps_stuck: vec!["vbd/3/xvda".into()],
+            guest_vdis: vec![(g(1, "a").uuid, vec![vdi(0)])],
+            storage_down: Some(crate::lio_hang::StorageDown::HungTarget),
+            ..Default::default()
+        };
+        *ctl.dps.lock().unwrap() = vec![dp("vbd/3/xvda", 0)];
+        *ctl.start.lock().unwrap() =
+            vec![StartOutcome::VdiHeldHere("SR_BACKEND_FAILURE_46".into())];
+        assert!(matches!(run_restarts(&ctl, &s, true, false).await,
+            RestartTick::Step { outcome: StartOutcome::Failed(why), .. }
+                if why.contains("vbd/3/xvda") && !why.contains("DP.destroy")
+                    && why.contains("waits for the storage to be reachable")));
         assert!(!ctl.calls().contains(&"start a on this".to_string()));
 
         // Once the storage layer releases it, the guest starts here and the
@@ -8730,9 +8786,9 @@ pid=674526 minor=3 state=0x100 args=vhd:/dev/VG_XenStorage-69d74be5-f2e1-6989-dd
         assert_eq!(f[0].last_error.as_deref(), Some("no room"));
         let since = f[0].since.expect("first failure time");
         assert!(
-            f[0].detail().contains("last error: no room"),
+            f[0].detail(None).contains("last error: no room"),
             "{}",
-            f[0].detail()
+            f[0].detail(None)
         );
         // Far past the escalation threshold the obligation is still there.
         *ctl.start.lock().unwrap() = vec![StartOutcome::Failed("still\nno room".into())];
@@ -8744,7 +8800,11 @@ pid=674526 minor=3 state=0x100 args=vhd:/dev/VG_XenStorage-69d74be5-f2e1-6989-dd
         assert!(f[0].attempts > MAX_START_ATTEMPTS, "{f:?}");
         assert_eq!(f[0].last_error.as_deref(), Some("still no room"));
         assert_eq!(f[0].since, Some(since), "the first failure time is kept");
-        assert!(f[0].detail().contains("slower pace"), "{}", f[0].detail());
+        assert!(
+            f[0].detail(None).contains("slower pace"),
+            "{}",
+            f[0].detail(None)
+        );
         *ctl.start.lock().unwrap() = vec![StartOutcome::Started];
         assert!(matches!(
             run_restarts(&ctl, &s, false, false).await,

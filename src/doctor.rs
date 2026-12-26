@@ -71,6 +71,8 @@ struct Diagnosis {
     // fate-shared only: whether the peer address is on the gateway's network
     // (None = arbitrated, or nothing to compare)
     network_line: Option<String>,
+    // the daemon's record of a hung kernel iSCSI target, still holding
+    lio_hung: Option<crate::lio_hang::Marker>,
 }
 
 impl Diagnosis {
@@ -105,6 +107,13 @@ impl Diagnosis {
                 "an auto-heal episode is in progress: {}, {} (gate 2)",
                 h.stage, h.summary
             ));
+        }
+        // A fix goes through XAPI and the SR, which wait behind the stuck
+        // target; it would hang or change nothing.
+        if self.lio_hung.is_some() {
+            return Some(
+                "this host's kernel iSCSI target is hung; reboot this host first (gate 3)".into(),
+            );
         }
         None
     }
@@ -176,6 +185,7 @@ async fn diagnose(config: &Config) -> Diagnosis {
         crate::layout::doctor_line(peer, &fate, WARN)
     };
     Diagnosis {
+        lio_hung: crate::lio_hang::live_marker(),
         network_line,
         ha_peers_names_peer,
         storage,
@@ -452,6 +462,23 @@ fn ha_peers_advice(names_peer: Option<bool>, sr: Option<&str>) -> String {
     }
 }
 
+/// The doctor line for the kernel iSCSI target: the daemon's hung-target
+/// record, or that none holds.
+fn lio_line(hung: Option<&crate::lio_hang::Marker>) -> String {
+    match hung {
+        None => format!("iscsi target: {OK} no hung kernel target thread recorded"),
+        Some(m) => crate::render::wrap_after(
+            "iscsi target: ",
+            &format!(
+                "{BAD} {} (its threads stuck since {}). {}",
+                crate::lio_hang::HUNG_TEXT,
+                crate::state_machine::unix_time_text(m.since_unix),
+                crate::lio_hang::HUNG_ADVICE
+            ),
+        ),
+    }
+}
+
 fn knot_mark(present: bool) -> &'static str {
     if present { BAD } else { OK }
 }
@@ -503,6 +530,8 @@ fn print_report(d: &Diagnosis) {
     }
 
     println!("{}\n", client_net_advice(&d.client_net, d.arbitrated));
+
+    println!("{}\n", lio_line(d.lio_hung.as_ref()));
 
     // Reboot-safety guard: arming, and whether the installed unit is the correct one
     // (a stale unit from a partial upgrade can look "armed" yet not fire at reboot).
@@ -649,6 +678,13 @@ fn print_report(d: &Diagnosis) {
     }
 
     println!();
+    if d.lio_hung.is_some() {
+        println!(
+            "Verdict: this host's kernel iSCSI target is hung (see iscsi target above); reboot \
+             this host first, the toolstack checks wait for it."
+        );
+        return;
+    }
     if !d.any_knot() {
         println!("Verdict: no toolstack knot detected. Nothing to do.");
         return;
@@ -1138,6 +1174,7 @@ mod tests {
     #[test]
     fn fix_blocked_while_healing_or_mid_episode() {
         let base = Diagnosis {
+            lio_hung: None,
             network_line: None,
             ha_peers_names_peer: None,
             storage: Some(healthy()),
@@ -1191,11 +1228,28 @@ mod tests {
             ..cloneish(&base)
         };
         assert!(d.fix_block_reason().unwrap().contains("gate 2"));
+        // A hung kernel target: blocked (gate 3), and the line says so.
+        let hung = crate::lio_hang::Marker {
+            since_unix: 100,
+            evidence: "stacks".into(),
+            login_timeouts: false,
+            threads: vec![(1, "iscsi_trx".into())],
+        };
+        let d = Diagnosis {
+            lio_hung: Some(hung.clone()),
+            ..cloneish(&base)
+        };
+        assert!(d.fix_block_reason().unwrap().contains("gate 3"));
+        let line = lio_line(Some(&hung));
+        assert!(line.contains("[FAIL] the kernel's iSCSI target on this host is hung"));
+        assert!(line.lines().all(|l| l.chars().count() <= 80));
+        assert!(lio_line(None).contains("[ ok ]"));
     }
 
     // DrbdStatus/HealState aren't Clone; rebuild the parts the tests vary.
     fn cloneish(b: &Diagnosis) -> Diagnosis {
         Diagnosis {
+            lio_hung: b.lio_hung.clone(),
             network_line: b.network_line.clone(),
             ha_peers_names_peer: b.ha_peers_names_peer,
             storage: b.storage.as_ref().map(|_| healthy()),

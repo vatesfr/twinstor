@@ -10126,6 +10126,22 @@ const STEER_RESTORE_TIMEOUT: Duration = Duration::from_secs(60);
 // consecutive probes-with-self-heal: transient states (boot, failover in
 // progress) must not page anyone.
 const PATH_CHECK_EVERY_TICKS: u64 = 60;
+
+/// Pace of the hung-target detector's scans (see `lio_hang`): several
+/// samples inside its two-minute rule, at a few hundred small /proc reads
+/// each.
+const LIO_SCAN_EVERY: Duration = Duration::from_secs(15);
+/// The hung-target alert's key: one alert per hang, a held copy replaced.
+const LIO_ALERT_KEY: &str = "lio-target-hung";
+/// Pace of its kernel log reads, only while a scan sees a candidate thread.
+const LIO_LOG_EVERY: Duration = Duration::from_secs(60);
+
+/// One hung-target scan's result: the stuck target threads (`None` when
+/// /proc could not be read: no sample) and the kernel log when it was read.
+struct LioScan {
+    threads: Option<Vec<crate::lio_hang::ThreadSample>>,
+    log: Option<String>,
+}
 const PATH_ALERT_AFTER_CHECKS: u32 = 3;
 
 // Backing-disk write cache cadence: the query is two cheap admin commands,
@@ -14074,6 +14090,28 @@ pub struct StateMachine {
     /// Test seam: the whole kernel log `kernel_log` reads.
     #[cfg(test)]
     test_kernel_log: Option<String>,
+    /// The hung-target detector (`check_lio_hang`): its samples and verdict,
+    /// the scan in flight with DRBD's suspension read before it, the pacing
+    /// of scans and kernel log reads, the origin of its monotonic seconds,
+    /// and its record for status (`lio_hang::marker_path`).
+    lio_watch: crate::lio_hang::LioWatch,
+    lio_scan: Option<(tokio::task::JoinHandle<LioScan>, Option<bool>)>,
+    lio_scan_at: Option<std::time::Instant>,
+    lio_log_at: Option<std::time::Instant>,
+    lio_base: std::time::Instant,
+    lio_marker_path: String,
+    /// Why this host cannot reach the SR now (a hung target, or a map with
+    /// no usable path), for the texts that would otherwise offer a release
+    /// by hand; mirrored in `lio_hang::set_storage_down` for the restart
+    /// step. `path_no_usable` is the path check's last reading.
+    storage_down: Option<crate::lio_hang::StorageDown>,
+    path_no_usable: bool,
+    /// The alert of a raised verdict is still to be delivered, with the
+    /// time its threads have been stuck since.
+    lio_alert_owed: Option<String>,
+    /// Test seam: the stuck threads a scan returns.
+    #[cfg(test)]
+    test_lio_threads: Vec<crate::lio_hang::ThreadSample>,
     /// The generation the yielded-behind record holds, when readable.
     yielded_behind_gen: Option<u64>,
     /// The record carries the lift mark (see `yielded_behind_record`).
@@ -15086,6 +15124,17 @@ impl StateMachine {
             unfrozen_check_at: None,
             #[cfg(test)]
             test_kernel_log: None,
+            lio_watch: crate::lio_hang::LioWatch::default(),
+            lio_scan: None,
+            lio_scan_at: None,
+            lio_log_at: None,
+            lio_base: std::time::Instant::now(),
+            lio_marker_path: test_private_path("lio-target-hung", crate::lio_hang::marker_path()),
+            lio_alert_owed: None,
+            storage_down: None,
+            path_no_usable: false,
+            #[cfg(test)]
+            test_lio_threads: Vec::new(),
             peer_guests_path: test_private_path(
                 "peer-guests",
                 std::env::var("TWINSTOR_PEER_GUESTS_MARKER").unwrap_or_else(|_| {
@@ -16092,6 +16141,9 @@ impl StateMachine {
                 "enforce_write_cache",
                 self.enforce_write_cache().await
             );
+            // Local and never waiting on its scan: runs in every state, as a
+            // hung target makes the SR unreachable whatever this node does.
+            step!(self, "check_lio_hang", self.check_lio_hang().await);
 
             if fwd && !sb_fresh && !self.xapi_quiet().await {
                 step!(self, "check_peer_daemon", self.check_peer_daemon().await);
@@ -17546,6 +17598,8 @@ impl StateMachine {
         if health.local_path_active != Some(true) {
             self.path_unconfirmed_since_redundant = true;
         }
+        self.path_no_usable = multipath::no_usable_path(&health);
+        self.refresh_storage_down();
         let Some(reason) = multipath::degradation(&health) else {
             if self.path_degraded_reason.take().is_some() {
                 info!("multipath path health recovered");
@@ -28333,18 +28387,11 @@ impl StateMachine {
                     );
                     self.host_enable_hold_logged = Some(REASON);
                     // Held (and delivered later) if XAPI cannot take it now.
-                    let _ = xapi::send_xapi_alert_keyed("host-enable-leaked", &format!(
-                        "TwinStor: this host stays disabled because XAPI's storage layer still holds \
-                         datapaths of guests destroyed during a split-brain resolution; a VM started or \
-                         migrated here could reuse a stale disk attachment. TwinStor retries the release \
-                         while its restart step runs (not while this copy's I/O is suspended), and once \
-                         none is left its host-enable check enables the host on its own. To release one by hand: list them with `{}` (look for ** LEAKED, or a \
-                         vbd/<domid>/ of a domain `xl list` no longer shows) and release each with `{}`; \
-                         TwinStor notices it on its next retry. Once that list shows none, `xe \
-                         host-enable uuid=<this host>` enables the host at once.",
-                        crate::xapi_storage::diagnostics_command(),
-                        crate::xapi_storage::destroy_command("vbd/<domid>/<device>")
-                    )).await;
+                    let _ = xapi::send_xapi_alert_keyed(
+                        "host-enable-leaked",
+                        &host_enable_leaked_alert(self.storage_down),
+                    )
+                    .await;
                 }
             }
             HostEnableAction::Enable => {
@@ -34548,6 +34595,181 @@ impl StateMachine {
         })
     }
 
+    /// DRBD's suspension now (any kind), `None` when unreadable.
+    async fn drbd_suspended_now(&self) -> Option<bool> {
+        self.drbd.status().await.ok().map(|s| s.suspended_any)
+    }
+
+    /// The daemon's logins to this host's own portal, in the detector's
+    /// seconds.
+    fn own_login(&self) -> crate::lio_hang::OwnLogin {
+        let Some(ip) = self.local_storage_ip.as_deref() else {
+            return crate::lio_hang::OwnLogin::default();
+        };
+        let t = crate::iscsi::login_track(&format!("{ip}:{}", self.config.iscsi.portal_port));
+        crate::lio_hang::OwnLogin {
+            timeouts_in_a_row: t.timeouts_in_a_row,
+            last_ok_at: t
+                .last_ok
+                .map(|at| at.saturating_duration_since(self.lio_base).as_secs()),
+        }
+    }
+
+    /// One scan of the target's kernel threads, off the tick: /proc reads in
+    /// a blocking task, and the kernel log (bounded) when asked. A scan that
+    /// never returns only stops the detector: the next one waits for it, so
+    /// stuck reads never pile up.
+    fn spawn_lio_scan(&self, read_log: bool) -> tokio::task::JoinHandle<LioScan> {
+        #[cfg(test)]
+        {
+            let threads = self.test_lio_threads.clone();
+            let log = read_log.then(|| self.test_kernel_log.clone()).flatten();
+            tokio::spawn(async move {
+                LioScan {
+                    threads: Some(threads),
+                    log,
+                }
+            })
+        }
+        #[cfg(not(test))]
+        {
+            tokio::spawn(async move {
+                let threads = tokio::task::spawn_blocking(|| {
+                    crate::lio_hang::scan_proc(std::path::Path::new("/proc")).ok()
+                })
+                .await
+                .ok()
+                .flatten();
+                let log = if read_log {
+                    crate::cmd::cmd_output_for("dmesg", &[], 10).await.ok()
+                } else {
+                    None
+                };
+                LioScan { threads, log }
+            })
+        }
+    }
+
+    /// The hung-target detector's tick: collect the finished scan as a
+    /// sample (DRBD counts as not suspended only when read so before and
+    /// after the scan), update the verdict, start the next scan when due.
+    /// See `lio_hang` for the rules.
+    async fn check_lio_hang(&mut self) {
+        if self.lio_scan.as_ref().is_some_and(|(h, _)| h.is_finished())
+            && let Some((h, before)) = self.lio_scan.take()
+            && let Ok(out) = h.await
+        {
+            let after = self.drbd_suspended_now().await;
+            let suspended = match (before, after) {
+                (Some(false), Some(false)) => Some(false),
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                _ => None,
+            };
+            if let Some(log) = out.log.as_deref() {
+                self.lio_watch
+                    .set_reports(crate::lio_hang::parse_hung_reports(log));
+            }
+            if let Some(threads) = out.threads {
+                let at = self.lio_base.elapsed().as_secs();
+                self.lio_watch.push(crate::lio_hang::Sample {
+                    at,
+                    drbd_suspended: suspended,
+                    threads,
+                });
+                let login = self.own_login();
+                match self.lio_watch.update(login) {
+                    crate::lio_hang::Change::Raised(v) => self.on_lio_hung(&v, at),
+                    crate::lio_hang::Change::Cleared => self.on_lio_cleared(),
+                    crate::lio_hang::Change::Unchanged => {}
+                }
+            }
+        }
+        self.refresh_storage_down();
+        // One alert per hang. An undelivered one is held and replaced under
+        // the same key, so retrying it at each scan never accumulates.
+        if let Some(since) = &self.lio_alert_owed
+            && xapi::send_xapi_alert_keyed(LIO_ALERT_KEY, &crate::lio_hang::alert_text(since)).await
+        {
+            self.lio_alert_owed = None;
+        }
+        if self.lio_scan.is_none()
+            && self
+                .lio_scan_at
+                .is_none_or(|t| t.elapsed() >= LIO_SCAN_EVERY)
+        {
+            self.lio_scan_at = Some(std::time::Instant::now());
+            let before = self.drbd_suspended_now().await;
+            // The kernel log only when a thread could be part of a hang, and
+            // at most once a minute: it is the larger read.
+            let read_log = self.lio_watch.suspects()
+                && self.lio_log_at.is_none_or(|t| t.elapsed() >= LIO_LOG_EVERY);
+            if read_log {
+                self.lio_log_at = Some(std::time::Instant::now());
+            }
+            self.lio_scan = Some((self.spawn_lio_scan(read_log), before));
+        }
+    }
+
+    fn refresh_storage_down(&mut self) {
+        let down = if self.lio_watch.latched().is_some() {
+            Some(crate::lio_hang::StorageDown::HungTarget)
+        } else if self.path_no_usable {
+            Some(crate::lio_hang::StorageDown::NoUsablePath)
+        } else {
+            None
+        };
+        if down != self.storage_down {
+            info!(storage_down = ?down, "this host's reach of the SR, for the release texts");
+        }
+        self.storage_down = down;
+        // The process-wide copy is the real restart step's; test builds keep
+        // it untouched so parallel tests do not see each other's.
+        #[cfg(not(test))]
+        crate::lio_hang::set_storage_down(down);
+    }
+
+    fn on_lio_hung(&mut self, v: &crate::lio_hang::Verdict, at: u64) {
+        let stuck_secs = at.saturating_sub(v.since);
+        let since_unix = crate::heal_state::unix_now().saturating_sub(stuck_secs);
+        let threads: Vec<String> = v.threads.iter().map(|(p, c)| format!("{c}:{p}")).collect();
+        error!(
+            heal_event = "lio_target_hung",
+            threads = %threads.join(","),
+            evidence = v.evidence.word(),
+            stuck_secs,
+            own_login_timeouts = v.login_timeouts,
+            "this host's kernel iSCSI target is hung: its threads wait forever in a connection \
+             close or a login (a known kernel defect after a long freeze); it accepts no login \
+             and the SR may be unreachable here until this host is rebooted"
+        );
+        // A daemon restarted during the same hang finds its predecessor's
+        // record of the same threads: that one alerted already.
+        let alerted = std::fs::read_to_string(&self.lio_marker_path)
+            .ok()
+            .and_then(|t| crate::lio_hang::parse_marker(&t))
+            .is_some_and(|m| m.threads.iter().any(|t| v.threads.contains(t)));
+        if !alerted {
+            self.lio_alert_owed = Some(unix_time_text(since_unix));
+        }
+        if let Err(e) = write_file_durably(
+            &self.lio_marker_path,
+            &crate::lio_hang::marker_text(v, since_unix),
+        ) {
+            warn!(error = %e, "could not record the hung iSCSI target for status");
+        }
+    }
+
+    fn on_lio_cleared(&mut self) {
+        info!(
+            heal_event = "lio_target_hung",
+            step = "cleared",
+            "this host's kernel iSCSI target threads are no longer stuck"
+        );
+        let _ = std::fs::remove_file(&self.lio_marker_path);
+        self.lio_alert_owed = None;
+        xapi::drop_held_alert("twinstor_degraded", LIO_ALERT_KEY);
+    }
+
     /// The whole kernel log, read once and bounded; None when it cannot be
     /// read.
     async fn kernel_log(&self) -> Option<String> {
@@ -37883,10 +38105,18 @@ impl StateMachine {
                         .ok()
                         .map(|s| s.suspended_user || s.suspended_fencing);
                     let copy = held_copy(suspended, self.own_target_cut_at.is_some());
-                    boundary_hold_alert_body(step, detail, &stopped, lineage, self.arbitrated, copy)
+                    boundary_hold_alert_body(
+                        step,
+                        detail,
+                        &stopped,
+                        lineage,
+                        self.arbitrated,
+                        copy,
+                        self.storage_down,
+                    )
                 }
                 crate::loser_boundary::Side::Winner => {
-                    winner_boundary_hold_alert_body(step, detail, &stopped)
+                    winner_boundary_hold_alert_body(step, detail, &stopped, self.storage_down)
                 }
             };
             // Retried until delivered, its detail changing between attempts:
@@ -38078,6 +38308,9 @@ impl StateMachine {
                         .push((guest.clone(), host_label.clone())),
                     StartOutcome::AlreadyRunning => self.boundary_restarted.1.push(guest.clone()),
                     StartOutcome::Failed(reason) if start_tries == MAX_START_ATTEMPTS => {
+                        // Text only: while this host cannot reach the SR, the
+                        // reason says the restart waits for it.
+                        let reason = crate::lio_hang::restart_reason(reason, self.storage_down);
                         warn!(heal_event = "loser_crash_boundary", step = "restart_escalated",
                               vm = %format!("{} ({})", guest.name, guest.uuid), host = %host_label,
                               attempts = start_tries, reason = %reason,
@@ -39341,6 +39574,31 @@ fn boundary_discard_alert_body(
     )
 }
 
+/// The alert of a host kept disabled while the boundary holds datapaths
+/// it could not release. `down`: this host cannot reach the SR, so the
+/// release by hand fails until then and is not offered.
+fn host_enable_leaked_alert(down: Option<crate::lio_hang::StorageDown>) -> String {
+    let by_hand = match down {
+        None => format!(
+            "To release one by hand: list them with `{}` (look for ** LEAKED, or a vbd/<domid>/ \
+             of a domain `xl list` no longer shows) and release each with `{}` ({}); TwinStor \
+             notices it on its next retry. Once that list shows none, `xe host-enable uuid=<this \
+             host>` enables the host at once.",
+            crate::xapi_storage::diagnostics_command(),
+            crate::xapi_storage::destroy_command("vbd/<domid>/<device>"),
+            crate::xapi_storage::RESULT_NOTE
+        ),
+        Some(d) => format!("{}.", d.waits("The release")),
+    };
+    format!(
+        "TwinStor: this host stays disabled because XAPI's storage layer still holds datapaths of \
+         guests destroyed during a split-brain resolution; a VM started or migrated here could \
+         reuse a stale disk attachment. TwinStor retries the release while its restart step runs \
+         (not while this copy's I/O is suspended), and once none is left its host-enable check \
+         enables the host on its own. {by_hand}"
+    )
+}
+
 /// What blocks a crash-boundary hold and what lets it complete, per failed
 /// step: (summary for status, what completes it).
 fn boundary_hold_reason(step: crate::loser_boundary::Step) -> (&'static str, &'static str) {
@@ -39367,7 +39625,8 @@ fn boundary_hold_reason(step: crate::loser_boundary::Step) -> (&'static str, &'s
              '{\"method\":\"DP.diagnostics\",\"params\":[{\"dbg\":\"operator\",\"unit\":null}],\"id\":1}'` \
              and release each one of a domain `xl list` no longer shows with `message-cli call \
              org.xen.xapi.storage --timeout 60 --body \
-             '{\"method\":\"DP.destroy\",\"params\":[{\"dbg\":\"operator\",\"dp\":\"vbd/<domid>/<device>\",\"allow_leak\":false}],\"id\":1}'`; \
+             '{\"method\":\"DP.destroy\",\"params\":[{\"dbg\":\"operator\",\"dp\":\"vbd/<domid>/<device>\",\"allow_leak\":false}],\"id\":1}'` \
+             (read the JSON it prints: an `error` field means it failed, even with exit status 0); \
              only if that fails, close the tapdisk with `tap-ctl destroy -p <pid> -m <minor>` (see \
              `tap-ctl list`) and release the datapath again. It then completes by itself.",
         ),
@@ -39390,6 +39649,7 @@ fn boundary_hold_alert_body(
     lineage: bool,
     arbitrated: bool,
     copy: HeldCopy,
+    down: Option<crate::lio_hang::StorageDown>,
 ) -> String {
     if step == crate::loser_boundary::Step::Dom0Job {
         let tail = if arbitrated {
@@ -39409,6 +39669,16 @@ fn boundary_hold_alert_body(
         );
     }
     let (blocked, completes) = boundary_hold_reason(step);
+    // The release by hand fails while this host cannot reach the SR: the
+    // hold then says it waits for it.
+    let waits;
+    let completes = match down {
+        Some(d) if step == crate::loser_boundary::Step::Tapdisks => {
+            waits = format!("It retries every minute. {}.", d.waits("The release"));
+            waits.as_str()
+        }
+        _ => completes,
+    };
     let already = if stopped.is_empty() {
         String::from("No VM was stopped.")
     } else if lineage {
@@ -39488,6 +39758,7 @@ fn winner_boundary_hold_alert_body(
     step: crate::loser_boundary::Step,
     detail: &str,
     stopped: &[crate::loser_boundary::GuestRef],
+    down: Option<crate::lio_hang::StorageDown>,
 ) -> String {
     if step == crate::loser_boundary::Step::Dom0Job {
         return format!(
@@ -39512,7 +39783,16 @@ fn winner_boundary_hold_alert_body(
     // (the guests ran through the peer's portal), so their close belongs on
     // the peer's copy, the one replaced.
     let winner_tapdisks;
-    let (completes, by_hand) = if step == crate::loser_boundary::Step::Tapdisks {
+    let (completes, by_hand) = if step == crate::loser_boundary::Step::Tapdisks
+        && let Some(d) = down
+    {
+        winner_tapdisks = format!("It retries every minute. {}.", d.waits("The release"));
+        (
+            winner_tapdisks.as_str(),
+            "nothing by hand until this host reaches the SR again (see the iscsi line of \
+             `twinstor status`); it then completes on the next attempt",
+        )
+    } else if step == crate::loser_boundary::Step::Tapdisks {
         winner_tapdisks = format!(
             "It retries every minute. On this node a leftover handle is closed automatically when \
              this node's own target is not exported or its own portal is not the active storage \
@@ -39524,9 +39804,10 @@ fn winner_boundary_hold_alert_body(
              To release: list XAPI's storage datapaths on this host with `{}` and release each one \
              of a domain `xl list` no longer shows with `{}`; only if that fails, close the tapdisk \
              with `tap-ctl destroy -p <pid> -m <minor>` (see `tap-ctl list`) and release the \
-             datapath again.",
+             datapath again ({}).",
             crate::xapi_storage::diagnostics_command(),
-            crate::xapi_storage::destroy_command("vbd/<domid>/<device>")
+            crate::xapi_storage::destroy_command("vbd/<domid>/<device>"),
+            crate::xapi_storage::RESULT_NOTE
         );
         (
             winner_tapdisks.as_str(),
@@ -57966,7 +58247,7 @@ poll_interval_ms = 10
         assert_eq!(held_copy(Some(false), false), HeldCopy::Serving);
         assert_eq!(held_copy(None, true), HeldCopy::Unknown);
         let body = |arbitrated, copy| {
-            boundary_hold_alert_body(Step::Tapdisks, "x", &[], false, arbitrated, copy)
+            boundary_hold_alert_body(Step::Tapdisks, "x", &[], false, arbitrated, copy, None)
         };
         for arbitrated in [false, true] {
             let f = body(arbitrated, HeldCopy::Frozen);
@@ -59788,6 +60069,7 @@ poll_interval_ms = 10
             false,
             false,
             HeldCopy::Frozen,
+            None,
         );
         assert!(h.contains("0b1c2d3e-0000-0000-0000-000000000005"), "{h}");
         assert!(
@@ -59812,6 +60094,7 @@ poll_interval_ms = 10
             false,
             true,
             HeldCopy::Frozen,
+            None,
         );
         assert!(
             a.contains("peer's portal") && a.contains("stop it to let"),
@@ -59831,12 +60114,73 @@ poll_interval_ms = 10
         let (blocked, completes) = boundary_hold_reason(Step::Dom0Job);
         assert!(blocked.contains("control domain"), "{blocked}");
         assert!(!completes.contains("by itself"), "{completes}");
-        let w = winner_boundary_hold_alert_body(Step::Dom0Job, detail, &stopped);
+        let w = winner_boundary_hold_alert_body(Step::Dom0Job, detail, &stopped, None);
         assert!(
             w.contains("control domain") && w.contains("Never run"),
             "{w}"
         );
         assert!(!w.contains("force-shutdown"), "{w}");
+    }
+
+    #[test]
+    fn no_release_runbook_is_offered_while_this_host_cannot_reach_the_sr() {
+        use crate::lio_hang::StorageDown;
+        use crate::loser_boundary::Step;
+        let note = crate::xapi_storage::RESULT_NOTE;
+        // As before, with the JSON clause.
+        let a = host_enable_leaked_alert(None);
+        assert!(a.contains("DP.destroy") && a.contains(note), "{a}");
+        let (_, tap) = boundary_hold_reason(Step::Tapdisks);
+        assert!(
+            tap.contains("DP.destroy") && tap.contains("an `error` field"),
+            "{tap}"
+        );
+        let l = boundary_hold_alert_body(
+            Step::Tapdisks,
+            "x",
+            &[],
+            false,
+            false,
+            HeldCopy::Frozen,
+            None,
+        );
+        assert!(l.contains("DP.destroy"), "{l}");
+        let w = winner_boundary_hold_alert_body(Step::Tapdisks, "x", &[], None);
+        assert!(w.contains("DP.destroy") && w.contains(note), "{w}");
+        for d in [StorageDown::HungTarget, StorageDown::NoUsablePath] {
+            let a = host_enable_leaked_alert(Some(d));
+            let l = boundary_hold_alert_body(
+                Step::Tapdisks,
+                "x",
+                &[],
+                false,
+                false,
+                HeldCopy::Frozen,
+                Some(d),
+            );
+            let w = winner_boundary_hold_alert_body(Step::Tapdisks, "x", &[], Some(d));
+            for t in [&a, &l, &w] {
+                assert!(
+                    !t.contains("DP.destroy") && !t.contains("message-cli"),
+                    "{t}"
+                );
+                assert!(
+                    t.contains("waits for the storage to be reachable on this host"),
+                    "{t}"
+                );
+            }
+        }
+        // Other steps keep their own advice whatever the storage.
+        let other = boundary_hold_alert_body(
+            Step::ConfirmStopped,
+            "x",
+            &[],
+            false,
+            false,
+            HeldCopy::Frozen,
+            Some(StorageDown::HungTarget),
+        );
+        assert!(other.contains("once those VMs are stopped"), "{other}");
     }
 
     #[test]
@@ -59857,6 +60201,7 @@ poll_interval_ms = 10
             true,
             false,
             HeldCopy::Serving,
+            None,
         );
         assert!(
             h.contains("nothing was discarded")
@@ -59873,6 +60218,7 @@ poll_interval_ms = 10
             false,
             false,
             HeldCopy::Frozen,
+            None,
         );
         assert!(
             u.contains("kept stopped because the divergence could not be read")
@@ -59887,6 +60233,7 @@ poll_interval_ms = 10
             true,
             false,
             HeldCopy::Unknown,
+            None,
         );
         assert!(
             r.contains("/var/lib/twinstor is writable")
@@ -59894,8 +60241,12 @@ poll_interval_ms = 10
             "{r}"
         );
         // The bring-up winner keeps its copy: never sent to discard it.
-        let w =
-            winner_boundary_hold_alert_body(Step::ConfirmStopped, "still running: web", &stopped);
+        let w = winner_boundary_hold_alert_body(
+            Step::ConfirmStopped,
+            "still running: web",
+            &stopped,
+            None,
+        );
         assert!(
             w.contains("won the resolution")
                 && w.contains("Do not run `twinstor discard-and-resync`")
@@ -59906,8 +60257,12 @@ poll_interval_ms = 10
             "{w}"
         );
         // Its disk-handle step closes onto the peer's copy: never told the own-path rule.
-        let wt =
-            winner_boundary_hold_alert_body(Step::Tapdisks, "still open after destroy", &stopped);
+        let wt = winner_boundary_hold_alert_body(
+            Step::Tapdisks,
+            "still open after destroy",
+            &stopped,
+            None,
+        );
         assert!(
             wt.contains("own target is not exported or its own portal is not the active")
                 && wt.contains("DP.destroy")

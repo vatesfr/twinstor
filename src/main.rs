@@ -12,6 +12,7 @@ mod failback_state;
 mod heal_state;
 mod iscsi;
 mod layout;
+mod lio_hang;
 mod loser_boundary;
 mod mgmt_reach;
 mod multipath;

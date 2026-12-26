@@ -1253,7 +1253,46 @@ pub async fn discover_and_login(portal: &str, chap: Option<(&str, &str)>) {
         ],
     )
     .await;
-    let _ = run_cmd("iscsiadm", &["-m", "node", "-p", portal, "--login"]).await;
+    let login = run_cmd("iscsiadm", &["-m", "node", "-p", portal, "--login"]).await;
+    note_login(portal, &login);
+}
+
+/// The last login outcomes per portal, for the hung-target detector: a login
+/// to this host's own portal that times out twice in a row corroborates a
+/// hung target, and one that succeeds rules it out.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LoginTrack {
+    pub timeouts_in_a_row: u32,
+    pub last_ok: Option<std::time::Instant>,
+}
+
+static LOGINS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, LoginTrack>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn note_login(portal: &str, outcome: &Result<()>) {
+    let Ok(mut m) = LOGINS.lock() else {
+        return;
+    };
+    let t = m.entry(portal.to_string()).or_default();
+    match outcome {
+        Ok(()) => {
+            t.timeouts_in_a_row = 0;
+            t.last_ok = Some(std::time::Instant::now());
+        }
+        Err(e) if crate::cmd::is_timeout(e) => t.timeouts_in_a_row += 1,
+        // Refused, already logged in, no record: none says the target hangs.
+        Err(_) => t.timeouts_in_a_row = 0,
+    }
+}
+
+/// The login outcomes recorded for `portal` (`<ip>:<port>`) in this process.
+pub fn login_track(portal: &str) -> LoginTrack {
+    LOGINS
+        .lock()
+        .ok()
+        .and_then(|m| m.get(portal).copied())
+        .unwrap_or_default()
 }
 
 /// Log out of all iSCSI initiator sessions on this host, cutting this node's

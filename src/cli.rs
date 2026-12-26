@@ -1147,14 +1147,21 @@ async fn run_discard_and_resync(
                 );
             }
             if !sweep.leaked.is_empty() {
+                let by_hand = match crate::lio_hang::storage_down_now(&config).await {
+                    None => format!(
+                        "`{}` lists them (look for ** LEAKED, or a vbd/<domid>/ of a domain `xl \
+                         list` no longer shows); release one by hand with `{}` ({}).",
+                        crate::xapi_storage::diagnostics_command(),
+                        crate::xapi_storage::destroy_command("vbd/<domid>/<device>"),
+                        crate::xapi_storage::RESULT_NOTE
+                    ),
+                    Some(d) => format!("{}.", d.waits("The release")),
+                };
                 println!(
                     "WARNING: XAPI's storage layer did not release the datapaths of VDI(s) {}; the \
                      daemon retries, and does not start a VM using them on this host until it \
-                     succeeds. `{}` lists them (look for ** LEAKED, or a vbd/<domid>/ of a domain \
-                     `xl list` no longer shows); release one by hand with `{}`.",
+                     succeeds. {by_hand}",
                     sweep.leaked.join(", "),
-                    crate::xapi_storage::diagnostics_command(),
-                    crate::xapi_storage::destroy_command("vbd/<domid>/<device>")
                 );
                 if let Err(e) = store.note_leaked(&sweep.leaked) {
                     println!("WARNING: could not record them ({e})");
@@ -1167,7 +1174,8 @@ async fn run_discard_and_resync(
             if was_suspended && let Err(se) = drbd.suspend_io().await {
                 println!("WARNING: could not suspend this copy's I/O again ({se})");
             }
-            let fix = sweep_refusal_fix(e.to_string().contains("storage path"), &armed);
+            let down = crate::lio_hang::storage_down_now(&config).await;
+            let fix = sweep_refusal_fix(e.to_string().contains("storage path"), &armed, down);
             return Err(crate::render::CliError::new(
                 format!(
                     "could not release the disk handles left open on the SR ({e}); not discarding"
@@ -1308,7 +1316,16 @@ fn discard_armed_note(marker: &str) -> String {
 
 /// The next step after the armed disk-handle sweep refused. `storage_path`:
 /// it refused because this host's own path to its copy is not the active one.
-fn sweep_refusal_fix(storage_path: bool, armed: &str) -> String {
+fn sweep_refusal_fix(
+    storage_path: bool,
+    armed: &str,
+    down: Option<crate::lio_hang::StorageDown>,
+) -> String {
+    // A release by hand needs the SR: while this host cannot reach it, say
+    // the release waits for it instead.
+    if let Some(d) = down {
+        return format!("{}; {armed}", d.waits("the release"));
+    }
     if storage_path {
         format!(
             "a close goes through this host's multipath map, and its own path to this copy is not \
@@ -1316,19 +1333,21 @@ fn sweep_refusal_fix(storage_path: bool, armed: &str) -> String {
              is kept. Wait for multipathd to reinstate this host's own path (`multipath -ll`: the \
              path through this host's own portal shows active ready; if its session is gone, log it \
              in with `iscsiadm -m node -p <this host's storage IP>:<port> --login`). Release a \
-             handle as it is (`{}`) only if it was opened on the peer's history and every VM using \
-             that disk is halted on every host of the pool (`xe vm-list power-state=running` shows \
-             none of them): a VM started again on the peer would have its disk metadata \
+             handle as it is (`{}`; {}) only if it was opened on the peer's history and every VM \
+             using that disk is halted on every host of the pool (`xe vm-list power-state=running` \
+             shows none of them): a VM started again on the peer would have its disk metadata \
              overwritten; {armed}",
-            crate::xapi_storage::destroy_command("vbd/<domid>/<device>")
+            crate::xapi_storage::destroy_command("vbd/<domid>/<device>"),
+            crate::xapi_storage::RESULT_NOTE
         )
     } else {
         format!(
             "a dom0 job (export, backup, copy) holding a VDI: stop it. Otherwise find the datapath \
-             of each with the storage layer's DP.diagnostics and release it with `{}`; only if \
-             that fails, `tap-ctl destroy -p <pid> -m <minor>` (see `tap-ctl list`) followed by the \
-             same release; {armed}",
-            crate::xapi_storage::destroy_command("vbd/<domid>/<device>")
+             of each with the storage layer's DP.diagnostics and release it with `{}` ({}); only \
+             if that fails, `tap-ctl destroy -p <pid> -m <minor>` (see `tap-ctl list`) followed by \
+             the same release; {armed}",
+            crate::xapi_storage::destroy_command("vbd/<domid>/<device>"),
+            crate::xapi_storage::RESULT_NOTE
         )
     }
 }
@@ -2002,6 +2021,18 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
         None => (None, None),
     };
     let verify_text = verify.as_ref().map(|v| v.words(&local_host, &peer_host));
+    // The daemon's record of a hung kernel target, while one of its threads
+    // is still stuck: configfs keeps saying "active" meanwhile.
+    let lio_hung = crate::lio_hang::live_marker();
+    // Why this host cannot reach the SR now, for the owed-restart lines:
+    // their recorded release runbook fails meanwhile.
+    let storage_down = if lio_hung.is_some() {
+        Some(crate::lio_hang::StorageDown::HungTarget)
+    } else if path_degraded.as_deref() == Some(crate::multipath::NO_USABLE_PATH) {
+        Some(crate::lio_hang::StorageDown::NoUsablePath)
+    } else {
+        None
+    };
 
     if json {
         let drbd_obj = match &drbd_status {
@@ -2096,7 +2127,7 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
             None => "null".to_string(),
         };
         println!(
-            r#"{{"version":"{}","peer_version":{},"reboot_guard":"{}","resource":"{}","topology":"{}","host":{},"daemon":{},"readiness":{},"drbd":{},"sync":{},"verify":{},"replication_path":{},"failback":{},"iscsi":{},"capacity_pct":{},"multipath":{},"path_health":{},"auto_heal":{},"config_version":{},"backing_disks":[{}]}}"#,
+            r#"{{"version":"{}","peer_version":{},"reboot_guard":"{}","resource":"{}","topology":"{}","host":{},"daemon":{},"readiness":{},"drbd":{},"sync":{},"verify":{},"replication_path":{},"failback":{},"iscsi":{},"iscsi_hung":{},"capacity_pct":{},"multipath":{},"path_health":{},"auto_heal":{},"config_version":{},"backing_disks":[{}]}}"#,
             env!("CARGO_PKG_VERSION"),
             peer_version_obj,
             reboot_guard.tag(),
@@ -2115,6 +2146,7 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
             repl_path_obj,
             failback_obj,
             iscsi_json(iscsi_active),
+            lio_hung.is_some(),
             capacity
                 .map(|p| p.to_string())
                 .unwrap_or_else(|| "null".to_string()),
@@ -2267,7 +2299,9 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
         _ => Sev::Warn,
     };
     // The local target stays closed until this host's copy is complete.
-    let iscsi_sev = if receiving {
+    let iscsi_sev = if lio_hung.is_some() {
+        Sev::Bad
+    } else if receiving {
         iscsi_sev(iscsi_active).min(Sev::Warn)
     } else {
         iscsi_sev(iscsi_active)
@@ -2347,7 +2381,8 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
     let owed_escalated = owed_failing
         .iter()
         .any(|f| f.attempts >= crate::loser_boundary::MAX_START_ATTEMPTS);
-    let degraded = ha_view_degrades.is_some()
+    let degraded = lio_hung.is_some()
+        || ha_view_degrades.is_some()
         || record_reason.is_some()
         || owed_escalated
         || drbd_sev > Sev::Good
@@ -2450,7 +2485,11 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
                 );
             })
         };
-        let reason = if receiving {
+        // A hung target comes first: nothing below gets better before this
+        // host is rebooted, and the path texts it causes do not say why.
+        let reason = if lio_hung.is_some() {
+            crate::lio_hang::HUNG_TEXT.to_string()
+        } else if receiving {
             with_receiving(receiving_reason(sync.as_ref()), other_reason(true))
         } else if let Some((pct, _)) = &sync {
             format!("resyncing (peer catching up, {pct:.1}%)")
@@ -2596,7 +2635,12 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
         for (disk, state) in &cache {
             println!("write_cache\t{disk}={}", state.word());
         }
-        println!("iscsi\t{}", iscsi_word(iscsi_active));
+        if lio_hung.is_some() {
+            println!("iscsi\thung");
+            println!("iscsi_reason\t{}", crate::lio_hang::HUNG_TEXT);
+        } else {
+            println!("iscsi\t{}", iscsi_word(iscsi_active));
+        }
         println!(
             "capacity\t{}",
             capacity
@@ -2977,7 +3021,7 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
             st.marker(sev),
             st.paint(sev, &format!("{} not started yet", f.label()))
         );
-        for l in crate::client_probe::wrapped(&f.detail(), 76).lines() {
+        for l in crate::client_probe::wrapped(&f.detail(storage_down), 76).lines() {
             println!("{g}             {l}");
         }
     }
@@ -3024,11 +3068,23 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
     }
 
     println!();
-    println!(
-        "{}iscsi:       {}",
-        st.marker(iscsi_sev),
-        st.paint(iscsi_sev, iscsi_word(iscsi_active))
-    );
+    match &lio_hung {
+        Some(m) => {
+            println!(
+                "{}iscsi:       {}",
+                st.marker(iscsi_sev),
+                st.paint(iscsi_sev, "hung")
+            );
+            for l in crate::lio_hang::status_lines(m).lines() {
+                println!("{g}             {l}");
+            }
+        }
+        None => println!(
+            "{}iscsi:       {}",
+            st.marker(iscsi_sev),
+            st.paint(iscsi_sev, iscsi_word(iscsi_active))
+        ),
+    }
     println!(
         "{}capacity:    {}",
         st.marker(cap_sev),
@@ -4982,16 +5038,36 @@ mod tests {
         assert!(!armed.contains("to cancel"), "{armed}");
         // Every post-arm next step carries it, and none says to delete the
         // request.
+        let hung = Some(crate::lio_hang::StorageDown::HungTarget);
         for fix in [
-            super::sweep_refusal_fix(true, &armed),
-            super::sweep_refusal_fix(false, &armed),
+            super::sweep_refusal_fix(true, &armed, None),
+            super::sweep_refusal_fix(false, &armed, None),
+            super::sweep_refusal_fix(true, &armed, hung),
         ] {
             assert!(fix.ends_with(&armed), "{fix}");
             assert!(!fix.contains(&format!("delete {m}")), "{fix}");
             assert!(!fix.contains("without the discard request"), "{fix}");
         }
-        assert!(super::sweep_refusal_fix(true, &armed).contains("reinstate this host's own path"));
-        assert!(super::sweep_refusal_fix(false, &armed).contains("dom0 job"));
+        assert!(
+            super::sweep_refusal_fix(true, &armed, None).contains("reinstate this host's own path")
+        );
+        assert!(super::sweep_refusal_fix(false, &armed, None).contains("dom0 job"));
+        // Every release runbook says to read the JSON result.
+        for fix in [
+            super::sweep_refusal_fix(true, &armed, None),
+            super::sweep_refusal_fix(false, &armed, None),
+        ] {
+            assert!(
+                fix.contains("DP.destroy") && fix.contains("an `error` field"),
+                "{fix}"
+            );
+        }
+        // No runbook while this host cannot reach the SR.
+        let h = super::sweep_refusal_fix(false, &armed, hung);
+        assert!(
+            h.contains("waits for the storage") && !h.contains("DP.destroy"),
+            "{h}"
+        );
     }
 
     #[test]

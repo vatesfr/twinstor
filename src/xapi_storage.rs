@@ -363,6 +363,12 @@ pub fn diagnostics_vdis(text: &str, sr: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
+/// Said with every `message-cli` command given to an operator: it exits 0
+/// even when the storage layer refused the call (the lab saw DP.destroy
+/// fail with SR_BACKEND_FAILURE_46 that way), so only the JSON tells.
+pub const RESULT_NOTE: &str =
+    "read the JSON it prints: an `error` field means it failed, even with exit status 0";
+
 /// The exact command an operator runs to release one datapath by hand.
 pub fn destroy_command(dp: &str) -> String {
     format!(
