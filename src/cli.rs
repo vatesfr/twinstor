@@ -249,6 +249,14 @@ enum Command {
         /// freeze-on-disconnect semantics.
         #[arg(long = "allow-no-tiebreaker", default_value_t = false)]
         allow_no_tiebreaker: bool,
+        /// Go on although nothing on the client network answers ping from
+        /// this host: neither the default gateway nor any client probe.
+        /// WARNING: TwinStor then cannot tell whether a host still reaches
+        /// its clients, and the pool starts in a fault state (status and
+        /// doctor keep saying so). Allow ICMP echo on the gateway or name a
+        /// --client-probe instead.
+        #[arg(long = "allow-silent-client-network", default_value_t = false)]
+        allow_silent_client_network: bool,
         /// Confirm erasing the backing device without a prompt (needed when
         /// there is no terminal to ask on).
         #[arg(long, default_value_t = false)]
@@ -424,6 +432,7 @@ impl Cli {
                 direct_ip,
                 allow_separate_replication_network,
                 allow_no_tiebreaker,
+                allow_silent_client_network,
                 yes,
                 force_device,
             } => {
@@ -440,6 +449,7 @@ impl Cli {
                         direct_ip,
                         allow_separate_replication_network,
                         allow_no_tiebreaker,
+                        allow_silent_client_network,
                         from_wizard: false,
                         yes,
                         force_device,
@@ -455,6 +465,7 @@ impl Cli {
                             || direct_ip.is_some()
                             || allow_separate_replication_network
                             || allow_no_tiebreaker
+                            || allow_silent_client_network
                             || yes
                             || force_device;
                         if other_args_given {

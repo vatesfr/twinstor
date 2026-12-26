@@ -765,7 +765,9 @@ pub fn wizard_question(gateway: &str, arbitrated: bool) -> String {
              (client probes). They are also tried first as tiebreaker. {} {PROBE_REQUIREMENT}",
             probe_advice(arbitrated)
         ),
-        "Or leave it empty and allow ICMP echo from both hosts on the gateway.".to_string(),
+        "Or allow ICMP echo from both hosts on the gateway and leave this empty: setup \
+         checks again, and does not go on while nothing answers."
+            .to_string(),
     ]
     .map(|paragraph| wrapped(&paragraph, 78))
     .join("\n")

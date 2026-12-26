@@ -1623,19 +1623,106 @@ fn drop_objected_targets(
     notes
 }
 
-/// Whether to warn, once, before accepting a gateway that does not answer
-/// ping as the only tiebreaker: no client probe, no ping target. The
-/// operator gets one more chance to name an address; a second empty answer
-/// is accepted.
-fn silent_gateway_alone(silent: bool, have_probe: bool, no_targets: bool, warned: bool) -> bool {
-    silent && !have_probe && no_targets && !warned
+/// The word the wizard takes to go on although nothing on the client
+/// network answers (the flag path's `--allow-silent-client-network`).
+const SILENT_CLIENT_NETWORK_WORD: &str = "silent-client-network";
+
+/// What the wizard says when nothing on the client network answers from
+/// this host, and what it takes to go on. On the second host the client
+/// probes are the first host's list and cannot be changed here.
+fn silent_client_network_insistence(
+    gateway: Option<&str>,
+    probes: &str,
+    second_host: bool,
+) -> String {
+    let refusal = crate::setup::silent_client_network_refusal(gateway, probes);
+    let what = refusal
+        .split(". To go on anyway")
+        .next()
+        .unwrap_or(&refusal);
+    let how = if second_host {
+        format!(
+            "The client probes are the first host's list. Make the gateway or a probe answer \
+             from this host and press Enter to check again, or type '{SILENT_CLIENT_NETWORK_WORD}' \
+             to go on without."
+        )
+    } else {
+        format!(
+            "Enter always-on addresses on the gateway's network (client probes), or allow ICMP \
+             echo on the gateway and press Enter to check again, or type \
+             '{SILENT_CLIENT_NETWORK_WORD}' to go on without."
+        )
+    };
+    format!(
+        "{}\n{}",
+        crate::client_probe::wrapped(&format!("WARNING: {what}."), 78),
+        crate::client_probe::wrapped(&how, 78)
+    )
 }
 
-const SILENT_GATEWAY_ALONE_WARNING: &str = "\
-  WARNING: the gateway does not answer ping and nothing else is named. With it
-  as the only tiebreaker, both hosts freeze their storage on any replication
-  loss, and neither serves until they see each other again.
-  Enter an always-on address now, or press Enter again to continue without.";
+/// Hold the wizard until something on the client network answers from this
+/// host: the default gateway, the client probes in force (`effective`), or
+/// probes entered here (first host only, checked as any list is). An empty
+/// answer pings again; only the typed word goes on without, and returns
+/// `true` as the override. Returns the probe list to set (`chosen`, or the
+/// one entered here).
+async fn insist_on_answering_target(
+    gateway: Option<&str>,
+    not_probes: &[IpAddr],
+    chosen: Vec<Ipv4Addr>,
+    effective: &[Ipv4Addr],
+    second_host: bool,
+) -> Result<(Vec<Ipv4Addr>, bool)> {
+    if crate::setup::client_network_answers(gateway, effective).await {
+        return Ok((chosen, false));
+    }
+    println!(
+        "\n{}",
+        silent_client_network_insistence(
+            gateway,
+            &crate::client_probe::shown(effective),
+            second_host
+        )
+    );
+    loop {
+        let answer = ask(
+            if second_host {
+                "Enter to check again, or the word to go on without"
+            } else {
+                "Client probes, Enter to check again, or the word to go on without"
+            },
+            Some(""),
+        )?;
+        let answer = answer.trim();
+        if answer == SILENT_CLIENT_NETWORK_WORD {
+            println!(
+                "  Going on without an answering address: the pool starts in a fault state, \
+                 and status and doctor keep saying so."
+            );
+            return Ok((chosen, true));
+        }
+        if answer.is_empty() {
+            if crate::setup::client_network_answers(gateway, effective).await {
+                println!("  It answers now.");
+                return Ok((chosen, false));
+            }
+            println!("  Nothing answers yet.");
+            continue;
+        }
+        if second_host {
+            println!("  The client probes are the first host's list; they cannot change here.");
+            continue;
+        }
+        match crate::client_probe::parse_answer(answer) {
+            Err(bad) => println!("  not an IPv4 address: {bad}"),
+            Ok(list) if list.is_empty() => {}
+            Ok(list) => match crate::client_probe::validate(&list, not_probes).await {
+                Ok(()) => return Ok((list, false)),
+                Err(why) => println!("  {}; {}", why.text(), why.hint()),
+            },
+        }
+    }
+}
 
 /// This host's configured IPv4 addresses, parsed from `ip -4 -o addr show`.
 async fn host_ipv4_addrs() -> Vec<Ipv4Addr> {
@@ -3425,6 +3512,24 @@ pub async fn run() -> Result<Option<SetupParams>> {
         }
         (None, None) => Vec::new(),
     };
+    // An answering address on the client network is required: without one
+    // the wizard does not go on until one answers or the operator types the
+    // override.
+    let effective_probes = if inherited.is_some() || !client_probes.is_empty() {
+        client_probes.clone()
+    } else {
+        existing_probes.clone()
+    };
+    let mut not_probes = vec![peer_ip];
+    not_probes.extend(direct_ip);
+    let (client_probes, allow_silent_client_network) = insist_on_answering_target(
+        crate::setup::detect_default_gateway().await.as_deref(),
+        &not_probes,
+        client_probes,
+        &effective_probes,
+        inherited.is_some(),
+    )
+    .await?;
     let have_probe = !client_probes.is_empty() || !existing_probes.is_empty();
     let mut allow_no_tiebreaker = false;
     let ping_targets: Vec<IpAddr> = if let Some(inh) = &inherited {
@@ -3462,7 +3567,6 @@ pub async fn run() -> Result<Option<SetupParams>> {
         if silent_gateway.is_some() {
             println!("{}", silent_gateway_tiebreaker_note(have_probe));
         }
-        let mut warned_silent_gateway = false;
         // Addresses that prove nothing about this host's reach: the other
         // host's (it may be the one cut off), the direct link's, and this
         // host's own.
@@ -3516,16 +3620,6 @@ pub async fn run() -> Result<Option<SetupParams>> {
                     continue;
                 }
             }
-            if silent_gateway_alone(
-                silent_gateway.is_some(),
-                have_probe,
-                targets.is_empty(),
-                warned_silent_gateway,
-            ) {
-                println!("{SILENT_GATEWAY_ALONE_WARNING}");
-                warned_silent_gateway = true;
-                continue;
-            }
             if gateway.is_some() || !targets.is_empty() {
                 break;
             }
@@ -3572,6 +3666,12 @@ pub async fn run() -> Result<Option<SetupParams>> {
             })
         );
     }
+    if allow_silent_client_network {
+        println!(
+            "  client:  nothing answers ping on the client network (going on without, {})",
+            crate::setup::SILENT_CLIENT_NETWORK_FLAG
+        );
+    }
     let params = SetupParams {
         peer_ip,
         backing_device: Some(backing_device),
@@ -3584,6 +3684,7 @@ pub async fn run() -> Result<Option<SetupParams>> {
         direct_ip,
         allow_separate_replication_network: separate_network,
         allow_no_tiebreaker,
+        allow_silent_client_network,
         from_wizard: true,
         yes: true,
         force_device: false,
@@ -3720,20 +3821,33 @@ mod tests {
     }
 
     #[test]
-    fn a_silent_gateway_left_as_the_only_tiebreaker_is_warned_about_once() {
-        // Silent gateway, no client probe, no ping target: warn and ask
-        // again; the second empty answer is accepted.
-        assert!(silent_gateway_alone(true, false, true, false));
-        assert!(!silent_gateway_alone(true, false, true, true));
-        // Something else is named, or the gateway answers: nothing to say.
-        assert!(!silent_gateway_alone(true, true, true, false));
-        assert!(!silent_gateway_alone(true, false, false, false));
-        assert!(!silent_gateway_alone(false, false, true, false));
-        assert!(SILENT_GATEWAY_ALONE_WARNING.contains("both hosts freeze their storage"));
+    fn a_silent_client_network_needs_the_typed_word() {
+        let first_wrapped = silent_client_network_insistence(Some("192.0.2.1"), "", false);
+        let first = first_wrapped.replace('\n', " ");
+        assert!(first.starts_with("WARNING: nothing on the client network answers"));
+        assert!(first.contains("the default gateway (192.0.2.1) does not answer ping"));
+        assert!(first.contains("'silent-client-network'"));
+        assert!(first.contains("client probes"));
+        assert!(!first.contains("To go on anyway"));
+        assert!(!first.contains("Enter again to continue"));
+        let second_wrapped =
+            silent_client_network_insistence(Some("192.0.2.1"), "192.0.2.10", true);
+        let second = second_wrapped.replace('\n', " ");
+        assert!(second.contains("nor the client probe (192.0.2.10) answers ping"));
+        assert!(second.contains("the first host's list"));
+        assert!(
+            first_wrapped
+                .lines()
+                .chain(second_wrapped.lines())
+                .all(|l| l.len() <= 80)
+        );
+    }
+
+    #[test]
+    fn the_tiebreaker_question_says_what_a_silent_gateway_decides() {
         assert!(silent_gateway_tiebreaker_note(true).contains("tried\nfirst"));
         assert!(silent_gateway_tiebreaker_note(false).contains("decides nothing"));
         for text in [
-            SILENT_GATEWAY_ALONE_WARNING,
             silent_gateway_tiebreaker_note(true),
             silent_gateway_tiebreaker_note(false),
         ] {

@@ -110,6 +110,11 @@ pub struct SetupParams {
     /// death, freezes this node's storage until the peer returns. Only for
     /// sites that knowingly accept freeze-on-disconnect semantics.
     pub allow_no_tiebreaker: bool,
+    /// Go on although nothing on the client network answers ping from this
+    /// host: neither the default gateway nor any client probe. Every check
+    /// that tells whether a host still reaches its clients then reads "no",
+    /// so the pool starts in a fault state; status and doctor keep saying so.
+    pub allow_silent_client_network: bool,
     /// Set by the interactive wizard, which already showed the
     /// arbitrated-mode note and asked for the confirmation; the flag path
     /// shows and asks them itself.
@@ -179,6 +184,9 @@ pub(crate) fn equivalent_command(p: &SetupParams) -> String {
     if p.allow_no_tiebreaker {
         cmd.push_str(" --allow-no-tiebreaker");
     }
+    if p.allow_silent_client_network {
+        cmd.push_str(&format!(" {SILENT_CLIENT_NETWORK_FLAG}"));
+    }
     cmd.push_str(" --yes");
     cmd
 }
@@ -189,6 +197,7 @@ pub(crate) struct PeerCommandFlags {
     pub full_sync: bool,
     pub separate_network: bool,
     pub no_tiebreaker: bool,
+    pub silent_client_network: bool,
 }
 
 /// The command printed for the operator to run on the other host. It carries
@@ -222,7 +231,75 @@ pub(crate) fn peer_setup_command(
     if flags.no_tiebreaker {
         cmd.push_str(" --allow-no-tiebreaker");
     }
+    if flags.silent_client_network {
+        cmd.push_str(&format!(" {SILENT_CLIENT_NETWORK_FLAG}"));
+    }
     cmd
+}
+
+/// The setup flag that goes on although nothing on the client network
+/// answers ping from this host.
+pub(crate) const SILENT_CLIENT_NETWORK_FLAG: &str = "--allow-silent-client-network";
+
+/// What setup does about the client network as this host sees it: whether
+/// the default gateway or a client probe answers ping (`answers`), whether
+/// the operator chose to go on without (`allowed`), and whether this run
+/// rebuilds a pool already in service (`live`), which follows the pool with
+/// the warning instead of refusing what it cannot change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClientNetGate {
+    Proceed,
+    Warn,
+    Refuse,
+}
+
+pub(crate) fn client_net_gate(answers: bool, allowed: bool, live: bool) -> ClientNetGate {
+    if answers {
+        ClientNetGate::Proceed
+    } else if allowed || live {
+        ClientNetGate::Warn
+    } else {
+        ClientNetGate::Refuse
+    }
+}
+
+/// Whether anything on the client network answers ping from this host: the
+/// default gateway, or one of the client probes.
+pub(crate) async fn client_network_answers(
+    gateway: Option<&str>,
+    probes: &[std::net::Ipv4Addr],
+) -> bool {
+    if let Some(gw) = gateway
+        && answers_ping(gw).await
+    {
+        return true;
+    }
+    for p in probes {
+        if crate::state_machine::client_probe_answers(*p).await {
+            return true;
+        }
+    }
+    false
+}
+
+/// Why setup stops when nothing on the client network answers, and the two
+/// ways on.
+pub(crate) fn silent_client_network_refusal(gateway: Option<&str>, probes: &str) -> String {
+    let what = match (gateway, probes.is_empty()) {
+        (Some(gw), true) => format!("the default gateway ({gw}) does not answer ping"),
+        (Some(gw), false) => format!(
+            "neither the default gateway ({gw}) nor the client probe ({probes}) answers ping"
+        ),
+        (None, true) => "there is no default gateway and no client probe".to_string(),
+        (None, false) => format!("the client probe ({probes}) does not answer ping"),
+    };
+    format!(
+        "nothing on the client network answers from this host: {what}. TwinStor needs one \
+         answering address to tell whether a host still reaches its clients; without one the \
+         pool starts in a fault state. Allow ICMP echo from both hosts on the gateway, or name \
+         an always-on address on the gateway's network with --client-probe. To go on anyway, \
+         add {SILENT_CLIENT_NETWORK_FLAG}."
+    )
 }
 
 /// Who decided on fate-shared mode before this run, if anyone: the first
@@ -388,6 +465,24 @@ pub async fn run_setup(params: SetupParams) -> Result<()> {
     ) {
         return Err(refusal.into());
     }
+    // An answering address on the client network is required: a pool
+    // without one is in a fault state from the start. A rebuild of a pool in
+    // service follows the pool, with the warning printed further on.
+    let gateway = detect_default_gateway().await;
+    match client_net_gate(
+        client_network_answers(gateway.as_deref(), &client_probes).await,
+        params.allow_silent_client_network,
+        live,
+    ) {
+        ClientNetGate::Proceed | ClientNetGate::Warn => {}
+        ClientNetGate::Refuse => anyhow::bail!(
+            "{}",
+            silent_client_network_refusal(
+                gateway.as_deref(),
+                &crate::client_probe::shown(&client_probes)
+            )
+        ),
+    }
     // A rebuild of a live pair copies back from the peer: make sure its
     // DRBD answers now, before anything is stopped or wiped. Without it the
     // run would take the first-node path and promote an empty disk.
@@ -539,6 +634,7 @@ pub async fn run_setup(params: SetupParams) -> Result<()> {
             full_sync: params.full_sync,
             separate_network: params.allow_separate_replication_network,
             no_tiebreaker: params.allow_no_tiebreaker,
+            silent_client_network: params.allow_silent_client_network,
         },
     );
 
@@ -6752,10 +6848,48 @@ mod setup_flow_tests {
             direct_ip: direct.map(|d| d.parse().unwrap()),
             allow_separate_replication_network: false,
             allow_no_tiebreaker: false,
+            allow_silent_client_network: false,
             from_wizard: true,
             yes: true,
             force_device: false,
         }
+    }
+
+    #[test]
+    fn setup_refuses_a_silent_client_network_unless_told_to_go_on() {
+        assert_eq!(client_net_gate(true, false, false), ClientNetGate::Proceed);
+        assert_eq!(client_net_gate(true, true, true), ClientNetGate::Proceed);
+        assert_eq!(client_net_gate(false, false, false), ClientNetGate::Refuse);
+        assert_eq!(client_net_gate(false, true, false), ClientNetGate::Warn);
+        // A rebuild of a pool in service follows the pool, with the warning.
+        assert_eq!(client_net_gate(false, false, true), ClientNetGate::Warn);
+        let gw = silent_client_network_refusal(Some("192.0.2.1"), "");
+        assert!(gw.contains("the default gateway (192.0.2.1) does not answer ping"));
+        assert!(gw.contains("--client-probe") && gw.contains("--allow-silent-client-network"));
+        let both = silent_client_network_refusal(Some("192.0.2.1"), "192.0.2.10");
+        assert!(both.contains("nor the client probe (192.0.2.10) answers ping"));
+        let none = silent_client_network_refusal(None, "");
+        assert!(none.contains("no default gateway and no client probe"));
+    }
+
+    #[test]
+    fn the_override_is_repeated_in_both_printed_commands() {
+        let mut p = params(None, None);
+        p.allow_silent_client_network = true;
+        assert!(equivalent_command(&p).ends_with(" --allow-silent-client-network --yes"));
+        let cmd = peer_setup_command(
+            "192.0.2.11".parse().unwrap(),
+            "pw",
+            &[],
+            &[],
+            None,
+            PeerCommandFlags {
+                silent_client_network: true,
+                ..Default::default()
+            },
+        );
+        assert!(cmd.ends_with(" --allow-silent-client-network"), "{cmd}");
+        assert!(!equivalent_command(&params(None, None)).contains("--allow-silent-client-network"));
     }
 
     #[test]
@@ -6805,6 +6939,7 @@ mod setup_flow_tests {
                 full_sync: false,
                 separate_network: false,
                 no_tiebreaker: false,
+                silent_client_network: false,
             },
         );
         assert!(cmd.contains(" --client-probe 192.0.2.10 --client-probe 192.0.2.11"));
@@ -6818,6 +6953,7 @@ mod setup_flow_tests {
                 full_sync: false,
                 separate_network: false,
                 no_tiebreaker: false,
+                silent_client_network: false,
             },
         );
         assert!(!none.contains("--client-probe"));
@@ -6838,7 +6974,8 @@ mod setup_flow_tests {
                 PeerCommandFlags {
                     full_sync: false,
                     separate_network: false,
-                    no_tiebreaker: false
+                    no_tiebreaker: false,
+                    silent_client_network: false,
                 }
             ),
             "twinstor setup --peer-ip 192.0.2.11 --chap-password Xy12 --ping-target 192.0.2.250"
@@ -6855,7 +6992,8 @@ mod setup_flow_tests {
                 PeerCommandFlags {
                     full_sync: true,
                     separate_network: true,
-                    no_tiebreaker: true
+                    no_tiebreaker: true,
+                    silent_client_network: false,
                 }
             ),
             "twinstor setup --peer-ip 192.0.2.11 --chap-password Xy12 --full-sync \
@@ -6874,6 +7012,7 @@ mod setup_flow_tests {
                 full_sync: false,
                 separate_network: true,
                 no_tiebreaker: false,
+                silent_client_network: false,
             },
         );
         assert_eq!(

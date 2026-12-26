@@ -11,7 +11,7 @@ TwinStor turns a local disk on each host into one shared SR. Live migration, HA,
 - **A standard shared SR.** VMs, disks, snapshots, backups and Xen Orchestra work as usual. Nothing in XCP-ng is patched.
 - **Every write on both hosts.** A write is confirmed to the VM only once both hosts have it, so losing a host never loses a confirmed write.
 - **Local reads.** Each VM reads from the disk of the host it runs on.
-- **No witness.** The network gateway you already have is the tie-breaker.
+- **No witness.** The network gateway you already have is the tie-breaker. It must answer ping from both hosts, or name always-on addresses on its network that do (`twinstor client-probe`); setup does not go on without one unless told to.
 - **Self-healing.** Failed hosts, disks and links are handled automatically, and the pool returns to full redundancy on its own.
 - **Simple to run.** One command installs, one sets up, one removes. `twinstor status` tells you where things stand, and every alert says what to do.
 
