@@ -974,15 +974,19 @@ async fn run_discard_and_resync(
     // A disk handle the sweep below would refuse to close (a VM being built
     // here, a dom0 export or backup) refuses now, before anything is changed:
     // once the request is armed there is no way back but a re-run.
-    if let Err((what, next)) = crate::loser_boundary::discard_precheck(&guests).await {
-        return Err(crate::render::CliError::new(what, next).into());
-    }
-    // A suspended copy must be liftable before anything is changed: a refusal
-    // here leaves the host, the marker and the copy as they were.
     let suspended_now = drbd
         .status()
         .await
         .is_ok_and(|st| st.suspended_user || st.suspended_fencing);
+    let frozen_fate_shared =
+        suspended_now && !std::path::Path::new(crate::setup::DIRECT_PEER_PATH).exists();
+    if let Err((what, next)) =
+        crate::loser_boundary::discard_precheck(&guests, frozen_fate_shared).await
+    {
+        return Err(crate::render::CliError::new(what, next).into());
+    }
+    // A suspended copy must be liftable before anything is changed: a refusal
+    // here leaves the host, the marker and the copy as they were.
     if suspended_now && let Err(why) = crate::loser_boundary::operator_lift_check(&guests).await {
         return Err(crate::render::CliError::new(
                 format!("{why}; this copy's I/O is suspended and stays suspended, nothing was changed"),

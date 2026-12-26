@@ -1519,8 +1519,13 @@ pub async fn operator_lift_check(ctl: &dyn GuestControl) -> Result<Vec<String>, 
 /// `(what, next step)`. The sweep itself still runs after arming (a consumer
 /// can appear in between); this only moves the common refusals to before the
 /// point of no return. An unreadable storage layer does not refuse here (the
-/// sweep then falls back to the direct close).
-pub async fn discard_precheck(ctl: &dyn GuestControl) -> Result<(), (String, String)> {
+/// sweep then falls back to the direct close). `frozen_fate_shared`: this
+/// copy's I/O is suspended in fate-shared mode, so a dom0 job's I/O is frozen
+/// with it (the refusal says what that means).
+pub async fn discard_precheck(
+    ctl: &dyn GuestControl,
+    frozen_fate_shared: bool,
+) -> Result<(), (String, String)> {
     let left = ctl.leftover_tapdisks().await.map_err(|e| {
         (
             format!("this host's tapdisks on the SR cannot be read ({e})"),
@@ -1531,7 +1536,7 @@ pub async fn discard_precheck(ctl: &dyn GuestControl) -> Result<(), (String, Str
         return Ok(());
     }
     let state = ctl.datapaths(None).await.ok();
-    discard_precheck_verdict(&left, state.as_ref())
+    discard_precheck_verdict(&left, state.as_ref(), frozen_fate_shared)
 }
 
 /// [`discard_precheck`]'s decision over what it read: `left` the tapdisks on
@@ -1540,6 +1545,7 @@ pub async fn discard_precheck(ctl: &dyn GuestControl) -> Result<(), (String, Str
 pub fn discard_precheck_verdict(
     left: &[Tapdisk],
     state: Option<&DpState>,
+    frozen_fate_shared: bool,
 ) -> Result<(), (String, String)> {
     let Some(state) = state else {
         return Ok(());
@@ -1572,8 +1578,21 @@ pub fn discard_precheck_verdict(
                 tapdisk_vdis(&other).join(", "),
                 tapdisk_labels(&other)
             ),
-            "stop that job (or let it finish), then re-run this command; nothing was changed"
-                .to_string(),
+            // In fate-shared mode the job's I/O is frozen with this copy: it
+            // can neither finish nor be stopped (its process waits in the
+            // kernel), so "stop that job" alone sends the operator after
+            // something that cannot happen before pool HA resets the host.
+            if frozen_fate_shared {
+                "stop that job (or let it finish), then re-run this command; nothing was \
+                 changed. While this host's I/O is frozen the job can neither finish nor be \
+                 stopped: with pool HA enabled, HA resets this host once the wait outlasts its \
+                 timeout (120 s by default in fate-shared mode). After that reboot, re-run this \
+                 command only if `twinstor status` still asks for it."
+                    .to_string()
+            } else {
+                "stop that job (or let it finish), then re-run this command; nothing was changed"
+                    .to_string()
+            },
         ));
     }
     Ok(())
@@ -7622,11 +7641,14 @@ pid=674526 minor=3 state=0x100 args=vhd:/dev/VG_XenStorage-69d74be5-f2e1-6989-dd
             ..Default::default()
         };
         // A plain leftover (no live datapath): the sweep closes it; no refusal.
-        assert_eq!(discard_precheck_verdict(&[tap(1, 3)], Some(&state)), Ok(()));
+        assert_eq!(
+            discard_precheck_verdict(&[tap(1, 3)], Some(&state), false),
+            Ok(())
+        );
         // Unreadable storage layer: the sweep falls back; no refusal.
-        assert_eq!(discard_precheck_verdict(&[tap(2, 5)], None), Ok(()));
+        assert_eq!(discard_precheck_verdict(&[tap(2, 5)], None, false), Ok(()));
         // A dom0 consumer: named, with the job to stop.
-        let (what, next) = discard_precheck_verdict(&[tap(2, 5)], Some(&state)).unwrap_err();
+        let (what, next) = discard_precheck_verdict(&[tap(2, 5)], Some(&state), false).unwrap_err();
         assert!(
             what.contains(&vdi(5)) && what.contains("non-guest consumer"),
             "{what}"
@@ -7636,9 +7658,20 @@ pid=674526 minor=3 state=0x100 args=vhd:/dev/VG_XenStorage-69d74be5-f2e1-6989-dd
             "{next}"
         );
         assert!(next.contains("nothing was changed"), "{next}");
+        assert!(!next.contains("frozen"), "{next}");
+        // The same on a frozen fate-shared host: the job cannot be stopped
+        // there, and pool HA resets the host.
+        let (_, frozen) = discard_precheck_verdict(&[tap(2, 5)], Some(&state), true).unwrap_err();
+        assert!(frozen.starts_with(&next), "{frozen}");
+        assert!(
+            frozen.contains("can neither finish nor be stopped")
+                && frozen.contains("HA resets this host")
+                && frozen.contains("only if `twinstor status` still asks for it"),
+            "{frozen}"
+        );
         // A guest being started wins the message.
         let (what, next) =
-            discard_precheck_verdict(&[tap(2, 5), tap(1, 4)], Some(&state)).unwrap_err();
+            discard_precheck_verdict(&[tap(2, 5), tap(1, 4)], Some(&state), false).unwrap_err();
         assert!(
             what.contains("being started") && what.contains(&vdi(4)),
             "{what}"
@@ -7649,10 +7682,10 @@ pid=674526 minor=3 state=0x100 args=vhd:/dev/VG_XenStorage-69d74be5-f2e1-6989-dd
     #[tokio::test]
     async fn the_discard_precheck_only_reads() {
         let ctl = FakeGuests::default();
-        assert_eq!(discard_precheck(&ctl).await, Ok(()));
+        assert_eq!(discard_precheck(&ctl, false).await, Ok(()));
         *ctl.taps.lock().unwrap() = vec![tap(50000, 5)];
         *ctl.dom0_dps.lock().unwrap() = vec![dp("vbd/0/xvdb", 5)];
-        assert!(discard_precheck(&ctl).await.is_err());
+        assert!(discard_precheck(&ctl, false).await.is_err());
         assert!(
             ctl.calls().iter().all(|c| c == "taps" || c == "dps"),
             "{:?}",
@@ -7663,7 +7696,7 @@ pid=674526 minor=3 state=0x100 args=vhd:/dev/VG_XenStorage-69d74be5-f2e1-6989-dd
             ..Default::default()
         };
         assert!(
-            discard_precheck(&ctl)
+            discard_precheck(&ctl, false)
                 .await
                 .unwrap_err()
                 .0

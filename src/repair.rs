@@ -1196,7 +1196,10 @@ fn keep_statement(node: &str, peer: &str, peer_rec: &PeerRecord) -> String {
          copy must not change blocks under a running guest. The check is made again right \
          before the resync. Guests that ran on {peer} during its interval must be halted \
          before this, not moved to {node}: a guest moved here keeps running on blocks this \
-         command replaces, and this command cannot detect it.",
+         command replaces, and this command cannot detect it. An option that worked in one lab \
+         run, not a guarantee: before the keep, move such a guest's disks to another SR on \
+         {peer} itself (storage migration, the guest may keep running); the move reads {peer}'s \
+         own copy, so that guest kept its writes, and its disks were moved back afterwards.",
         crate::state_machine::interval_loss_consequence(peer)
     )
 }
@@ -2221,6 +2224,13 @@ mod tests {
             "{t}"
         );
         assert!(t.contains("run a filesystem check"), "{t}");
+        // The alternative seen to keep a guest's writes, as one lab run.
+        assert!(
+            t.contains("worked in one lab run, not a guarantee")
+                && t.contains("move such a guest's disks to another SR on demo-2 itself")
+                && t.contains("reads demo-2's own copy"),
+            "{t}"
+        );
         assert!(
             t.contains("checked again right before the resync")
                 || t.contains("made again right before the resync"),

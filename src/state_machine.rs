@@ -4465,7 +4465,7 @@ fn sb_wedge_alert_text(f: &WedgeFacts) -> String {
         (None, _, Some(keep)) => format!(
             "This node cannot show that both copies hold every acknowledged write: the copy \
          given up may lose writes made on it during the split. If one disk is UpToDate, \
-         keep that one; otherwise {keep}.{crashed} {STEPS_NEEDED}"
+         keep that one. If neither disk is UpToDate: {keep}.{crashed} {STEPS_NEEDED}"
         ),
         (None, _, None) => format!(
             "This node cannot show that both copies hold every acknowledged write: the copy \
@@ -13554,6 +13554,10 @@ pub struct StateMachine {
     /// once per episode.
     stuck_held_logged: bool,
     stuck_held_alerted: bool,
+    /// The incident whose latched step-down (`freeze_standalone_step`) was
+    /// logged at warn: the step is retried every pass until it lands, and one
+    /// warn line per incident is enough.
+    latched_step_down_logged: Option<Option<String>>,
     last_disk: Option<DiskState>,
     last_peer_disk: Option<Option<DiskState>>,
     last_connection: Option<crate::drbd::ConnectionState>,
@@ -14799,6 +14803,7 @@ impl StateMachine {
             stuck_fence_hold_alerted: false,
             stuck_held_logged: false,
             stuck_held_alerted: false,
+            latched_step_down_logged: None,
             last_disk: None,
             last_peer_disk: None,
             last_connection: None,
@@ -33220,9 +33225,15 @@ impl StateMachine {
         let marker = self.marker_path.clone();
         if self.frozen_by_yield().await {
             if self.yield_latched() {
-                warn!(heal_event = "freeze_step_down", reason = "latched_no_guests", incident = ?self.incident_id,
-                      "freeze mode: this node yielded with no guest on the SR; stepping down \
-                       (resync from the peer), no reboot");
+                if self.latched_step_down_logged.as_ref() != Some(&self.incident_id) {
+                    warn!(heal_event = "freeze_step_down", reason = "latched_no_guests", incident = ?self.incident_id,
+                          "freeze mode: this node yielded with no guest on the SR; stepping down \
+                           (resync from the peer), no reboot");
+                    self.latched_step_down_logged = Some(self.incident_id.clone());
+                } else {
+                    debug!(heal_event = "freeze_step_down", reason = "latched_no_guests", incident = ?self.incident_id,
+                           "freeze mode: stepping down again (latched, no guest on the SR)");
+                }
                 self.resolve_as_loser(&marker, true, crate::loser_boundary::ForkEvidence::Yielded)
                     .await;
                 return true;
@@ -35288,7 +35299,10 @@ impl StateMachine {
                         "unfrozen-covered-{}",
                         w.lost_at.map_or(w.key.clone(), |t| format!("{t:.6}"))
                     );
-                    if xapi::send_split_brain_alert_keyed(&key, &body).await {
+                    // Filed as degraded, not split-brain: no write was lost on
+                    // this host and nothing is to be done here. The peer's own
+                    // record alert is the split-brain class one for this event.
+                    if xapi::send_xapi_alert_keyed(&key, &body).await {
                         self.unfrozen_covered = Some((peer_at, w.reconnected_at.unwrap_or(0.0)));
                         alerted.push_str(&w.key);
                         alerted.push('\n');
@@ -35365,8 +35379,14 @@ impl StateMachine {
             self.unfrozen_check_at = std::time::Instant::now().checked_sub(Duration::from_secs(55));
         } else {
             self.unfrozen_peer_wait = None;
-            self.acked_peer_wanted
-                .store(false, std::sync::atomic::Ordering::Relaxed);
+            // A window left to the peer's record is followed until that
+            // record goes (`follow_covered_marks`), which only a fresh
+            // reading of the peer shows: a host with no record of its own
+            // reads the peer only while asked to.
+            self.acked_peer_wanted.store(
+                self.unfrozen_covered.is_some(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
         }
     }
 
@@ -40839,19 +40859,25 @@ async fn plug_and_multipath(config_path: &str, arbitrated: bool, loser: bool) {
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
     }
 
-    // Never while this copy's I/O is frozen (a fence-peer freeze or yield):
-    // reloading the in-use map with its local path gone falls back to the
-    // default retry count and fails the queued guest I/O at about 50 s instead
-    // of about 150 s (fate-shared). The path self-heal re-asserts the map once
-    // the I/O runs.
-    let res = config.storage.drbd_resource.clone();
-    let frozen = matches!(
-        crate::cmd::cmd_output_for("drbdsetup", &["status", res.as_str()], 10).await,
-        Ok(out) if out.contains("suspended:")
-    );
-    if frozen {
-        info!(
-            "plug_and_multipath: this copy's I/O is suspended; leaving the multipath map as it is"
+    // Never while the SR map has paths and none of them is usable: multipathd
+    // then has no path to rebuild the in-use map from, keeps it with the
+    // defaults section's retry count (10 checker intervals, about 50 s,
+    // instead of 30) and fails the queued guest I/O that much sooner. A frozen
+    // copy alone is no reason to hold: with a usable path the reconfigure
+    // keeps the map's own retry count, and it moves the writes held on a
+    // frozen local path to that path (in arbitrated mode, before the
+    // guarded lift behind the portal cut, which otherwise waits about 20 s
+    // for their responses). The path self-heal re-asserts the map once a
+    // path is back.
+    let no_usable_path = match local_ip.as_deref() {
+        Some(local) => multipath::no_usable_path(&multipath::probe(local, &peer_ip).await),
+        None => false,
+    };
+    if no_usable_path {
+        warn!(
+            heal_event = "multipath_reconfigure_held",
+            reason = multipath::NO_USABLE_PATH,
+            "plug_and_multipath: leaving the multipath map as it is"
         );
     } else {
         info!("plug_and_multipath: reconfiguring multipathd");
@@ -50859,7 +50885,13 @@ poll_interval_ms = 10
         });
         assert!(unproven.contains("may lose writes"), "{unproven}");
         assert!(unproven.contains("steps below are needed"), "{unproven}");
-        assert!(unproven.contains("keep the copy on demo-2"), "{unproven}");
+        // The copy to keep stands in a sentence of its own, not after a
+        // semicolon at the end of a wrapped one.
+        assert!(
+            unproven
+                .contains("keep that one. If neither disk is UpToDate: keep the copy on demo-2"),
+            "{unproven}"
+        );
         assert!(unproven.contains("The copy on demo-1 carries DRBD's crashed-primary flag"));
     }
 
@@ -56544,6 +56576,60 @@ poll_interval_ms = 10
     /// and on one generation, with the peer still lacking the blocks: the
     /// record stays. A resync of this copy as the target (seen in the status
     /// or in the kernel log after the record) clears it as lost.
+    /// A window of dropped marks left to the peer's record: the peer keeps
+    /// being read until that record goes, so the follow-up line comes on a
+    /// host with no record of its own (on the rig it never did: the reading
+    /// stopped once the window was handled).
+    #[tokio::test(start_paused = true)]
+    async fn the_peer_stays_read_while_a_covered_window_waits_on_its_record() {
+        use crate::peer_signal::{PeerAcked, PeerClaim, PeerGuests, PeerRecord};
+        use std::sync::atomic::Ordering::Relaxed;
+        let (mut sm, _drbd) = freeze_node("covered-follow", PeerClaim::Unreachable, false);
+        let log = "\
+[  947.200200] drbd twinstor-data: susp-io( no -> fencing )
+[  947.200201] drbd twinstor-data twinstor-2: conn( Connected -> NetworkFailure ) peer( Primary -> Unknown )
+[  947.300000] drbd twinstor-data twinstor-2: helper command: /sbin/drbdadm fence-peer
+[  947.540000] drbd twinstor-data: susp-io( no -> user ) [suspend-io]
+[  955.000000] drbd twinstor-data/0 drbd0 twinstor-2: drbd_sync_handshake:
+[  955.000001] drbd twinstor-data/0 drbd0 twinstor-2: self 5F12914C7723CBA1:0000000000000000:C02ABC42EBB4E4C4:0AC12B31A9D35152 bits:574 flags:120
+[  955.000002] drbd twinstor-data/0 drbd0 twinstor-2: peer 5F12914C7723CBA1:0000000000000000:C158042DA0A8FF7E:E94F509E0F38EC02 bits:0 flags:1120
+[  955.000003] drbd twinstor-data/0 drbd0 twinstor-2: uuid_compare()=no-sync by rule=reconnected
+[  955.100000] drbd twinstor-data twinstor-2: conn( Connecting -> Connected ) peer( Unknown -> Primary ) [connected]
+";
+        let keys: String = crate::drbd::scan_unfrozen_windows(log, "twinstor-data")
+            .iter()
+            .map(|w| format!("{}\n", w.key))
+            .collect();
+        assert!(!keys.is_empty(), "the fixture is a window");
+        // Handled earlier: alerted as covered by the peer's record.
+        std::fs::write(&sm.unfrozen_alerted_path, &keys).unwrap();
+        sm.test_kernel_log = Some(log.to_string());
+        let rec = |acked, at| PeerRecord {
+            acked,
+            at,
+            why: None,
+            kept: None,
+            guests_on_sr: PeerGuests::Count(0),
+        };
+        *sm.acked_peer_seen.lock().unwrap() = Some(rec(PeerAcked::Record, Some(1_000)));
+        sm.unfrozen_covered = Some((1_000, 955.1));
+        sm.check_unfrozen_windows().await;
+        assert!(sm.unfrozen_covered.is_some());
+        assert!(
+            sm.acked_peer_wanted.load(Relaxed),
+            "the peer's record still stands: keep reading it"
+        );
+        // A later reading: the record is gone, the follow-up is logged and
+        // the reading is no longer asked for.
+        *sm.acked_peer_seen.lock().unwrap() = Some(rec(PeerAcked::NoRecord, None));
+        sm.unfrozen_check_at = None;
+        sm.check_unfrozen_windows().await;
+        assert!(sm.unfrozen_covered.is_none());
+        assert!(!sm.acked_peer_wanted.load(Relaxed));
+        let _ = std::fs::remove_file(&sm.unfrozen_alerted_path);
+        freeze_cleanup(&sm);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_no_sync_reconnect_does_not_clear_the_record_and_a_resync_from_the_peer_does() {
         use crate::peer_signal::PeerClaim;

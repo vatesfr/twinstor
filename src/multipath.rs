@@ -570,6 +570,23 @@ pub async fn configure_local_prio(local_ip: Option<&str>, peer_ip: &str) {
         }
     };
 
+    // Never with every path of the map failed. multipathd then finds no path
+    // to rebuild the map from, cannot flush it (it is in use) and keeps it
+    // with the defaults section's retry count, 10 checker intervals (about
+    // 50 s) instead of the 30 below, restarting the countdown: a freeze that
+    // outlasts it fails the queued guest writes (seen on the fate-shared rig
+    // with both paths down at a brief reconnect). Whatever asked for the
+    // reconfigure asks again once a path is back (the path watchdog
+    // re-asserts the config and restores a shortened retry count).
+    if map_without_usable_path(&wwid).await {
+        warn!(
+            heal_event = "multipath_reconfigure_held",
+            reason = NO_USABLE_PATH,
+            "configure_local_prio: leaving the multipath map as it is until a path is back"
+        );
+        return;
+    }
+
     // no_path_retry 30: with all paths gone, queue I/O for 30 checker intervals
     // (~150s) and then fail it with EIO, instead of the stock queue_if_no_path
     // queueing forever. Total path loss means no data source at all; XHA fences
@@ -623,6 +640,33 @@ pub async fn configure_local_prio(local_ip: Option<&str>, peer_ip: &str) {
     // [1,2]) while the map is actually [2,2]. Kick XCP-ng's own recount the same
     // way udev does; it no-ops safely if the pipe/daemon is absent.
     let _ = crate::cmd::run_cmd_quiet("/opt/xensource/libexec/kickpipe", &["mpathcount"]).await;
+}
+
+/// Whether the live map for `wwid` has paths and none of them usable. An
+/// absent or unreadable map is not: a missing map is the one a reconfigure
+/// assembles, and no queueing budget can be cut on a map that is not there.
+async fn map_without_usable_path(wwid: &str) -> bool {
+    // Bounded like the probe's read: a wedged multipathd must not hang the
+    // caller (some reach this inline from the rejoin path).
+    let ll = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tokio::process::Command::new("multipath")
+            .args(["-ll"])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await;
+    match ll {
+        Ok(Ok(out)) if out.status.success() => {
+            map_text_without_usable_path(&String::from_utf8_lossy(&out.stdout), wwid)
+        }
+        _ => false,
+    }
+}
+
+/// `map_without_usable_path` over a `multipath -ll` text. Pure.
+fn map_text_without_usable_path(text: &str, wwid: &str) -> bool {
+    parse_map_topology(text, wwid).is_some_and(|t| t.usable == 0)
 }
 
 struct PathDevice {
@@ -1466,6 +1510,55 @@ mod tests {
             ..healthy()
         };
         assert_eq!(degradation(&unread), None);
+    }
+
+    #[test]
+    fn no_reconfigure_reads_a_map_whose_every_path_failed() {
+        // The rig's maps with every path failed (one device, two devices).
+        assert!(map_text_without_usable_path(ll_demo1_hung(), WWID));
+        assert!(map_text_without_usable_path(ll_demo2_hung(), WWID));
+        // A path left, in either group, lets the reconfigure run: the map
+        // is rebuilt from it with its own entry.
+        assert!(!map_text_without_usable_path(ll_local_active(), WWID));
+        let one_left = ll_local_active().replace(
+            "7:0:0:0 sdb 8:16 active ready running",
+            "7:0:0:0 sdb 8:16 failed faulty running",
+        );
+        assert!(!map_text_without_usable_path(&one_left, WWID));
+        // No map (or another map only): a reconfigure is what assembles it.
+        assert!(!map_text_without_usable_path("", WWID));
+        assert!(!map_text_without_usable_path(
+            ll_local_active(),
+            "36001405ffff0000000000000000000000"
+        ));
+    }
+
+    /// The bring-up holds its reconfigure on the map alone (`no_usable_path`
+    /// over the parsed `multipath -ll`), whatever DRBD's suspension.
+    #[test]
+    fn the_bring_up_hold_reads_the_map_not_the_freeze() {
+        let from = |text: &str| PathHealth {
+            usable_paths: Some(parse_map_topology(text, WWID).unwrap().usable),
+            ..healthy()
+        };
+        // Fate-shared, LOSS13b demo-1 at 07:36:38 and LOSS13c demo-2 at
+        // 08:03:25: the local path failed by multipath, the peer path failed
+        // and offlined by the peer-portal fence. Holds.
+        assert!(no_usable_path(&from(ll_demo2_hung())));
+        let both_failed_running =
+            ll_demo2_hung().replace("8:16 failed faulty offline", "8:16 failed faulty running");
+        assert!(no_usable_path(&from(&both_failed_running)));
+        // Arbitrated loser behind its portal cut, DRBD suspended: the local
+        // path's write is held, the peer path is usable. Does not hold (the
+        // reconfigure moves the held write to the peer path).
+        let peer_usable = ll_local_active().replace(
+            "7:0:0:0 sdb 8:16 active ready running",
+            "7:0:0:0 sdb 8:16 failed faulty running",
+        );
+        assert!(!no_usable_path(&from(&peer_usable)));
+        // A frozen local path that multipath still shows active (the target
+        // holds the command, the session is up): usable, no hold.
+        assert!(!no_usable_path(&from(ll_local_active())));
     }
 
     #[test]

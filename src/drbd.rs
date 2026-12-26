@@ -2149,6 +2149,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_controller_addresses_the_kernel_resource_not_the_config_name() {
+        // twinstor.toml carries the short name; DRBD knows the resource as
+        // `twinstor-<name>`. A status read of the short name answers "No such
+        // resource", which once let the bring-up reconfigure multipathd under
+        // a frozen copy.
+        let cfg: crate::config::Config = toml::from_str(
+            "[node]\nname = \"a\"\npeer = \"b\"\n[network]\nbond = \"bond0\"\n\
+             peer_address = \"10.0.0.2\"\ndrbd_port = 7789\n[storage]\n\
+             drbd_resource = \"data\"\nbacking_device = \"/dev/null\"\n\
+             drbd_device = \"/dev/drbd0\"\n[iscsi]\n\
+             target_iqn = \"iqn.2026-01.com.xcp-ng:twinstor-data\"\nlun_serial = \"x\"\n",
+        )
+        .unwrap();
+        assert_eq!(DrbdController::new(&cfg).resource, "twinstor-data");
+    }
+
+    #[test]
     fn connect_int_is_read_from_the_show_dump() {
         let show = "resource twinstor-data {\n    connection {\n        net {\n            connect-int     \t2; # seconds\n            fencing         \tresource-and-stonith;\n        }\n    }\n}\n";
         assert_eq!(super::parse_connect_int(show), Some(2));
