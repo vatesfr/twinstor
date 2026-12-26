@@ -2289,7 +2289,11 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
         None if mpath.is_none() => Sev::Warn,
         None => Sev::Good,
         // Nothing visible at all is worse than a map of the wrong shape.
-        Some(r) if r.starts_with("no iSCSI path devices") || r.starts_with("no multipath map") => {
+        Some(r)
+            if r.starts_with("no iSCSI path devices")
+                || r.starts_with("no multipath map")
+                || r == crate::multipath::NO_USABLE_PATH =>
+        {
             Sev::Bad
         }
         Some(_) => Sev::Warn,

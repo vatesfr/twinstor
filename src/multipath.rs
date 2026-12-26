@@ -44,6 +44,21 @@ pub struct PathHealth {
     /// and nothing restores it: the next total path loss fails guest I/O at
     /// 50 s instead of 150 s. `None` when unreadable.
     pub queueing_short: Option<bool>,
+    /// Paths of the map that multipath does not report failed, faulty or
+    /// offline. A path device can stay visible long after its session died
+    /// (a hung target, a dead portal), so `session_paths` alone reads "one
+    /// path" while there is none. `None` when the map could not be read.
+    pub usable_paths: Option<usize>,
+}
+
+/// The degradation text when the map has paths but none is usable: guest
+/// I/O and the HA statefile on this host have nowhere to go.
+pub const NO_USABLE_PATH: &str =
+    "no usable iSCSI path to the SR on this host: the SR and the HA statefile are unreachable here";
+
+/// Whether the snapshot shows a map whose every path is failed. Pure.
+pub fn no_usable_path(h: &PathHealth) -> bool {
+    h.session_paths > 0 && h.map_present && h.usable_paths == Some(0)
 }
 
 /// Checker intervals the twinstor map queues I/O for with all paths gone
@@ -55,7 +70,8 @@ pub const NO_PATH_RETRY: u32 = 30;
 /// unit-testable.
 ///
 /// Severity order: storage on a raw device (no map: no failover at all),
-/// then a missing path (no redundancy), then a remote active path (a peer
+/// then a map with no usable path (nothing reaches the SR here), then a
+/// missing path (no redundancy), then a remote active path (a peer
 /// failure freezes I/O for the full failure-detection window, most of the
 /// XHA statefile budget), then an unregistered WWID (latent: breaks the
 /// *next* boot).
@@ -66,6 +82,12 @@ pub fn degradation(h: &PathHealth) -> Option<String> {
     if !h.map_present {
         return Some("no multipath map: storage I/O rides a raw single-path device".to_string());
     }
+    if no_usable_path(h) {
+        return Some(NO_USABLE_PATH.to_string());
+    }
+    // A failed path beside a working one is left to the checks below, as
+    // before: during every peer outage the peer's path is failed, and
+    // calling that a path fault would raise the path alert each time.
     if h.session_paths < 2 {
         return Some(format!(
             "only {} iSCSI path (local or peer portal session missing)",
@@ -167,6 +189,7 @@ pub async fn probe(local_ip: &str, peer_ip: &str) -> PathHealth {
             };
             h.peer_ready = ready(peer_ip);
             h.local_ready = ready(local_ip);
+            h.usable_paths = Some(topo.usable);
             h.local_path_active = local_path_in_active_group(&hosts, local_ip, &topo.active_hosts);
         }
     }
@@ -900,6 +923,8 @@ struct MapTopology {
     /// SCSI host numbers of the paths in the `status=active` path group.
     active_hosts: Vec<String>,
     ready_hosts: Vec<String>,
+    /// Path lines not reported failed, faulty or offline.
+    usable: usize,
 }
 
 /// Parse `multipath -ll` output for the map named `wwid`. Returns `None`
@@ -912,6 +937,7 @@ fn parse_map_topology(text: &str, wwid: &str) -> Option<MapTopology> {
     let mut topo = MapTopology {
         active_hosts: Vec::new(),
         ready_hosts: Vec::new(),
+        usable: 0,
     };
 
     for line in text.lines() {
@@ -944,6 +970,18 @@ fn parse_map_topology(text: &str, wwid: &str) -> Option<MapTopology> {
             let host = hctl.split(':').next().unwrap_or("");
             if group_active {
                 topo.active_hosts.push(host.to_string());
+            }
+            // The last three words are the dm state (active/failed), the
+            // checker state (ready/faulty/ghost/...) and the device state
+            // (running/offline). A checker that has not run yet (undef) is
+            // not a failure.
+            if !line
+                .split_whitespace()
+                .rev()
+                .take(3)
+                .any(|w| matches!(w, "failed" | "faulty" | "offline"))
+            {
+                topo.usable += 1;
             }
             // A ready standby group can carry I/O after failover. A failed
             // path in the current group cannot.
@@ -1242,6 +1280,7 @@ mod tests {
             local_path_active: Some(true),
             wwid_registered: Some(true),
             queueing_short: Some(false),
+            usable_paths: Some(2),
         }
     }
 
@@ -1351,6 +1390,111 @@ mod tests {
             ..healthy()
         };
         assert_eq!(degradation(&h), None);
+    }
+
+    // Real `multipath -ll` from the hung-target incident: demo-1 kept one
+    // path device (to the peer's hung portal), failed; demo-2 kept both,
+    // both failed, and no group active.
+    fn ll_demo1_hung() -> &'static str {
+        "36001405daa0000000000000000000000 dm-0 LIO-ORG ,twinstor        \n\
+         size=197G features='0' hwhandler='0' wp=rw\n\
+         `-+- policy='service-time 0' prio=0 status=enabled\n\
+         \x20 `- 2:0:0:0 sdb 8:16 failed faulty offline\n"
+    }
+
+    fn ll_demo2_hung() -> &'static str {
+        "36001405daa0000000000000000000000 dm-0 LIO-ORG ,twinstor        \n\
+         size=197G features='1 queue_if_no_path' hwhandler='1 alua' wp=rw\n\
+         |-+- policy='queue-length 0' prio=0 status=enabled\n\
+         | `- 3:0:0:0 sdc 8:32 failed faulty running\n\
+         `-+- policy='queue-length 0' prio=0 status=enabled\n\
+         \x20 `- 2:0:0:0 sdb 8:16 failed faulty offline\n"
+    }
+
+    #[test]
+    fn usable_paths_are_counted_from_the_path_states() {
+        assert_eq!(
+            parse_map_topology(ll_local_active(), WWID).unwrap().usable,
+            2
+        );
+        assert_eq!(parse_map_topology(ll_demo1_hung(), WWID).unwrap().usable, 0);
+        assert_eq!(parse_map_topology(ll_demo2_hung(), WWID).unwrap().usable, 0);
+        let one =
+            ll_local_active().replace("8:0  active ready running", "8:0  failed faulty running");
+        assert_eq!(parse_map_topology(&one, WWID).unwrap().usable, 1);
+        // A checker that has not run yet is not a failed path.
+        let undef =
+            ll_local_active().replace("8:0  active ready running", "8:0  active undef running");
+        assert_eq!(parse_map_topology(&undef, WWID).unwrap().usable, 2);
+    }
+
+    #[test]
+    fn a_map_with_no_usable_path_says_so_whatever_the_device_count() {
+        // demo-1: one device, failed. Was "only 1 iSCSI path".
+        let d1 = PathHealth {
+            session_paths: 1,
+            usable_paths: Some(parse_map_topology(ll_demo1_hung(), WWID).unwrap().usable),
+            local_ready: false,
+            peer_ready: false,
+            local_path_active: Some(false),
+            ..healthy()
+        };
+        assert_eq!(degradation(&d1).as_deref(), Some(NO_USABLE_PATH));
+        assert!(no_usable_path(&d1));
+        // demo-2: two devices, both failed. Was "active multipath path is the
+        // remote one".
+        let d2 = PathHealth {
+            usable_paths: Some(parse_map_topology(ll_demo2_hung(), WWID).unwrap().usable),
+            local_ready: false,
+            peer_ready: false,
+            local_path_active: Some(false),
+            ..healthy()
+        };
+        assert_eq!(degradation(&d2).as_deref(), Some(NO_USABLE_PATH));
+        assert!(NO_USABLE_PATH.contains("HA statefile"));
+        // No map, or no devices, keep their own texts first.
+        let raw = PathHealth {
+            map_present: false,
+            usable_paths: None,
+            ..d1.clone()
+        };
+        assert!(degradation(&raw).unwrap().contains("no multipath map"));
+        assert!(!no_usable_path(&raw));
+        // Unread map states fail open.
+        let unread = PathHealth {
+            usable_paths: None,
+            ..healthy()
+        };
+        assert_eq!(degradation(&unread), None);
+    }
+
+    #[test]
+    fn existing_path_texts_stay_for_their_cases() {
+        // One device, usable: as before.
+        let one = PathHealth {
+            session_paths: 1,
+            usable_paths: Some(1),
+            ..healthy()
+        };
+        assert!(
+            degradation(&one)
+                .unwrap()
+                .starts_with("only 1 iSCSI path (local or peer portal")
+        );
+        // A failed path beside the working local one (a peer outage) stays
+        // as before: not a path fault.
+        let peer_down = PathHealth {
+            usable_paths: Some(1),
+            peer_ready: false,
+            ..healthy()
+        };
+        assert_eq!(degradation(&peer_down), None);
+        let remote = PathHealth {
+            usable_paths: Some(1),
+            local_path_active: Some(false),
+            ..healthy()
+        };
+        assert!(degradation(&remote).unwrap().contains("remote one"));
     }
 
     #[test]
