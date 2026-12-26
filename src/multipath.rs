@@ -707,23 +707,96 @@ pub fn set_device_state(dev: &str, state: &str) -> bool {
 // rejects the replay as a concurrent write on every handshake. Give only
 // the local session time for the normal 25 s keeper wait, with headroom
 // under a confirmed 90 s (or longer) HA timeout. Never delay a dead peer.
-fn recovery_secs(local: bool, arbitrated: bool, ha: Option<u32>) -> u32 {
-    if local && arbitrated && ha.is_some_and(|s| s >= 90) {
+//
+// That reason ends with the arbitrated loser's verdict (`loser_cut`: its
+// portal is fully cut, its own loopback included): its held writes are
+// never resent to the peer, they complete on this copy at the lift, behind
+// the cut, and are discarded with it. Waiting 30 s more only keeps this
+// host's own I/O (the HA statefile, the stopped guests' disk handles) on a
+// path that can no longer answer, so the loopback session then fails as fast
+// as the peer's.
+fn recovery_secs(local: bool, arbitrated: bool, ha: Option<u32>, loser_cut: bool) -> u32 {
+    if local && arbitrated && !loser_cut && ha.is_some_and(|s| s >= 90) {
         30
     } else {
         crate::iscsi::REPLACEMENT_TIMEOUT_SECS
     }
 }
 
+/// One recovery_tmo written by `enforce_recovery_tmo_at`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TmoChange {
+    pub session: String,
+    pub portal: String,
+    pub from: Option<u32>,
+    pub to: u32,
+    /// The session is to this host's own portal.
+    pub local: bool,
+}
+
 /// Reapply the live policy after login or a PBD plug changes the timers.
-pub fn enforce_recovery_tmo(local_ip: &str, peer_ip: &str, iqn: &str, arbitrated: bool) {
+/// `loser_cut`: this host is the arbitrated loser of the split and its
+/// portal is fully cut (see `recovery_secs`). A failed write is logged and
+/// skipped.
+pub fn enforce_recovery_tmo(
+    local_ip: &str,
+    peer_ip: &str,
+    iqn: &str,
+    arbitrated: bool,
+    loser_cut: bool,
+) {
     let ha = crate::setup::effective_xha_timeout();
-    let Ok(entries) = std::fs::read_dir("/sys/class/iscsi_host") else {
-        return;
+    for c in enforce_recovery_tmo_at(
+        std::path::Path::new("/sys/class"),
+        local_ip,
+        peer_ip,
+        iqn,
+        arbitrated,
+        loser_cut,
+        ha,
+    ) {
+        if c.local && loser_cut {
+            warn!(
+                heal_event = "loser_loopback_recovery_tmo",
+                session = %c.session,
+                portal = %c.portal,
+                from = ?c.from,
+                to = c.to,
+                "arbitrated loser: this host's own iSCSI session now gives up after the short \
+                 recovery timeout once its cut portal stops answering, so this host's I/O (the HA \
+                 statefile, the stopped guests' disks) moves to the peer's portal"
+            );
+        } else {
+            info!(
+                session = %c.session,
+                portal = %c.portal,
+                from = ?c.from,
+                to = c.to,
+                "enforced iSCSI session recovery_tmo"
+            );
+        }
+    }
+}
+
+/// `enforce_recovery_tmo` under `sys_class` (`/sys/class` live): the changes
+/// made.
+pub(crate) fn enforce_recovery_tmo_at(
+    sys_class: &std::path::Path,
+    local_ip: &str,
+    peer_ip: &str,
+    iqn: &str,
+    arbitrated: bool,
+    loser_cut: bool,
+    ha: Option<u32>,
+) -> Vec<TmoChange> {
+    let mut changes = Vec::new();
+    let Ok(entries) = std::fs::read_dir(sys_class.join("iscsi_host")) else {
+        return changes;
     };
     for entry in entries.flatten() {
         let host_id = entry.file_name().to_string_lossy().to_string();
-        let device_dir = format!("/sys/class/iscsi_host/{host_id}/device");
+        let device_dir = sys_class.join("iscsi_host").join(&host_id).join("device");
+        let device_dir = device_dir.to_string_lossy().to_string();
         let Some(ip) = find_session_target_ip(&device_dir) else {
             continue;
         };
@@ -738,15 +811,16 @@ pub fn enforce_recovery_tmo(local_ip: &str, peer_ip: &str, iqn: &str, arbitrated
             if !name.starts_with("session") {
                 continue;
             }
-            let dir = format!("/sys/class/iscsi_session/{name}");
-            let Ok(target) = std::fs::read_to_string(format!("{dir}/targetname")) else {
+            let dir = sys_class.join("iscsi_session").join(&name);
+            let Ok(target) = std::fs::read_to_string(dir.join("targetname")) else {
                 continue;
             };
             if target.trim() != iqn {
                 continue;
             }
-            let secs = recovery_secs(ip == local_ip, arbitrated, ha);
-            let path = format!("{dir}/recovery_tmo");
+            let local = ip == local_ip;
+            let secs = recovery_secs(local, arbitrated, ha, loser_cut);
+            let path = dir.join("recovery_tmo");
             let current = std::fs::read_to_string(&path)
                 .ok()
                 .and_then(|s| s.trim().parse::<u32>().ok());
@@ -754,17 +828,18 @@ pub fn enforce_recovery_tmo(local_ip: &str, peer_ip: &str, iqn: &str, arbitrated
                 continue;
             }
             match std::fs::write(&path, secs.to_string()) {
-                Ok(()) => info!(
-                    session = %name,
-                    portal = %ip,
-                    from = ?current,
-                    to = secs,
-                    "enforced iSCSI session recovery_tmo"
-                ),
+                Ok(()) => changes.push(TmoChange {
+                    session: name,
+                    portal: ip.clone(),
+                    from: current,
+                    to: secs,
+                    local,
+                }),
                 Err(e) => warn!(session = %name, error = %e, "failed to set recovery_tmo"),
             }
         }
     }
+    changes
 }
 
 /// All iSCSI sessions on this node as (SCSI host number, target portal IP).
@@ -920,13 +995,115 @@ mod tests {
     #[test]
     fn only_arbitrated_loopback_with_ha_headroom_waits_for_replay() {
         for ha in [Some(90), Some(120)] {
-            assert_eq!(recovery_secs(true, true, ha), 30);
-            assert_eq!(recovery_secs(false, true, ha), 5);
-            assert_eq!(recovery_secs(true, false, ha), 5);
+            assert_eq!(recovery_secs(true, true, ha, false), 30);
+            assert_eq!(recovery_secs(false, true, ha, false), 5);
+            assert_eq!(recovery_secs(true, false, ha, false), 5);
+            // The arbitrated loser behind its full cut: the loopback fails
+            // as fast as the peer's session.
+            assert_eq!(recovery_secs(true, true, ha, true), 5);
+            assert_eq!(recovery_secs(false, true, ha, true), 5);
         }
         for ha in [None, Some(30), Some(89)] {
-            assert_eq!(recovery_secs(true, true, ha), 5);
+            assert_eq!(recovery_secs(true, true, ha, false), 5);
         }
+    }
+
+    /// A `/sys/class` tree with one session on `host<h>` to `ip` for `iqn`,
+    /// its recovery_tmo set to `tmo`.
+    fn sys_session(root: &std::path::Path, h: u32, sid: u32, ip: &str, iqn: &str, tmo: u32) {
+        let conn = root
+            .join("iscsi_host")
+            .join(format!("host{h}"))
+            .join("device")
+            .join(format!("session{sid}"))
+            .join(format!("connection{sid}:0"))
+            .join("iscsi_connection")
+            .join(format!("connection{sid}:0"));
+        std::fs::create_dir_all(&conn).unwrap();
+        std::fs::write(conn.join("persistent_address"), format!("{ip}\n")).unwrap();
+        let s = root.join("iscsi_session").join(format!("session{sid}"));
+        std::fs::create_dir_all(&s).unwrap();
+        std::fs::write(s.join("targetname"), format!("{iqn}\n")).unwrap();
+        std::fs::write(s.join("recovery_tmo"), format!("{tmo}\n")).unwrap();
+    }
+
+    fn tmo_of(root: &std::path::Path, sid: u32) -> String {
+        std::fs::read_to_string(
+            root.join("iscsi_session")
+                .join(format!("session{sid}"))
+                .join("recovery_tmo"),
+        )
+        .unwrap()
+        .trim()
+        .to_string()
+    }
+
+    #[test]
+    fn the_loser_cut_shortens_only_the_loopback_sessions_and_the_end_of_the_cut_restores_them() {
+        const IQN: &str = "iqn.2025-01.com.xcp-ng:twinstor-data";
+        let root = crate::heal_state::test_tmp_dir()
+            .join(format!("twinstor-test-sysclass-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // Two loopback sessions (a duplicate login), the peer's, and a
+        // foreign target on the local address.
+        sys_session(&root, 7, 38, "192.168.1.133", IQN, 30);
+        sys_session(&root, 10, 39, "192.168.1.133", IQN, 30);
+        sys_session(&root, 6, 1, "192.168.1.138", IQN, 5);
+        sys_session(&root, 8, 3, "192.168.1.147", "iqn.2026-11.other:x", 25);
+        let run = |cut| {
+            enforce_recovery_tmo_at(
+                &root,
+                "192.168.1.133",
+                "192.168.1.138",
+                IQN,
+                true,
+                cut,
+                Some(90),
+            )
+        };
+        let cut = run(true);
+        let mut changed: Vec<(String, Option<u32>, u32, bool)> = cut
+            .iter()
+            .map(|c| (c.session.clone(), c.from, c.to, c.local))
+            .collect();
+        changed.sort();
+        assert_eq!(
+            changed,
+            vec![
+                ("session38".to_string(), Some(30), 5, true),
+                ("session39".to_string(), Some(30), 5, true),
+            ]
+        );
+        assert_eq!(tmo_of(&root, 1), "5");
+        assert_eq!(tmo_of(&root, 3), "25", "a foreign target is never touched");
+        // While the cut holds, nothing raises it back.
+        assert!(run(true).is_empty());
+        // The cut cleared: the first enforce restores the keeper wait.
+        let back = run(false);
+        assert_eq!(back.len(), 2);
+        assert!(
+            back.iter()
+                .all(|c| c.local && c.from == Some(5) && c.to == 30)
+        );
+        assert_eq!(
+            (tmo_of(&root, 38), tmo_of(&root, 39)),
+            ("30".into(), "30".into())
+        );
+        // Fate-shared: never the 30 s, whatever the cut.
+        assert!(
+            enforce_recovery_tmo_at(
+                &root,
+                "192.168.1.133",
+                "192.168.1.138",
+                IQN,
+                false,
+                false,
+                Some(90)
+            )
+            .iter()
+            .all(|c| c.to == 5)
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn diskless_local() -> SessionView {

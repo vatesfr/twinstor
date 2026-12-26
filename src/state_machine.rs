@@ -914,6 +914,16 @@ fn mutual_yield_takes_win(
 
 /// Two generation UUIDs name the same generation (bit 0 is DRBD's
 /// primary-at-the-time flag, not part of the identity). Zero never matches.
+/// Whether this host is the arbitrated loser of the split with its portal
+/// fully cut, its own loopback included: the loser verdict taken (`loser`:
+/// this daemon life cut its portal as the loser, or the loser latch is on
+/// disk) and the full cut found in place. Never on the keeper (never a
+/// loser), never in fate-shared mode (its cut spares the loopback), never
+/// with the cut unknown. Pure.
+fn loser_cut_held(arbitrated: bool, loser: bool, full_cut: Option<bool>) -> bool {
+    arbitrated && loser && full_cut == Some(true)
+}
+
 fn same_gen(a: u64, b: u64) -> bool {
     let (a, b) = (a & !1, b & !1);
     a != 0 && a == b
@@ -9753,17 +9763,134 @@ const UUID_FLAG_INCONSISTENT: u64 = 1 << 2;
 /// Arbitrated mode: the last DRBD handshake reads this yielded copy as merely
 /// behind the peer's, with no fork: the peer's copy descends from this node's
 /// generation (DRBD's `bitmap-peer` rule, "I shall become SyncTarget, but I am
-/// primary!"), this node holds no write the peer lacks (`bits:0`), and the
-/// peer's copy is not Inconsistent. Then DRBD never declares a split-brain
-/// (no marker, the resolver never runs), and resyncing from the peer loses
-/// nothing this node acknowledged. `live_current` (this node's generation
-/// now) binds the handshake to this copy as it is: one left in the kernel
-/// log by an earlier episode names an older generation and never counts.
-fn yielded_copy_behind_peer(h: &crate::drbd::HandshakeGen, live_current: Option<u64>) -> bool {
+/// primary!"), the peer's copy is not Inconsistent, and this node holds no
+/// write it acknowledged that the peer lacks: either `bits:0`, or bits on a
+/// copy frozen since it lost the connection whose generation is the peer's
+/// bitmap generation (`frozen_bits_only`, passed as `frozen_bits`). Bits of
+/// its own are not a fork by themselves: a fork is a new generation on both
+/// sides. Then DRBD never declares a split-brain (no marker, the resolver
+/// never runs), and resyncing from the peer loses nothing this node
+/// acknowledged. `live_current` (this node's generation now) binds the
+/// handshake to this copy as it is: one left in the kernel log by an earlier
+/// episode names an older generation and never counts.
+fn yielded_copy_behind_peer(
+    h: &crate::drbd::HandshakeGen,
+    live_current: Option<u64>,
+    frozen_bits: bool,
+) -> bool {
     live_current.is_some_and(|c| same_gen(h.local.current, c))
-        && h.local.bits == 0
+        && (h.local.bits == 0 || frozen_bits)
         && h.peer.flags & UUID_FLAG_INCONSISTENT == 0
         && freshness_verdict(h) == (FreshnessVerdict::Discard, false)
+}
+
+/// Whether this copy's out-of-sync bits stand for nothing it acknowledged
+/// that the peer lacks: the copy has been frozen since it lost the
+/// connection, with the peer's disk UpToDate at that moment, and its
+/// generation is the peer's bitmap generation. All of:
+/// - the peer's bitmap generation is this copy's current one (the peer's
+///   copy is its direct child, not one found through the history);
+/// - this copy is not flagged crashed-primary (its bits would include the
+///   activity log);
+/// - the kernel log shows the state change that lost the connection freezing
+///   this copy with the peer's disk UpToDate, and no resume and no new data
+///   generation since (`frozen_in_log`, see
+///   `suspended_since_last_disconnect`);
+/// - the copy is still suspended now (`live_suspended`).
+///
+/// In DRBD 9.2.16 a bit toward the peer on such a copy cannot stand for a
+/// write completed from this copy alone: a local write still waiting for
+/// the peer when the link was lost keeps its completion suspended until a
+/// resume (none since), a write while disconnected needs I/O running (it
+/// never ran), and a write the peer refused (a negative ack: the peer's disk
+/// failed or detached) leaves the peer's disk not UpToDate until a resync
+/// from this copy clears the bit. Other bits (a resync or peer write cut
+/// off by the loss, an out-of-sync notice from the peer) stand for data the
+/// peer has. Pure.
+fn frozen_bits_only(
+    h: &crate::drbd::HandshakeGen,
+    live_suspended: bool,
+    frozen_in_log: bool,
+) -> bool {
+    live_suspended
+        && frozen_in_log
+        && same_gen(h.peer.bitmap, h.local.current)
+        && !h.local.crashed_primary()
+}
+
+/// DRBD's line for a change of a resource's I/O suspension.
+const SUSP_IO: &str = "susp-io( ";
+/// DRBD's line for a new data generation.
+const NEW_CURRENT_UUID: &str = "new current UUID";
+/// The peer's disk UpToDate before a state change.
+const PEER_DISK_WAS_UP_TO_DATE: &str = "pdsk( UpToDate -> ";
+
+/// The (from, to) of a `susp-io( from -> to )` line, each a comma list of
+/// reasons or `no`.
+fn susp_io_transition(line: &str) -> Option<(&str, &str)> {
+    let rest = &line[line.find(SUSP_IO)? + SUSP_IO.len()..];
+    let (from, rest) = rest.split_once(" -> ")?;
+    let (to, _) = rest.split_once(" )")?;
+    Some((from.trim(), to.trim()))
+}
+
+/// Whether the kernel log shows `resource` suspended continuously since its
+/// last loss of a Connected link, the peer's disk UpToDate at that loss. DRBD
+/// prints one state change's lines in order, the resource's, then the
+/// connection's, then the device's: the change that lost the link must read
+/// `susp-io( no -> ...fencing )`, `conn( Connected -> ...`, then
+/// `pdsk( UpToDate -> ...`, consecutive among the lines read here. After it,
+/// no `susp-io` change to `no` and no new data generation. No such loss in
+/// the log (the ring wrapped past it, or the log could not be read), or a
+/// loss read any other way, is no proof. Only this resource's lines count, in
+/// the order of one read of the log. Pure.
+fn suspended_since_last_disconnect(log: &str, resource: &str) -> bool {
+    let forms = [
+        format!("drbd {resource} "),
+        format!("drbd {resource}/"),
+        format!("drbd {resource}:"),
+    ];
+    let lines: Vec<&str> = log
+        .lines()
+        .filter(|l| forms.iter().any(|f| l.contains(f.as_str())))
+        .filter(|l| {
+            l.contains(CONNECTED_LOST)
+                || l.contains(SUSP_IO)
+                || l.contains(NEW_CURRENT_UUID)
+                || l.contains("pdsk( ")
+        })
+        .collect();
+    let Some(lost) = lines.iter().rposition(|l| l.contains(CONNECTED_LOST)) else {
+        return false;
+    };
+    let froze = |l: &str| {
+        susp_io_transition(l)
+            .is_some_and(|(from, to)| from == "no" && to.split(',').any(|r| r == "fencing"))
+    };
+    let froze_at_loss = lost > 0 && froze(lines[lost - 1]);
+    let peer_up_to_date = lines
+        .get(lost + 1)
+        .is_some_and(|l| l.contains(PEER_DISK_WAS_UP_TO_DATE));
+    let after_ok = lines.get(lost + 2..).unwrap_or_default().iter().all(|l| {
+        !l.contains(NEW_CURRENT_UUID) && susp_io_transition(l).is_none_or(|(_, to)| to != "no")
+    });
+    froze_at_loss && peer_up_to_date && after_ok
+}
+
+/// The kernel-log lines `suspended_since_last_disconnect` reads, over the
+/// live log; None when it cannot be read. Bounded.
+#[cfg_attr(test, allow(dead_code))]
+async fn suspension_log() -> Option<String> {
+    crate::cmd::cmd_output_for(
+        "sh",
+        &[
+            "-c",
+            "dmesg | grep -F -e 'conn( Connected -> ' -e 'susp-io( ' -e 'new current UUID' -e 'pdsk( ' || true",
+        ],
+        10,
+    )
+    .await
+    .ok()
 }
 
 /// DRBD's refusal to resync as target while Primary.
@@ -10903,6 +11030,9 @@ pub struct StateMachine {
     arb_frozen_cache: Option<(std::time::Instant, bool)>,
     #[cfg(test)]
     test_refusals: Option<u64>,
+    /// Test hook: the kernel log `frozen_since_disconnect_in_log` reads.
+    #[cfg(test)]
+    test_suspension_log: Option<String>,
     /// Test hook: `newest_connected_lost_stamp` over the kernel log.
     #[cfg(test)]
     test_drop_stamp: f64,
@@ -12070,6 +12200,8 @@ impl StateMachine {
             #[cfg(test)]
             test_refusals: None,
             #[cfg(test)]
+            test_suspension_log: None,
+            #[cfg(test)]
             test_drop_stamp: 0.0,
             #[cfg(test)]
             test_refusal_stamp: 0.0,
@@ -12764,8 +12896,10 @@ impl StateMachine {
         self.plug_rerun = false;
         let config_path = "/etc/twinstor/twinstor.toml".to_string();
         let arbitrated = self.arbitrated;
+        // The cut itself is read in the task (see `loser_cut_held`).
+        let loser = self.own_target_cut_at.is_some() || self.yield_latched();
         self.plug_task = Some(tokio::spawn(async move {
-            plug_and_multipath(&config_path, arbitrated).await;
+            plug_and_multipath(&config_path, arbitrated, loser).await;
         }));
     }
 
@@ -14709,11 +14843,13 @@ impl StateMachine {
         };
         // recovery_tmo enforcement is a sysfs read/write, cheap enough to run
         // inline on every edge, so a leaving (dead) peer session fails fast.
+        let loser_cut = self.loser_cut_held().await;
         multipath::enforce_recovery_tmo(
             &local_ip,
             &peer_ip,
             &self.config.iscsi.target_iqn,
             self.arbitrated,
+            loser_cut,
         );
         // Arm the throttled path watchdog to re-probe on its next call (this same
         // tick) instead of after its 60-tick cadence.
@@ -14779,11 +14915,13 @@ impl StateMachine {
         // Re-asserted every round: the XCP-ng stack resets the session
         // recovery timeout on PBD plug, silently re-widening the failure
         // detection window past the XHA budget.
+        let loser_cut = self.loser_cut_held().await;
         multipath::enforce_recovery_tmo(
             &local_ip,
             &peer_ip,
             &self.config.iscsi.target_iqn,
             self.arbitrated,
+            loser_cut,
         );
 
         let health = multipath::probe(&local_ip, &peer_ip).await;
@@ -29523,6 +29661,45 @@ impl StateMachine {
         })
     }
 
+    /// Whether this host is the arbitrated loser of the split behind its
+    /// full portal cut (see `loser_cut_held`): its own cut of this daemon
+    /// life, or the loser verdict latched with the full cut found in place
+    /// (a daemon restarted behind it).
+    async fn loser_cut_held(&self) -> bool {
+        let loser = self.own_target_cut_at.is_some() || self.yield_latched();
+        if !self.arbitrated || !loser {
+            return false;
+        }
+        loser_cut_held(self.arbitrated, loser, self.own_portal_fully_cut().await)
+    }
+
+    /// The arbitrated loser's own loopback session, once its portal is
+    /// fully cut: give up after the short recovery timeout instead of the
+    /// keeper wait (see `multipath::recovery_secs`). A failed write is logged
+    /// and changes nothing else.
+    async fn shorten_loopback_recovery(&mut self) {
+        let peer_ip = self.config.network.peer_address.to_string();
+        if self.local_storage_ip.is_none() {
+            self.local_storage_ip = multipath::local_ip_toward(&peer_ip).await;
+        }
+        let Some(local_ip) = self.local_storage_ip.clone() else {
+            warn!(
+                heal_event = "loser_loopback_recovery_tmo",
+                reason = "local_address_unknown",
+                "arbitrated loser: this host's storage address is unknown; its own iSCSI session \
+                   keeps its recovery timeout"
+            );
+            return;
+        };
+        multipath::enforce_recovery_tmo(
+            &local_ip,
+            &peer_ip,
+            &self.config.iscsi.target_iqn,
+            self.arbitrated,
+            true,
+        );
+    }
+
     /// Whether this host's iSCSI portal is fully cut (its own loopback
     /// included); `None` when iptables cannot tell.
     async fn own_portal_fully_cut(&self) -> Option<bool> {
@@ -30259,7 +30436,7 @@ impl StateMachine {
                     // holding the rest of it is cheaper than the fallbacks.
                     if let Some(h) = hs.as_ref()
                         && matches!(claim, Some(ForkClaim::FrozenGuests(_)))
-                        && yielded_copy_behind_peer(h, self.drbd.local_current_uuid().await)
+                        && yielded_copy_behind_peer(h, self.drbd.local_current_uuid().await, false)
                         && (self.frozen_since.is_some_and(|t| {
                             t.elapsed() + FREEZE_BEHIND_XAPI_MARGIN >= self.freeze_budget
                         }) || self.local_xapi_answers().await
@@ -30565,7 +30742,20 @@ impl StateMachine {
                 return false;
             };
             let current = self.drbd.local_current_uuid().await;
-            if !yielded_copy_behind_peer(&hs, current) {
+            // Bits of its own stand only on a copy frozen since it lost the
+            // connection, in the peer's bitmap generation (see
+            // `frozen_bits_only`); the kernel log and the live state are read
+            // only then.
+            let frozen_bits = hs.local.bits > 0 && {
+                let live_suspended = self
+                    .drbd
+                    .status()
+                    .await
+                    .is_ok_and(|s| s.suspended_user || s.suspended_fencing);
+                let frozen_in_log = live_suspended && self.frozen_since_disconnect_in_log().await;
+                frozen_bits_only(&hs, live_suspended, frozen_in_log)
+            };
+            if !yielded_copy_behind_peer(&hs, current, frozen_bits) {
                 if self
                     .log_pace
                     .due("arb_yield_not_behind", Duration::from_secs(60))
@@ -30577,7 +30767,8 @@ impl StateMachine {
                           local_bits = hs.local.bits, peer_flags = hs.peer.flags,
                           verdict = ?freshness_verdict(&hs), incident = ?self.incident_id,
                           "arbitrated yield: this copy is not merely behind the peer's (a fork, \
-                           an older handshake, or bits of its own); the split-brain path decides");
+                           an older handshake, or bits of its own on a copy not proven frozen \
+                           since it lost the connection); the split-brain path decides");
                 }
                 self.arb_yield_hold_since = None;
                 self.arb_yield_xapi_wait_since = None;
@@ -30661,6 +30852,17 @@ impl StateMachine {
                 // An attempt like the StandAlone path's own: paced as one.
                 self.sa_reconnect_attempted = true;
                 return true;
+            }
+            if frozen_bits {
+                warn!(heal_event = "arb_yield_frozen_bits", local_bits = hs.local.bits,
+                      local_current = %format!("{:016X}", hs.local.current),
+                      peer_bitmap = %format!("{:016X}", hs.peer.bitmap),
+                      incident = ?self.incident_id,
+                      "arbitrated yield: this copy has out-of-sync bits of its own, but it has been \
+                       frozen since it lost the connection (the peer's disk UpToDate then, no resume \
+                       and no new generation since) and the peer's copy is its direct child: it \
+                       acknowledged nothing the peer lacks, and the resync from the peer replaces \
+                       those blocks");
             }
             warn!(heal_event = "arb_yield_step_down",
                   local_current = %format!("{:016X}", hs.local.current),
@@ -31145,6 +31347,10 @@ impl StateMachine {
                   "split-brain loser: this host's iSCSI target is cut off from every initiator \
                    before its frozen I/O is lifted, so nothing written to this copy from now on \
                    is acknowledged to anyone");
+            // Arbitrated: the cut covers this host's own loopback session too.
+            if self.arbitrated {
+                self.shorten_loopback_recovery().await;
+            }
         } else {
             warn!(heal_event = "loser_target_cut_failed", incident = ?self.incident_id,
                   "split-brain loser: could not cut this host's iSCSI target off; retrying at the \
@@ -31872,6 +32078,17 @@ impl StateMachine {
     /// The "SyncTarget, but I am primary" refusals logged since this
     /// resource's last loss of a Connected link
     /// (`refusals_since_last_disconnect`); fixed in tests.
+    /// `suspended_since_last_disconnect` over the live kernel log, for this
+    /// resource; false when the log cannot be read.
+    async fn frozen_since_disconnect_in_log(&self) -> bool {
+        let resource = format!("twinstor-{}", self.config.storage.drbd_resource);
+        #[cfg(test)]
+        let log = self.test_suspension_log.clone();
+        #[cfg(not(test))]
+        let log = suspension_log().await;
+        log.is_some_and(|l| suspended_since_last_disconnect(&l, &resource))
+    }
+
     async fn refusals_this_episode(&self) -> Option<u64> {
         #[cfg(test)]
         {
@@ -33965,7 +34182,7 @@ impl StateMachine {
                         "stop the listed VMs on this host (it then completes by itself), or stop the daemon and run `twinstor discard-and-resync` here"
                     }
                     crate::loser_boundary::Step::Dom0Job => {
-                        "stop the job in this host's control domain that holds a disk on the SR; the host steps down once it has ended"
+                        "the host steps down once the job in its control domain that holds a disk on the SR has ended or been stopped; in fate-shared mode the job's I/O is frozen with this copy, and if it cannot be stopped pool HA resets the host when the wait outlasts its timeout"
                     }
                     _ => "see the alert for what blocks it, or stop the daemon and run `twinstor discard-and-resync` here",
                 }),
@@ -34001,7 +34218,14 @@ impl StateMachine {
         if !self.boundary_hold_alerted {
             let body = match side {
                 crate::loser_boundary::Side::Loser => {
-                    boundary_hold_alert_body(step, detail, &stopped, lineage)
+                    let suspended = self
+                        .drbd
+                        .status()
+                        .await
+                        .ok()
+                        .map(|s| s.suspended_user || s.suspended_fencing);
+                    let copy = held_copy(suspended, self.own_target_cut_at.is_some());
+                    boundary_hold_alert_body(step, detail, &stopped, lineage, self.arbitrated, copy)
                 }
                 crate::loser_boundary::Side::Winner => {
                     winner_boundary_hold_alert_body(step, detail, &stopped)
@@ -35390,8 +35614,7 @@ fn boundary_hold_reason(step: crate::loser_boundary::Step) -> (&'static str, &'s
         ),
         Step::Dom0Job => (
             "waits for a job in this host's control domain (dom0) that holds a disk on the SR",
-            "This host's copy stays frozen until that job ends or is stopped; stop it to let the \
-             host step down. If the wait outlasts the pool HA timeout, pool HA can fence this host.",
+            "This host's copy stays frozen until that job ends or is stopped.",
         ),
         Step::Record => (
             "could not record the VMs it stops durably",
@@ -35406,14 +35629,24 @@ fn boundary_hold_alert_body(
     detail: &str,
     stopped: &[crate::loser_boundary::GuestRef],
     lineage: bool,
+    arbitrated: bool,
+    copy: HeldCopy,
 ) -> String {
     if step == crate::loser_boundary::Step::Dom0Job {
+        let tail = if arbitrated {
+            "This host's copy stays frozen. The job reaches its disk through the peer's portal and \
+             runs on there: stop it to let this host step down. If the wait outlasts the pool HA \
+             timeout, pool HA can fence this host."
+        } else {
+            "This host's copy stays frozen, and the job's I/O is frozen with it. The host waits \
+             until the job ends or is stopped; if it cannot be stopped, pool HA resets this host \
+             when the wait outlasts its timeout. Nothing the job wrote since the freeze is \
+             acknowledged."
+        };
         return format!(
             "TwinStor split-brain: this host lost the resolution, but a job in its control domain \
              (dom0: an export, a backup, a copy or an import) holds a disk on the SR ({detail}). \
-             Nothing was discarded. This host's copy stays frozen and the host waits until that \
-             job ends or is stopped: stop the job to let the host step down. If the wait outlasts \
-             the pool HA timeout, pool HA can fence this host."
+             Nothing was discarded. {tail}"
         );
     }
     let (blocked, completes) = boundary_hold_reason(step);
@@ -35432,15 +35665,56 @@ fn boundary_hold_alert_body(
             guest_names(stopped)
         )
     };
+    let serving = match copy {
+        HeldCopy::Frozen => {
+            "This node's copy stays frozen meanwhile: nothing completes on it, so it serves nobody. "
+        }
+        HeldCopy::Cut if arbitrated => {
+            "This node's portal is cut, its own loopback included, so its copy serves nobody \
+             meanwhile; what still runs on this host reaches the peer's copy through the peer's \
+             portal. "
+        }
+        HeldCopy::Cut => {
+            "This node's portal is cut off from the other hosts; this host's own I/O continues on \
+             its copy meanwhile. "
+        }
+        HeldCopy::Serving => "This node keeps serving its own copy meanwhile. ",
+        HeldCopy::Unknown => "",
+    };
     format!(
         "TwinStor split-brain: this node lost the resolution (both copies were written), but it \
          {blocked} (failed step: {}: {detail}). To avoid rolling disks back underneath running \
-         VMs, nothing was discarded: both copies are intact and this node keeps serving its own \
-         copy. {completes} To resolve by hand: force-shutdown every VM on this host that uses \
-         the TwinStor SR, stop the twinstor daemon on this node, run `twinstor \
-         discard-and-resync` here, then start the daemon again. {already}",
+         VMs, nothing was discarded: both copies are intact. {serving}{completes} To resolve by \
+         hand: force-shutdown every VM on this host that uses the TwinStor SR, stop the twinstor \
+         daemon on this node, run `twinstor discard-and-resync` here, then start the daemon \
+         again. {already}",
         step.as_str()
     )
+}
+
+/// What a holding loser's copy does meanwhile, for its hold alert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeldCopy {
+    /// Its I/O is suspended.
+    Frozen,
+    /// Not suspended, its portal cut (in fate-shared mode the cut spares this
+    /// host's own loopback).
+    Cut,
+    /// Not suspended and not cut.
+    Serving,
+    /// Its I/O state cannot be read.
+    Unknown,
+}
+
+/// `HeldCopy` from the copy's suspend state (`None`: unreadable) and
+/// whether this host's portal is cut. Pure.
+fn held_copy(suspended: Option<bool>, cut: bool) -> HeldCopy {
+    match suspended {
+        Some(true) => HeldCopy::Frozen,
+        Some(false) if cut => HeldCopy::Cut,
+        Some(false) => HeldCopy::Serving,
+        None => HeldCopy::Unknown,
+    }
 }
 
 /// Sent when a discard round flips to winner after the discard alert went out.
@@ -36456,7 +36730,7 @@ async fn survivor_ha_reset_with(
     }
 }
 
-async fn plug_and_multipath(config_path: &str, arbitrated: bool) {
+async fn plug_and_multipath(config_path: &str, arbitrated: bool, loser: bool) {
     info!("plug_and_multipath: starting iSCSI discovery and PBD setup");
     let config = match crate::config::Config::load(std::path::Path::new(config_path)) {
         Ok(c) => c,
@@ -36545,7 +36819,18 @@ async fn plug_and_multipath(config_path: &str, arbitrated: bool) {
         multipath::configure_local_prio(local_ip.as_deref(), &peer_ip).await;
     }
     if let Some(local) = local_ip.as_deref() {
-        multipath::enforce_recovery_tmo(local, &peer_ip, &config.iscsi.target_iqn, arbitrated);
+        let full_cut = if arbitrated && loser {
+            crate::iscsi::full_portal_cut_present(port).await
+        } else {
+            None
+        };
+        multipath::enforce_recovery_tmo(
+            local,
+            &peer_ip,
+            &config.iscsi.target_iqn,
+            arbitrated,
+            loser_cut_held(arbitrated, loser, full_cut),
+        );
     }
 
     info!("plug_and_multipath: checking for unplugged PBDs");
@@ -47383,6 +47668,7 @@ Domain-0-clone                               9  1024     1     -b----      10.0
             owed: Vec::new(),
             leaked: Vec::new(),
             on_winner: Vec::new(),
+            stopped_taps: Vec::new(),
         };
         store.save(&r).unwrap();
         assert!(!boundary_owns_host_enable(&path), "nothing owned");
@@ -51127,13 +51413,15 @@ poll_interval_ms = 10
         sm.resolve_split_brain().await;
         let calls = fake.calls();
         // (This fake has no hypervisor binding: the `xl destroy` path. The
-        // last scan is the check right after the discard.)
+        // stopped guests' tapdisks are recorded before it. The last scan is
+        // the check right after the discard.)
         assert_eq!(
-            &calls[..13],
+            &calls[..14],
             [
                 "list",
                 "disable",
                 "scan",
+                "snapshot",
                 "poweroff unavailable",
                 "xapi-shutdown web,db",
                 "destroy web,db",
@@ -51201,29 +51489,29 @@ poll_interval_ms = 10
     fn a_yielded_copy_is_behind_only_on_a_live_unforked_handshake() {
         let live = Some(0x7266_27B9_52C8_F8A6);
         let hs = arb_behind();
-        assert!(yielded_copy_behind_peer(&hs, live));
+        assert!(yielded_copy_behind_peer(&hs, live, false));
         assert!(
-            yielded_copy_behind_peer(&hs, Some(0x7266_27B9_52C8_F8A7)),
+            yielded_copy_behind_peer(&hs, Some(0x7266_27B9_52C8_F8A7), false),
             "bit 0 is not a generation"
         );
         assert!(
-            !yielded_copy_behind_peer(&hs, None),
+            !yielded_copy_behind_peer(&hs, None, false),
             "an unreadable generation never counts"
         );
         assert!(
-            !yielded_copy_behind_peer(&hs, Some(0xABC0)),
+            !yielded_copy_behind_peer(&hs, Some(0xABC0), false),
             "a handshake from an earlier generation"
         );
         let mut wrote = hs;
         wrote.local.bits = 1;
         assert!(
-            !yielded_copy_behind_peer(&wrote, live),
+            !yielded_copy_behind_peer(&wrote, live, false),
             "a write here the peer lacks"
         );
         let mut inconsistent = hs;
         inconsistent.peer.flags |= UUID_FLAG_INCONSISTENT;
         assert!(
-            !yielded_copy_behind_peer(&inconsistent, live),
+            !yielded_copy_behind_peer(&inconsistent, live, false),
             "the peer's copy is not a sync source"
         );
         let mut ahead = crate::drbd::HandshakeGen {
@@ -51232,23 +51520,282 @@ poll_interval_ms = 10
         };
         ahead.local.bits = 0;
         assert!(
-            !yielded_copy_behind_peer(&ahead, Some(hs.peer.current)),
+            !yielded_copy_behind_peer(&ahead, Some(hs.peer.current), false),
             "this copy is the newer one"
         );
         let same = crate::drbd::HandshakeGen {
             local: hs.local,
             peer: hs.local,
         };
-        assert!(!yielded_copy_behind_peer(&same, live), "nothing to resync");
+        assert!(
+            !yielded_copy_behind_peer(&same, live, false),
+            "nothing to resync"
+        );
         let fork = wedge_fork();
         assert!(
-            !yielded_copy_behind_peer(&fork, Some(fork.local.current)),
+            !yielded_copy_behind_peer(&fork, Some(fork.local.current), false),
             "a true fork is the resolver's"
         );
     }
 
     /// An arbitrated node frozen by its own yield: Primary, StandAlone after
     /// an aborted reconnect, no split-brain marker, the `arb_behind` handshake.
+    /// The non-keeper's kernel log in the arbitrated rig's stuck run
+    /// (2026-12-15, P4), verbatim: the link loss froze the copy in the same
+    /// state change, the fence-peer handler added its user hold, and every
+    /// reconnect read the copy as behind the peer's with one bit of its own.
+    const P4_KERNEL_LOG: &str = "\
+[ 5221.558855] drbd twinstor-data twinstor-1: meta connection shut down by peer.
+[ 5221.558865] drbd twinstor-data: susp-io( no -> fencing )
+[ 5221.558868] drbd twinstor-data twinstor-1: conn( Connected -> NetworkFailure ) peer( Primary -> Unknown )
+[ 5221.558870] drbd twinstor-data/0 drbd0 twinstor-1: pdsk( UpToDate -> DUnknown ) repl( Established -> Off )
+[ 5221.558897] drbd twinstor-data twinstor-1: sock was shut down by peer
+[ 5221.592786] drbd twinstor-data twinstor-1: Connection closed
+[ 5221.592881] drbd twinstor-data twinstor-1: helper command: /sbin/drbdadm fence-peer
+[ 5221.595254] drbd twinstor-data twinstor-1: conn( NetworkFailure -> Unconnected ) [disconnected]
+[ 5221.595261] drbd twinstor-data twinstor-1: conn( Unconnected -> Connecting ) [connecting]
+[ 5221.745723] twinstor-fence-peer hold twinstor-data 601607 1797357743236002420
+[ 5221.751468] drbd twinstor-data: susp-io( fencing -> user,fencing ) [suspend-io]
+[ 5493.293636] drbd twinstor-data twinstor-1: conn( StandAlone -> Unconnected ) [connect]
+[ 5493.293714] drbd twinstor-data twinstor-1: conn( Unconnected -> Connecting ) [connecting]
+[ 5493.822332] drbd twinstor-data twinstor-1: Handshake to peer 0 successful: Agreed network protocol version 123
+[ 5493.855595] drbd twinstor-data: Preparing remote state change 1544755825: 0->1 role( Primary ) conn( Connected )
+[ 5493.883629] drbd twinstor-data/0 drbd0 twinstor-1: drbd_sync_handshake:
+[ 5493.883632] drbd twinstor-data/0 drbd0 twinstor-1: self 306A00FD9D3E5F78:0000000000000000:841DF00998876212:9299C799AC682204 bits:1 flags:120
+[ 5493.883633] drbd twinstor-data/0 drbd0 twinstor-1: peer 9BD773A0F2C650CD:306A00FD9D3E5F79:841DF00998876212:9E270242E81E4B6E bits:694 flags:1120
+[ 5493.883635] drbd twinstor-data/0 drbd0 twinstor-1: uuid_compare()=target-use-bitmap by rule=bitmap-peer
+[ 5493.883636] drbd twinstor-data/0 drbd0 twinstor-1: I shall become SyncTarget, but I am primary!
+[ 5493.883869] drbd twinstor-data twinstor-1: Aborting remote state change 1544755825
+[ 5493.883901] drbd twinstor-data twinstor-1: conn( Connecting -> Disconnecting ) [receive-disconnect]
+[ 5493.916414] drbd twinstor-data twinstor-1: Connection closed
+[ 5493.918950] drbd twinstor-data twinstor-1: conn( Disconnecting -> StandAlone ) [disconnected]
+[ 5494.094532] drbd twinstor-data twinstor-1: helper command: /sbin/drbdadm fence-peer exit code 1 (0x100)
+[ 5494.094540] drbd twinstor-data twinstor-1: fence-peer helper broken, returned 1
+";
+
+    /// `P4_KERNEL_LOG` with `extra` inserted right after the user hold.
+    fn p4_log_with(extra: &str) -> String {
+        let at = P4_KERNEL_LOG.find("[ 5493.293636]").unwrap();
+        format!("{}{extra}{}", &P4_KERNEL_LOG[..at], &P4_KERNEL_LOG[at..])
+    }
+
+    #[test]
+    fn a_copy_frozen_since_the_disconnect_with_bits_of_its_own_is_behind() {
+        const RES: &str = "twinstor-data";
+        let hs = crate::drbd::parse_handshake_gen(P4_KERNEL_LOG, RES).expect("P4 handshake");
+        assert_eq!(hs.local.bits, 1);
+        let live = Some(0x306A_00FD_9D3E_5F78);
+        let frozen = suspended_since_last_disconnect(P4_KERNEL_LOG, RES);
+        assert!(frozen, "frozen by the state change that lost the link");
+        // The rig's shape: behind, one bit of its own on a copy frozen since
+        // the loss.
+        assert!(yielded_copy_behind_peer(
+            &hs,
+            live,
+            frozen_bits_only(&hs, true, frozen)
+        ));
+        // Without the proof the bits still hold the step back, as before.
+        assert!(!yielded_copy_behind_peer(&hs, live, false));
+        // The peer's copy descends from this one only through its history.
+        let mut via_history = hs;
+        via_history.peer.bitmap = 0x1111_0000_0000_0000;
+        via_history.peer.history[0] = 0x306A_00FD_9D3E_5F79;
+        assert_eq!(
+            freshness_verdict(&via_history),
+            (FreshnessVerdict::Discard, false)
+        );
+        assert!(!frozen_bits_only(&via_history, true, frozen));
+        assert!(!yielded_copy_behind_peer(
+            &via_history,
+            live,
+            frozen_bits_only(&via_history, true, frozen)
+        ));
+        // Flagged crashed-primary: its bits include the activity log.
+        let mut crashed = hs;
+        crashed.local.flags |= crate::drbd::UUID_FLAG_CRASHED_PRIMARY;
+        assert!(!frozen_bits_only(&crashed, true, frozen));
+        // No longer suspended now.
+        assert!(!frozen_bits_only(&hs, false, frozen));
+        // The kernel log disproves (or cannot prove) the freeze.
+        let resumed = p4_log_with(
+            "[ 5965.677601] drbd twinstor-data/0 drbd0: new current UUID: 480EA2C5291A9E27 weak: FFFFFFFFFFFFFFFD\n\
+[ 5965.677610] drbd twinstor-data: susp-io( user,fencing -> no ) [resume-io]\n",
+        );
+        let resumed_and_frozen_again = p4_log_with(
+            "[ 5300.000001] drbd twinstor-data: susp-io( user,fencing -> no ) [resume-io]\n\
+[ 5300.100001] drbd twinstor-data: susp-io( no -> user ) [suspend-io]\n",
+        );
+        let new_generation = p4_log_with(
+            "[ 5300.000001] drbd twinstor-data/0 drbd0: new current UUID: 480EA2C5291A9E27 weak: FFFFFFFFFFFFFFFD\n",
+        );
+        let no_disconnect: String = P4_KERNEL_LOG
+            .lines()
+            .filter(|l| !l.contains("conn( Connected -> "))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let not_frozen_at_loss: String = P4_KERNEL_LOG
+            .lines()
+            .filter(|l| !l.contains("susp-io( no -> fencing )"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let peer_disk_not_up_to_date = P4_KERNEL_LOG.replace(
+            "pdsk( UpToDate -> DUnknown )",
+            "pdsk( Outdated -> DUnknown )",
+        );
+        for (log, why) in [
+            (resumed.as_str(), "resumed after the disconnect"),
+            (
+                resumed_and_frozen_again.as_str(),
+                "a resume, then a new suspend, after the disconnect",
+            ),
+            (
+                new_generation.as_str(),
+                "a new generation after the disconnect",
+            ),
+            (
+                no_disconnect.as_str(),
+                "the disconnect is no longer in the log",
+            ),
+            (
+                not_frozen_at_loss.as_str(),
+                "the loss of the link did not freeze it",
+            ),
+            (
+                peer_disk_not_up_to_date.as_str(),
+                "the peer's disk was not UpToDate at the loss",
+            ),
+            ("", "an empty or unreadable log"),
+        ] {
+            assert!(!suspended_since_last_disconnect(log, RES), "{why}");
+            let frozen = suspended_since_last_disconnect(log, RES);
+            assert!(
+                !yielded_copy_behind_peer(&hs, live, frozen_bits_only(&hs, true, frozen)),
+                "{why}"
+            );
+        }
+        // Another resource's lines never count.
+        assert!(!suspended_since_last_disconnect(
+            P4_KERNEL_LOG,
+            "twinstor-other"
+        ));
+        // The parsed transition.
+        assert_eq!(
+            susp_io_transition("[ 1.0] drbd r: susp-io( user,fencing -> no ) [resume-io]"),
+            Some(("user,fencing", "no"))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn arb_yield_with_bits_on_a_copy_frozen_since_the_loss_steps_down() {
+        // One bit of its own on a copy proven frozen since it lost the
+        // connection: the step-down runs. Without the proof it is left to the
+        // paths after it, as before.
+        for (log, steps) in [(Some(P4_KERNEL_LOG.to_string()), true), (None, false)] {
+            let fake =
+                std::sync::Arc::new(crate::loser_boundary::fake::FakeGuests::with_guests(vec![
+                    lb_guest(1, "web"),
+                ]));
+            let tag = if steps {
+                "arby-frozen-bits"
+            } else {
+                "arby-frozen-bits-unproven"
+            };
+            let (mut sm, drbd) =
+                arb_yield_machine(tag, fake, std::sync::Arc::new(AtomicBool::new(false)));
+            let mut hs = arb_behind();
+            hs.local.bits = 1;
+            drbd.set_handshake(Some(hs));
+            sm.test_peer_portal = true;
+            sm.test_suspension_log = log;
+            let status = drbd.status.lock().unwrap().clone();
+            assert_eq!(sm.arbitrated_yield_step(&status).await, steps, "{tag}");
+            assert_eq!(
+                drbd.calls().contains(&"connect_discard"),
+                steps,
+                "{tag}: {:?}",
+                drbd.calls()
+            );
+            arb_yield_cleanup(&sm);
+        }
+    }
+
+    #[test]
+    fn the_loser_cut_is_held_only_for_the_arbitrated_loser_behind_its_full_cut() {
+        assert!(loser_cut_held(true, true, Some(true)));
+        assert!(!loser_cut_held(true, true, Some(false)), "cut lifted");
+        assert!(!loser_cut_held(true, true, None), "cut unknown");
+        assert!(
+            !loser_cut_held(true, false, Some(true)),
+            "not the loser (the keeper)"
+        );
+        assert!(!loser_cut_held(false, true, Some(true)), "fate-shared");
+    }
+
+    #[tokio::test]
+    async fn a_daemon_restarted_behind_the_loser_cut_keeps_the_loopback_short() {
+        // A restarted daemon: no cut of its own this life, the loser latch on
+        // disk and the full cut still in place.
+        let fake = std::sync::Arc::new(crate::loser_boundary::fake::FakeGuests::default());
+        let (mut sm, _drbd) = arb_yield_machine(
+            "restart-behind-cut",
+            fake,
+            std::sync::Arc::new(AtomicBool::new(false)),
+        );
+        sm.own_target_cut_at = None;
+        write_fork_record(&sm.latch_path, Some(0x7266_27B9_52C8_F8A6));
+        sm.test_full_cut = Some(true);
+        assert!(sm.loser_cut_held().await);
+        // The cut lifted (or unknown): the keeper wait again.
+        sm.test_full_cut = Some(false);
+        assert!(!sm.loser_cut_held().await);
+        sm.test_full_cut = None;
+        assert!(!sm.loser_cut_held().await);
+        // No loser verdict: never, cut or not.
+        sm.test_full_cut = Some(true);
+        let _ = std::fs::remove_file(&sm.latch_path);
+        assert!(!sm.loser_cut_held().await);
+        // This life's own cut counts with the latch gone.
+        sm.own_target_cut_at = Some(std::time::Instant::now());
+        assert!(sm.loser_cut_held().await);
+        // Fate-shared: never.
+        sm.arbitrated = false;
+        assert!(!sm.loser_cut_held().await);
+        arb_yield_cleanup(&sm);
+    }
+
+    #[test]
+    fn a_held_loser_alert_says_what_its_copy_does_meanwhile() {
+        use crate::loser_boundary::Step;
+        assert_eq!(held_copy(Some(true), true), HeldCopy::Frozen);
+        assert_eq!(held_copy(Some(true), false), HeldCopy::Frozen);
+        assert_eq!(held_copy(Some(false), true), HeldCopy::Cut);
+        assert_eq!(held_copy(Some(false), false), HeldCopy::Serving);
+        assert_eq!(held_copy(None, true), HeldCopy::Unknown);
+        let body = |arbitrated, copy| {
+            boundary_hold_alert_body(Step::Tapdisks, "x", &[], false, arbitrated, copy)
+        };
+        for arbitrated in [false, true] {
+            let f = body(arbitrated, HeldCopy::Frozen);
+            assert!(
+                f.contains("stays frozen") && !f.contains("keeps serving"),
+                "{f}"
+            );
+        }
+        let ca = body(true, HeldCopy::Cut);
+        assert!(
+            ca.contains("own loopback included") && !ca.contains("keeps serving"),
+            "{ca}"
+        );
+        let cf = body(false, HeldCopy::Cut);
+        assert!(
+            cf.contains("own I/O continues") && !cf.contains("keeps serving"),
+            "{cf}"
+        );
+        assert!(body(false, HeldCopy::Serving).contains("keeps serving its own copy"));
+        let u = body(true, HeldCopy::Unknown);
+        assert!(!u.contains("keeps serving") && !u.contains("  "), "{u}");
+    }
+
     fn arb_yield_machine(
         tag: &str,
         guests: std::sync::Arc<crate::loser_boundary::fake::FakeGuests>,
@@ -52847,6 +53394,7 @@ poll_interval_ms = 10
                 }],
                 leaked: Vec::new(),
                 on_winner: Vec::new(),
+                stopped_taps: Vec::new(),
             })
             .unwrap();
         sm.boundary_restart_pending = std::path::Path::new(&sm.boundary_path).exists();
@@ -52984,6 +53532,7 @@ poll_interval_ms = 10
                 }],
                 leaked: Vec::new(),
                 on_winner: Vec::new(),
+                stopped_taps: Vec::new(),
             })
             .unwrap();
         sm.boundary_defer_restarts();
@@ -53031,23 +53580,53 @@ poll_interval_ms = 10
             uuid: "00000001-0000-4000-8000-000000000000".into(),
             name: "db".into(),
         }];
-        let h = boundary_hold_alert_body(Step::Dom0Job, detail, &stopped, false);
+        // Fate-shared: the job's I/O is frozen with this copy.
+        let h = boundary_hold_alert_body(
+            Step::Dom0Job,
+            detail,
+            &stopped,
+            false,
+            false,
+            HeldCopy::Frozen,
+        );
         assert!(h.contains("0b1c2d3e-0000-0000-0000-000000000005"), "{h}");
         assert!(
             h.contains("control domain") && h.contains("stays frozen"),
             "{h}"
         );
         assert!(
-            h.contains("ends or is stopped") && h.contains("fence this host"),
+            h.contains("I/O is frozen with it") && h.contains("resets this host"),
             "{h}"
         );
-        for wrong in [
-            "stopped VMs",
-            "keeps serving",
-            "by itself",
-            "Already stopped",
-        ] {
-            assert!(!h.contains(wrong), "{wrong}: {h}");
+        assert!(h.contains("Nothing the job wrote since the freeze is acknowledged"));
+        assert!(
+            !h.contains("stop it to let"),
+            "no promise that stopping helps: {h}"
+        );
+        // Arbitrated, outside the gate: the job runs on through the peer's
+        // portal, and stopping it does let the host step down.
+        let a = boundary_hold_alert_body(
+            Step::Dom0Job,
+            detail,
+            &stopped,
+            false,
+            true,
+            HeldCopy::Frozen,
+        );
+        assert!(
+            a.contains("peer's portal") && a.contains("stop it to let"),
+            "{a}"
+        );
+        assert!(!a.contains("Nothing the job wrote"), "{a}");
+        for h in [&h, &a] {
+            for wrong in [
+                "stopped VMs",
+                "keeps serving",
+                "by itself",
+                "Already stopped",
+            ] {
+                assert!(!h.contains(wrong), "{wrong}: {h}");
+            }
         }
         let (blocked, completes) = boundary_hold_reason(Step::Dom0Job);
         assert!(blocked.contains("control domain"), "{blocked}");
@@ -53071,7 +53650,14 @@ poll_interval_ms = 10
             "{b}"
         );
         use crate::loser_boundary::Step;
-        let h = boundary_hold_alert_body(Step::ConfirmStopped, "still running: db", &stopped, true);
+        let h = boundary_hold_alert_body(
+            Step::ConfirmStopped,
+            "still running: db",
+            &stopped,
+            true,
+            false,
+            HeldCopy::Serving,
+        );
         assert!(
             h.contains("nothing was discarded")
                 && h.contains("still running: db")
@@ -53080,14 +53666,28 @@ poll_interval_ms = 10
                 && h.contains("once those VMs are stopped"),
             "{h}"
         );
-        let u = boundary_hold_alert_body(Step::LocalScan, "y", &stopped, false);
+        let u = boundary_hold_alert_body(
+            Step::LocalScan,
+            "y",
+            &stopped,
+            false,
+            false,
+            HeldCopy::Frozen,
+        );
         assert!(
             u.contains("kept stopped because the divergence could not be read")
                 && u.contains("stopping the VMs does not help")
                 && !u.contains("once those VMs are stopped"),
             "{u}"
         );
-        let r = boundary_hold_alert_body(Step::Record, "disk full", &[], true);
+        let r = boundary_hold_alert_body(
+            Step::Record,
+            "disk full",
+            &[],
+            true,
+            false,
+            HeldCopy::Unknown,
+        );
         assert!(
             r.contains("/var/lib/twinstor is writable")
                 && !r.contains("once those VMs are stopped"),
@@ -55038,7 +55638,7 @@ poll_interval_ms = 10
                 unparsed += 1;
                 continue;
             };
-            let behind = yielded_copy_behind_peer(&h, Some(h.local.current));
+            let behind = yielded_copy_behind_peer(&h, Some(h.local.current), false);
             *counts.entry((verdict.to_string(), behind)).or_default() += 1;
             if behind && !verdict.starts_with("target-") {
                 bad.push(format!("{verdict}: {dmesg}"));
@@ -55098,15 +55698,19 @@ poll_interval_ms = 10
     #[test]
     fn a_frozen_copy_merely_behind_the_peer_is_told_apart_from_the_one_ahead() {
         let h = behind_pair();
-        assert!(yielded_copy_behind_peer(&h, Some(h.local.current)));
+        assert!(yielded_copy_behind_peer(&h, Some(h.local.current), false));
         let ahead = crate::drbd::HandshakeGen {
             local: h.peer,
             peer: h.local,
         };
-        assert!(!yielded_copy_behind_peer(&ahead, Some(ahead.local.current)));
+        assert!(!yielded_copy_behind_peer(
+            &ahead,
+            Some(ahead.local.current),
+            false
+        ));
         // A true fork (both wrote) is neither.
         let f = wedge_fork();
-        assert!(!yielded_copy_behind_peer(&f, Some(f.local.current)));
+        assert!(!yielded_copy_behind_peer(&f, Some(f.local.current), false));
     }
 
     #[tokio::test(start_paused = true)]

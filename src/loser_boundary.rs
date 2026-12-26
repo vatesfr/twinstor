@@ -175,19 +175,27 @@ pub struct Record {
     /// these tapdisks, and an entry goes once its tapdisk is gone, or with
     /// the whole record when it retires at convergence.
     pub on_winner: Vec<OnWinner>,
+    /// The tapdisks backing the disks of the guests this episode's boundary
+    /// stopped, recorded while they still ran (their block backends then
+    /// name them). With the storage layer silent, a lift is allowed only
+    /// while every tapdisk on the SR is one of these (see [`lift_verdict`]).
+    pub stopped_taps: Vec<TapRef>,
 }
 
-/// A dom0 consumer's tapdisk the loser boundary left open on the winner's
-/// copy: its VDI and the tapdisk's identity, so that only this very tapdisk
-/// is tolerated later.
+/// One tapdisk by identity: the VDI it serves, its process and its minor,
+/// so that only this very tapdisk matches later.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OnWinner {
+pub struct TapRef {
     pub vdi: String,
     pub pid: u32,
     pub minor: u32,
 }
 
-impl OnWinner {
+/// A dom0 consumer's tapdisk the loser boundary left open on the winner's
+/// copy.
+pub type OnWinner = TapRef;
+
+impl TapRef {
     fn of(t: &Tapdisk) -> Option<Self> {
         Some(Self {
             vdi: vdi_in_path(&t.path)?,
@@ -226,6 +234,9 @@ impl Record {
         for o in &self.on_winner {
             s.push_str(&format!("onwinner={} {} {}\n", o.vdi, o.pid, o.minor));
         }
+        for t in &self.stopped_taps {
+            s.push_str(&format!("stoppedtap={} {} {}\n", t.vdi, t.pid, t.minor));
+        }
         s
     }
 
@@ -247,23 +258,12 @@ impl Record {
         let mut owed = Vec::new();
         let mut leaked = Vec::new();
         let mut on_winner = Vec::new();
+        let mut stopped_taps = Vec::new();
         for line in text.lines().filter(|l| !l.trim().is_empty()) {
             let (k, v) = line.split_once('=')?;
             match k {
-                "onwinner" => {
-                    let mut it = v.split(' ');
-                    let vdi = it.next()?;
-                    let pid = it.next()?.parse().ok()?;
-                    let minor = it.next()?.parse().ok()?;
-                    if !looks_like_uuid(vdi) || it.next().is_some() {
-                        return None;
-                    }
-                    on_winner.push(OnWinner {
-                        vdi: vdi.to_ascii_lowercase(),
-                        pid,
-                        minor,
-                    });
-                }
+                "stoppedtap" => stopped_taps.push(parse_tap_ref(v)?),
+                "onwinner" => on_winner.push(parse_tap_ref(v)?),
                 "leaked" => {
                     if !looks_like_uuid(v) {
                         return None;
@@ -320,6 +320,7 @@ impl Record {
             owed,
             leaked,
             on_winner,
+            stopped_taps,
         })
     }
 
@@ -334,6 +335,22 @@ impl Record {
             }
         }
     }
+}
+
+/// A record's `<vdi> <pid> <minor>` value.
+fn parse_tap_ref(v: &str) -> Option<TapRef> {
+    let mut it = v.split(' ');
+    let vdi = it.next()?;
+    let pid = it.next()?.parse().ok()?;
+    let minor = it.next()?.parse().ok()?;
+    if !looks_like_uuid(vdi) || it.next().is_some() {
+        return None;
+    }
+    Some(TapRef {
+        vdi: vdi.to_ascii_lowercase(),
+        pid,
+        minor,
+    })
 }
 
 fn same_uuid(a: &str, b: &str) -> bool {
@@ -488,6 +505,7 @@ impl Store {
             owed: Vec::new(),
             leaked: Vec::new(),
             on_winner: Vec::new(),
+            stopped_taps: Vec::new(),
         });
         for v in vdis {
             if !rec.leaked.iter().any(|x| same_uuid(x, v)) {
@@ -516,6 +534,7 @@ impl Store {
             owed: Vec::new(),
             leaked: Vec::new(),
             on_winner: Vec::new(),
+            stopped_taps: Vec::new(),
         });
         rec.host_disabled = true;
         self.save_unlocked(&rec)
@@ -731,6 +750,12 @@ pub trait GuestControl: Send + Sync {
     /// Every domid `xl list -v` lists on this host, in any state (shut down
     /// and dying included, dom0 included). Read locally.
     async fn present_domids(&self) -> Result<Vec<u32>, String>;
+    /// What the lift check falls back on when the storage layer cannot be
+    /// read: every tapdisk on the SR here (`tap-ctl list`, read locally).
+    async fn lift_attribution(&self) -> Result<LiftAttribution, String>;
+    /// The tapdisks backing the SR disks of these domains, read while they
+    /// still run: their block backends' `params` and `tap-ctl list`, locally.
+    async fn stop_snapshot(&self, domids: &[u32]) -> Result<Vec<TapRef>, String>;
     /// Ask XAPI to hard-stop these guests, without waiting for it: fired right
     /// after the hypervisor poweroff so XAPI records it as an intended
     /// shutdown (HA does not restart the guest by itself; the owed restart
@@ -1185,35 +1210,182 @@ async fn establish_with(
     out
 }
 
-/// Whether nothing on this host can acknowledge a write on this copy if its
-/// suspend is lifted now: no guest domain on the SR runs here (local scan;
-/// unreadable counts as "cannot tell", so no), and no domain is being built
-/// with an SR disk, as far as XAPI's storage layer shows. An unreadable
-/// storage layer does not refuse: the local scan is the evidence the
-/// direct-close fallback already trusts, and refusing would leave the
-/// stopped guests' handles frozen for good.
+/// What [`lift_verdict`] falls back on (see [`GuestControl::lift_attribution`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiftAttribution {
+    /// Every tapdisk on the SR on this host.
+    pub taps: Vec<Tapdisk>,
+}
+
+/// The lift check's answer, with the reason it refuses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiftVerdict {
+    Lift,
+    NoLift(String),
+}
+
+/// Whether this copy's suspend may be lifted now, from what was read: the
+/// local scan, the storage layer's datapaths, and (only when the storage
+/// layer could not be read) the SR's tapdisks against those recorded for the
+/// stopped guests before their poweroff.
+/// Nothing on this host may be able to receive the acknowledgement of a
+/// write completed on this copy:
+/// - (a) the local scan reads, and no guest domain on the SR runs here;
+/// - (b) the storage layer reads: no live datapath (a guest being built, or
+///   a non-guest consumer such as a dom0 export, backup or copy), except the
+///   dom0 jobs on `on_winner` that the arbitrated loser boundary leaves on
+///   the kept copy (that copy is fully cut, nobody is served from it, and
+///   their I/O goes to the peer's copy; every other caller passes none);
+/// - only when (b) cannot be read: every tapdisk on the SR is one recorded
+///   for the guests this episode's boundary stopped (`stopped`, read from
+///   their block backends while they still ran: same VDI, pid and minor). A
+///   tapdisk not in that set (a dom0 job, anything unknown) is not, and no
+///   recorded set, or an unreadable tapdisk list, is not either. After the
+///   poweroff the backends cannot vouch: xenopsd removes their `params`
+///   while the tapdisks are still open.
 ///
-/// Any live datapath refuses (a guest being built, or a non-guest consumer
-/// such as a dom0 export, backup or copy), except the non-guest consumers on
-/// `on_winner`: the dom0 jobs the loser boundary leaves on the kept copy
-/// (`dom0_job_on_winner`). That copy is fully cut, its own loopback
-/// included, so nobody is served from it, and those jobs' I/O goes to the
-/// peer's copy. Every other caller passes none. A guest's live datapath
-/// always refuses.
-pub async fn quiet_to_lift(ctl: &dyn GuestControl, on_winner: &[String]) -> bool {
-    match ctl.local_scan().await {
-        Ok(scan) if scan.on_sr.is_empty() => {}
-        _ => return false,
-    }
-    match ctl.datapaths(None).await {
-        Ok(dps) => {
-            dps.guest_live_vdis.is_empty()
-                && dps
-                    .live_vdis
-                    .iter()
-                    .all(|v| on_winner.iter().any(|f| same_uuid(f, v)))
+/// The fallback can permit a lift (b) cannot decide; it never overrides a
+/// refusal of (b). Pure.
+pub fn lift_verdict(
+    scan: &Result<LocalScan, String>,
+    dps: &Result<DpState, String>,
+    attribution: Option<&Result<LiftAttribution, String>>,
+    stopped: &[TapRef],
+    on_winner: &[String],
+) -> LiftVerdict {
+    match scan {
+        Ok(s) if s.on_sr.is_empty() => {}
+        Ok(_) => return LiftVerdict::NoLift("a guest domain on the SR runs here".into()),
+        Err(e) => {
+            return LiftVerdict::NoLift(format!("the local scan cannot be read ({e})"));
         }
-        Err(_) => true,
+    }
+    let read_error = match dps {
+        Ok(d) if !d.guest_live_vdis.is_empty() => {
+            return LiftVerdict::NoLift(format!(
+                "a guest domain is being built with a disk on the SR (VDI {})",
+                d.guest_live_vdis.join(", ")
+            ));
+        }
+        Ok(d) => {
+            let held: Vec<&String> = d
+                .live_vdis
+                .iter()
+                .filter(|v| !on_winner.iter().any(|f| same_uuid(f, v)))
+                .collect();
+            if held.is_empty() {
+                return LiftVerdict::Lift;
+            }
+            return LiftVerdict::NoLift(format!(
+                "VDI(s) {} are held by a live non-guest datapath (a job in the control domain)",
+                held.iter()
+                    .map(|v| v.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        Err(e) => e,
+    };
+    if stopped.is_empty() {
+        return LiftVerdict::NoLift(format!(
+            "the storage layer cannot be read ({read_error}), and no tapdisk of a guest stopped \
+             in this episode was recorded before its poweroff"
+        ));
+    }
+    match attribution {
+        None => LiftVerdict::NoLift(format!("the storage layer cannot be read ({read_error})")),
+        Some(Err(e)) => LiftVerdict::NoLift(format!(
+            "the storage layer cannot be read ({read_error}), and this host's tapdisks cannot be \
+             listed ({e})"
+        )),
+        Some(Ok(att)) => {
+            let unattributed: Vec<Tapdisk> = att
+                .taps
+                .iter()
+                .filter(|t| !stopped.iter().any(|r| r.is(t)))
+                .cloned()
+                .collect();
+            if unattributed.is_empty() {
+                LiftVerdict::Lift
+            } else {
+                LiftVerdict::NoLift(format!(
+                    "the storage layer cannot be read ({read_error}), and these tapdisks on the SR \
+                     are not the stopped guests' (recorded before their poweroff): {}",
+                    tapdisk_labels(&unattributed)
+                ))
+            }
+        }
+    }
+}
+
+/// How long the record of the guests' tapdisks may delay their poweroff. A
+/// slower read records nothing: the copy is then lifted only on a datapath
+/// read that answers.
+const STOP_SNAPSHOT_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long a failed datapath read may have taken and still be retried: a
+/// quick failure (a refused connection, an answer not understood) may pass;
+/// a read that timed out is not repeated, whose retry would outlast the
+/// boundary's teardown wait.
+const LIFT_READ_RETRY_IF_FASTER: std::time::Duration = std::time::Duration::from_secs(2);
+/// Pause before a retry, and the most retries.
+const LIFT_READ_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(500);
+const LIFT_READ_RETRIES: u32 = 2;
+
+/// Whether nothing on this host can acknowledge a write on this copy if its
+/// suspend is lifted now (see [`lift_verdict`]). Reads the local scan and the
+/// storage layer's datapaths; a failed datapath read is logged and retried
+/// while it fails quickly (`LIFT_READ_RETRY_IF_FASTER`), and when it still
+/// fails the SR's tapdisks decide against `stopped`, the stopped guests'
+/// tapdisks recorded before their poweroff. A refusal is logged with its
+/// reason.
+pub async fn quiet_to_lift(
+    ctl: &dyn GuestControl,
+    on_winner: &[String],
+    stopped: &[TapRef],
+) -> bool {
+    let scan = ctl.local_scan().await;
+    if !matches!(&scan, Ok(s) if s.on_sr.is_empty()) {
+        return false;
+    }
+    let mut attempt = 1;
+    let dps = loop {
+        let t0 = tokio::time::Instant::now();
+        let read = ctl.datapaths(None).await;
+        let Err(e) = &read else {
+            break read;
+        };
+        let quick = t0.elapsed() < LIFT_READ_RETRY_IF_FASTER;
+        warn!(heal_event = "lift_read_failed", attempt, error = %e,
+              took_ms = t0.elapsed().as_millis() as u64,
+              "the storage layer's datapaths cannot be read for the lift check");
+        if !quick || attempt > LIFT_READ_RETRIES {
+            break read;
+        }
+        attempt += 1;
+        tokio::time::sleep(LIFT_READ_RETRY_PAUSE).await;
+    };
+    let attribution = if dps.is_err() {
+        Some(ctl.lift_attribution().await)
+    } else {
+        None
+    };
+    match lift_verdict(&scan, &dps, attribution.as_ref(), stopped, on_winner) {
+        LiftVerdict::Lift => {
+            if attribution.is_some() {
+                info!(
+                    heal_event = "lift_attributed",
+                    "the storage layer cannot be read, but every tapdisk on the SR here is one of \
+                       the stopped guests' (recorded before their poweroff): the lift may go ahead"
+                );
+            }
+            true
+        }
+        LiftVerdict::NoLift(why) => {
+            info!(heal_event = "lift_refused", reason = %why,
+                  "this copy's I/O stays suspended");
+            false
+        }
     }
 }
 
@@ -1323,9 +1495,17 @@ pub fn discard_precheck_verdict(
 #[derive(Default)]
 pub struct LiftBracket {
     lifted: std::sync::atomic::AtomicBool,
+    /// The stopped guests' tapdisks recorded for this episode (see
+    /// [`Record::stopped_taps`]).
+    stopped: std::sync::Mutex<Vec<TapRef>>,
 }
 
 impl LiftBracket {
+    /// The stopped guests' tapdisks the lift check may count on.
+    fn note_stopped(&self, taps: &[TapRef]) {
+        *self.stopped.lock().unwrap_or_else(|e| e.into_inner()) = taps.to_vec();
+    }
+
     /// Lift a suspend now, if there is one and nothing can acknowledge a
     /// write on this copy (see the type). A failed check never lifts.
     pub async fn lift_if_safe(&self, ctl: &dyn GuestControl) {
@@ -1339,12 +1519,17 @@ impl LiftBracket {
         if self.lifted.load(Ordering::SeqCst) || ctl.io_suspended().await != Some(true) {
             return;
         }
-        if !quiet_to_lift(ctl, on_winner).await {
+        let stopped = self
+            .stopped
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if !quiet_to_lift(ctl, on_winner, &stopped).await {
             info!(
                 heal_event = "loser_crash_boundary",
                 step = "resume_io",
-                "this copy's I/O stays suspended: a domain on this host runs or is being built \
-                   with an SR disk (or the local scan cannot be read)"
+                "this copy's I/O stays suspended: something on this host could still receive the \
+                   acknowledgement of a write on it (see lift_refused)"
             );
             return;
         }
@@ -1436,6 +1621,7 @@ async fn establish_inner(
                     .collect(),
                 leaked: p.leaked,
                 on_winner: Vec::new(),
+                stopped_taps: Vec::new(),
             }
         }
         None => Record {
@@ -1448,6 +1634,7 @@ async fn establish_inner(
             owed: Vec::new(),
             leaked: Vec::new(),
             on_winner: Vec::new(),
+            stopped_taps: Vec::new(),
         },
     };
     // The advisory XAPI calls run alongside the local scan and are cut off at
@@ -1567,7 +1754,43 @@ async fn establish_inner(
     // right now (its disk handle is never closed): it is stopped like the
     // others, then the sweep runs again.
     let mut targets = targets;
+    if let Some(b) = loser_lift {
+        b.note_stopped(&rec.stopped_taps);
+    }
     for round in 0..2 {
+        // The tapdisks backing the disks of the guests about to be stopped,
+        // read while they still run (after the poweroff xenopsd removes the
+        // backends that name them): the lift check's only evidence when the
+        // storage layer cannot answer. Recorded with the episode, so later
+        // passes and a restarted daemon keep it.
+        if let Some(b) = loser_lift
+            && !targets.is_empty()
+        {
+            let domids: Vec<u32> = targets.iter().map(|(d, _)| *d).collect();
+            let read = tokio::time::timeout(STOP_SNAPSHOT_BOUND, ctl.stop_snapshot(&domids))
+                .await
+                .unwrap_or_else(|_| {
+                    Err(format!(
+                        "not read within {} s",
+                        STOP_SNAPSHOT_BOUND.as_secs()
+                    ))
+                });
+            match read {
+                Ok(taps) => {
+                    for t in taps {
+                        if !rec.stopped_taps.contains(&t) {
+                            rec.stopped_taps.push(t);
+                        }
+                    }
+                    b.note_stopped(&rec.stopped_taps);
+                }
+                Err(e) => {
+                    warn!(heal_event = "loser_crash_boundary", step = "stop_snapshot", error = %e,
+                          "{who}: cannot record the tapdisks of the guests about to be stopped; \
+                           if the storage layer cannot be read either, this copy is not lifted")
+                }
+            }
+        }
         let stopped = {
             let rec = &mut rec;
             let ask_xapi = || {
@@ -1678,12 +1901,17 @@ async fn establish_inner(
             }
             Err(f) => {
                 let _ = store.save(&rec);
-                let step = if f.dom0 {
-                    Step::Dom0Job
+                // A release that failed with tapdisks on the SR other than
+                // the stopped guests' (recorded before their poweroff) is
+                // held by those: a job in the control domain, seen here when
+                // the storage layer could not name it.
+                let taps = if f.dom0 || rec.stopped_taps.is_empty() {
+                    None
                 } else {
-                    Step::Tapdisks
+                    ctl.lift_attribution().await.ok().map(|a| a.taps)
                 };
-                return hold(step, f.detail, rec.guests());
+                let (step, detail) = sweep_hold_step(&f, &rec.stopped_taps, taps.as_deref());
+                return hold(step, detail, rec.guests());
             }
         }
     }
@@ -1700,6 +1928,46 @@ async fn establish_inner(
     BoundaryOutcome::Clear {
         stopped: rec.guests(),
     }
+}
+
+/// The step and detail a failed disk-handle release holds with. A failure
+/// the sweep named as a job in the control domain is one. Otherwise, with
+/// the stopped guests' tapdisks recorded before their poweroff (`stopped`)
+/// and the tapdisks on the SR read after the failure (`taps`), any tapdisk
+/// that is not one of the stopped guests' is held by something else on this
+/// host: reported as a job in the control domain, the release's own failure
+/// kept in the detail. Without the record or the read, the release failure
+/// as it is. Pure.
+pub fn sweep_hold_step(
+    f: &SweepFail,
+    stopped: &[TapRef],
+    taps: Option<&[Tapdisk]>,
+) -> (Step, String) {
+    if f.dom0 {
+        return (Step::Dom0Job, f.detail.clone());
+    }
+    let others: Vec<Tapdisk> = match taps {
+        Some(taps) if !stopped.is_empty() => taps
+            .iter()
+            .filter(|t| !stopped.iter().any(|r| r.is(t)))
+            .cloned()
+            .collect(),
+        _ => Vec::new(),
+    };
+    if others.is_empty() {
+        return (Step::Tapdisks, f.detail.clone());
+    }
+    (
+        Step::Dom0Job,
+        format!(
+            "VDI(s) {} are held open on this host by something other than the stopped guests, \
+             such as a job in the control domain (dom0: an export, a backup, a copy or an \
+             import; {}); {}",
+            tapdisk_vdis(&others).join(", "),
+            tapdisk_labels(&others),
+            f.detail
+        ),
+    )
 }
 
 /// How long the boundary lets a guest caught mid-start finish building (its
@@ -2899,6 +3167,44 @@ pub fn sr_vdi_of_path(path: &str, sr: &str) -> Option<String> {
     looks_like_uuid(vdi).then(|| vdi.to_string())
 }
 
+/// The tapdisks serving `vdis`, by identity. Pure.
+pub fn stopped_tap_refs(taps: &[Tapdisk], vdis: &[String]) -> Vec<TapRef> {
+    taps.iter()
+        .filter(|t| vdi_in_path(&t.path).is_some_and(|v| vdis.iter().any(|x| same_uuid(x, &v))))
+        .filter_map(TapRef::of)
+        .collect()
+}
+
+/// VDIs of `sr` referenced by a block backend of one of `domids` (never
+/// dom0): `/local/domain/0/backend/<kind>/<domid>/<dev>/params`. Pure.
+pub fn domain_sr_vdis(xenstore: &str, sr: &str, domids: &[u32]) -> Vec<String> {
+    let mut vdis = Vec::new();
+    for line in xenstore.lines() {
+        let Some((path, value)) = line.split_once(" = ") else {
+            continue;
+        };
+        let Some(rest) = path.trim().strip_prefix("/local/domain/0/backend/") else {
+            continue;
+        };
+        let parts: Vec<&str> = rest.split('/').collect();
+        if parts.len() != 4 || parts[3] != "params" {
+            continue;
+        }
+        let Ok(domid) = parts[1].parse::<u32>() else {
+            continue;
+        };
+        if domid == 0 || !domids.contains(&domid) {
+            continue;
+        }
+        if let Some(v) = sr_vdi_of_path(value.trim().trim_matches('"'), sr)
+            && !vdis.contains(&v)
+        {
+            vdis.push(v);
+        }
+    }
+    vdis
+}
+
 /// VDIs of `sr` attached through a block backend of a live domain: any
 /// `/local/domain/0/backend/<kind>/<domid>/<dev>/params` whose domid is dom0
 /// or in `live`. Stale backend nodes of destroyed domains do not count.
@@ -3673,6 +3979,37 @@ impl GuestControl for RealGuests {
         parse_xl_all_domids(&out).ok_or_else(|| "xl list -v output not understood".to_string())
     }
 
+    async fn lift_attribution(&self) -> Result<LiftAttribution, String> {
+        let sr = crate::xapi::twinstor_sr_uuid()
+            .await
+            .ok_or("twinstor SR uuid unknown")?;
+        let taps: Vec<Tapdisk> = tap_ctl_list_settled()
+            .await?
+            .into_iter()
+            .filter(|t| sr_vdi_of_path(&t.path, &sr).is_some())
+            .collect();
+        Ok(LiftAttribution { taps })
+    }
+
+    async fn stop_snapshot(&self, domids: &[u32]) -> Result<Vec<TapRef>, String> {
+        let sr = crate::xapi::twinstor_sr_uuid()
+            .await
+            .ok_or("twinstor SR uuid unknown")?;
+        let xs = crate::cmd::cmd_output_for(
+            "xenstore-ls",
+            &["-f", "/local/domain/0/backend"],
+            LOCAL_READ_BOUND_SECS,
+        )
+        .await
+        .map_err(|e| format!("xenstore-ls failed: {e}"))?;
+        let vdis = domain_sr_vdis(&xs, &sr, domids);
+        if vdis.is_empty() {
+            return Ok(Vec::new());
+        }
+        let taps = tap_ctl_list_settled().await?;
+        Ok(stopped_tap_refs(&taps, &vdis))
+    }
+
     fn request_xapi_hard_shutdown(&self, guests: &[GuestRef]) {
         for g in guests {
             let uuid = g.uuid.clone();
@@ -4155,6 +4492,15 @@ pub mod fake {
         pub dps_stuck: Vec<String>,
         /// The storage layer cannot be read.
         pub dps_fail: bool,
+        /// The storage layer fails this many reads, then answers.
+        pub dps_fail_reads: Mutex<usize>,
+        /// `lift_attribution` cannot be read.
+        pub attr_fails: bool,
+        /// The guests' own tapdisks, as `stop_snapshot` reads them before
+        /// the poweroff.
+        pub guest_taps: Mutex<Vec<Tapdisk>>,
+        /// `stop_snapshot` cannot be read.
+        pub snapshot_fails: bool,
         /// Datapaths of domains still listed but not running (their teardown
         /// under way); `stopping_clears_after` reads clear them.
         pub stopping_dps: Mutex<Vec<Datapath>>,
@@ -4359,6 +4705,40 @@ pub mod fake {
             shut.retain(|u| self.teardown_stuck.contains(u));
             Ok(ids)
         }
+        async fn lift_attribution(&self) -> Result<LiftAttribution, String> {
+            self.calls.lock().unwrap().push("attr".into());
+            if self.attr_fails {
+                return Err("tap-ctl list failed: timed out".into());
+            }
+            Ok(LiftAttribution {
+                taps: self.taps.lock().unwrap().clone(),
+            })
+        }
+        async fn stop_snapshot(&self, domids: &[u32]) -> Result<Vec<TapRef>, String> {
+            // Read while every domain asked about still runs.
+            let all_running = {
+                let running = self.running.lock().unwrap();
+                domids
+                    .iter()
+                    .all(|d| running.iter().any(|u| domid(u) == *d))
+            };
+            let label = if all_running {
+                "snapshot"
+            } else {
+                "snapshot late"
+            };
+            self.calls.lock().unwrap().push(label.into());
+            if self.snapshot_fails {
+                return Err("xenstore-ls failed: timed out".into());
+            }
+            Ok(self
+                .guest_taps
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(TapRef::of)
+                .collect())
+        }
         fn request_xapi_hard_shutdown(&self, guests: &[GuestRef]) {
             let names: Vec<String> = guests.iter().map(|g| g.name.clone()).collect();
             self.calls
@@ -4434,6 +4814,13 @@ pub mod fake {
             });
             if self.dps_fail {
                 return Err("message-cli: connection refused".into());
+            }
+            {
+                let mut n = self.dps_fail_reads.lock().unwrap();
+                if *n > 0 {
+                    *n -= 1;
+                    return Err("message-cli DP.diagnostics: timed out".into());
+                }
             }
             {
                 let mut n = self.dp_reads.lock().unwrap();
@@ -4662,6 +5049,12 @@ impl GuestControl for std::sync::Arc<fake::FakeGuests> {
     fn request_xapi_hard_shutdown(&self, guests: &[GuestRef]) {
         self.as_ref().request_xapi_hard_shutdown(guests)
     }
+    async fn lift_attribution(&self) -> Result<LiftAttribution, String> {
+        self.as_ref().lift_attribution().await
+    }
+    async fn stop_snapshot(&self, domids: &[u32]) -> Result<Vec<TapRef>, String> {
+        self.as_ref().stop_snapshot(domids).await
+    }
     async fn local_scan(&self) -> Result<LocalScan, String> {
         self.as_ref().local_scan().await
     }
@@ -4781,6 +5174,7 @@ db 3 512 1 ---s-- 1.0 11111111-0e92-8ef9-e8bc-c04ab12160da - -\n";
             owed: owed.into_iter().map(Owed::new).collect(),
             leaked: Vec::new(),
             on_winner: Vec::new(),
+            stopped_taps: Vec::new(),
         }
     }
 
@@ -5905,10 +6299,29 @@ pid=34235 minor=1 state=0 args=vhd:/dev/VG_XenStorage-5e5e000f-0000-4000-8000-00
     }
 
     #[tokio::test(start_paused = true)]
-    async fn an_unreadable_storage_layer_does_not_block_the_lift() {
-        // The sweep's direct-close fallback needs the frozen writes drained;
-        // the local scan is the evidence, as for that fallback.
+    async fn an_unreadable_storage_layer_lifts_only_for_stopped_guests_tapdisks() {
+        // The storage layer cannot answer: the stopped guest's tapdisk was
+        // recorded before its poweroff, so the frozen writes drain.
         let s = store("lift-dps-unreadable");
+        let ctl = FakeGuests {
+            dps_fail: true,
+            close_blocks_while_suspended: true,
+            ..FakeGuests::with_guests(vec![g(1, "a")])
+        };
+        *ctl.suspended.lock().unwrap() = true;
+        *ctl.taps.lock().unwrap() = vec![tap(34167, 0)];
+        *ctl.guest_taps.lock().unwrap() = vec![tap(34167, 0)];
+        let _ = establish(&ctl, &s, "K").await;
+        let calls = ctl.calls();
+        assert!(calls.contains(&"resume-io".to_string()), "{calls:?}");
+        assert!(
+            *ctl.suspended.lock().unwrap(),
+            "suspended again before returning: {calls:?}"
+        );
+        s.clear();
+        // The same tapdisk, not recorded for the stopped guest (a dom0 job,
+        // a leftover): no lift, whatever else.
+        let s = store("lift-dps-unreadable-unattributed");
         let ctl = FakeGuests {
             dps_fail: true,
             close_blocks_while_suspended: true,
@@ -5918,26 +6331,407 @@ pid=34235 minor=1 state=0 args=vhd:/dev/VG_XenStorage-5e5e000f-0000-4000-8000-00
         *ctl.taps.lock().unwrap() = vec![tap(34167, 0)];
         let _ = establish(&ctl, &s, "K").await;
         let calls = ctl.calls();
-        assert!(calls.contains(&"resume-io".to_string()), "{calls:?}");
-        assert!(
-            *ctl.suspended.lock().unwrap(),
-            "suspended again before returning: {calls:?}"
-        );
+        assert!(!calls.contains(&"resume-io".to_string()), "{calls:?}");
+        s.clear();
+        // The snapshot cannot be read before the poweroff: no lift on a
+        // failed read, even though the tapdisk is the guest's.
+        let s = store("lift-dps-unreadable-nosnapshot");
+        let ctl = FakeGuests {
+            dps_fail: true,
+            snapshot_fails: true,
+            close_blocks_while_suspended: true,
+            ..FakeGuests::with_guests(vec![g(1, "a")])
+        };
+        *ctl.suspended.lock().unwrap() = true;
+        *ctl.taps.lock().unwrap() = vec![tap(34167, 0)];
+        *ctl.guest_taps.lock().unwrap() = vec![tap(34167, 0)];
+        let _ = establish(&ctl, &s, "K").await;
+        let calls = ctl.calls();
+        assert!(calls.contains(&"snapshot".to_string()), "{calls:?}");
+        assert!(!calls.contains(&"resume-io".to_string()), "{calls:?}");
+        s.clear();
         // A live datapath read successfully still refuses; an unreadable scan
-        // refuses.
+        // refuses; an unreadable storage layer with nothing recorded refuses.
+        let recorded: Vec<TapRef> = [tap(34167, 0)].iter().filter_map(TapRef::of).collect();
         let ctl = FakeGuests::default();
         *ctl.live_dp_vdis.lock().unwrap() = vec![vdi(7)];
-        assert!(!quiet_to_lift(&ctl, &[]).await);
+        assert!(!quiet_to_lift(&ctl, &[], &recorded).await);
         let ctl = FakeGuests {
             scan_fails: true,
             ..Default::default()
         };
-        assert!(!quiet_to_lift(&ctl, &[]).await);
+        assert!(!quiet_to_lift(&ctl, &[], &recorded).await);
         let ctl = FakeGuests {
             dps_fail: true,
             ..Default::default()
         };
-        assert!(quiet_to_lift(&ctl, &[]).await);
+        assert!(!quiet_to_lift(&ctl, &[], &[]).await);
+        assert!(quiet_to_lift(&ctl, &[], &recorded).await);
+    }
+
+    /// The fate-shared rig's step-down (2026-12-15, RXc): two guests on the
+    /// SR, four tapdisks (`tap-ctl list` verbatim).
+    const RXC_SR: &str = "69d74be5-f2e1-6989-ddc4-5ed97c68648a";
+    const RXC_TAP_CTL: &str = "\
+pid=671178 minor=0 state=0 args=vhd:/dev/VG_XenStorage-69d74be5-f2e1-6989-ddc4-5ed97c68648a/VHD-d7d51dff-a98c-4297-9876-3d6c69f75b1a
+pid=671241 minor=1 state=0x100 args=vhd:/dev/VG_XenStorage-69d74be5-f2e1-6989-ddc4-5ed97c68648a/VHD-c1b85881-c9e3-4a3b-a6de-51b154d19e59
+pid=674483 minor=2 state=0 args=vhd:/dev/VG_XenStorage-69d74be5-f2e1-6989-ddc4-5ed97c68648a/VHD-ab89025e-2583-4e21-a571-baac56b0ea29
+pid=674526 minor=3 state=0x100 args=vhd:/dev/VG_XenStorage-69d74be5-f2e1-6989-ddc4-5ed97c68648a/VHD-7057ef61-9498-4a07-b659-b87aced3b47a
+";
+
+    #[test]
+    fn the_rigs_step_down_lifts_on_the_tapdisks_recorded_before_the_poweroff() {
+        let taps = parse_tap_ctl_list(RXC_TAP_CTL).unwrap();
+        // While the guests (domids 34 and 35) run, their block backends name
+        // their disks.
+        let before = format!(
+            "/local/domain/0/backend/vbd3/34/768/params = \"/dev/sm/backend/{RXC_SR}/d7d51dff-a98c-4297-9876-3d6c69f75b1a\"\n\
+/local/domain/0/backend/vbd3/34/832/params = \"/dev/sm/backend/{RXC_SR}/c1b85881-c9e3-4a3b-a6de-51b154d19e59\"\n\
+/local/domain/0/backend/vbd3/35/768/params = \"/dev/sm/backend/{RXC_SR}/ab89025e-2583-4e21-a571-baac56b0ea29\"\n\
+/local/domain/0/backend/vbd3/35/832/params = \"/dev/sm/backend/{RXC_SR}/7057ef61-9498-4a07-b659-b87aced3b47a\"\n"
+        );
+        let recorded = stopped_tap_refs(&taps, &domain_sr_vdis(&before, RXC_SR, &[34, 35]));
+        assert_eq!(recorded.len(), 4, "{recorded:?}");
+        // After the poweroff (verbatim): both domains dying, their backend
+        // nodes emptied while the four tapdisks are still open.
+        let after = "/local/domain/0/backend/vbd3 = \"\"\n\
+/local/domain/0/backend/vbd3/34 = \"\"\n\
+/local/domain/0/backend/vbd3/35 = \"\"\n";
+        assert!(domain_sr_vdis(after, RXC_SR, &[34, 35]).is_empty());
+        let quiet = Ok(LocalScan::default());
+        let failed: Result<DpState, String> =
+            Err("message-cli DP.stat_vdi failed: m-cli: Timeout".into());
+        let now = Ok(LiftAttribution { taps: taps.clone() });
+        assert_eq!(
+            lift_verdict(&quiet, &failed, Some(&now), &recorded, &[]),
+            LiftVerdict::Lift
+        );
+        // The same step-down with a dom0 job's tapdisk open on the SR: no lift.
+        let mut with_job = taps.clone();
+        with_job.push(Tapdisk {
+            pid: 690001,
+            minor: 4,
+            path: format!("/dev/VG_XenStorage-{RXC_SR}/VHD-5f0e0000-0000-4000-8000-000000000001"),
+        });
+        assert!(matches!(
+            lift_verdict(&quiet, &failed, Some(&Ok(LiftAttribution { taps: with_job })), &recorded, &[]),
+            LiftVerdict::NoLift(r) if r.contains("pid 690001") && !r.contains("pid 671178")
+        ));
+        // A guest's tapdisk not matched by its backend (none read for it):
+        // the snapshot leaves it out, and the lift is refused.
+        let partial = stopped_tap_refs(&taps, &domain_sr_vdis(&before, RXC_SR, &[34]));
+        assert_eq!(partial.len(), 2);
+        assert!(matches!(
+            lift_verdict(&quiet, &failed, Some(&now), &partial, &[]),
+            LiftVerdict::NoLift(r) if r.contains("pid 674483")
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_rigs_step_down_drains_and_a_dom0_job_keeps_it_frozen() {
+        let taps = parse_tap_ctl_list(RXC_TAP_CTL).unwrap();
+        // Four tapdisks recorded before the poweroff, the storage layer
+        // silent after it: lifted, then frozen again before returning.
+        let s = store("rxc-lift");
+        let ctl = FakeGuests {
+            dps_fail: true,
+            close_blocks_while_suspended: true,
+            ..FakeGuests::with_guests(vec![g(34, "Test 2"), g(35, "Test 3")])
+        };
+        *ctl.suspended.lock().unwrap() = true;
+        *ctl.taps.lock().unwrap() = taps.clone();
+        *ctl.guest_taps.lock().unwrap() = taps.clone();
+        let _ = establish(&ctl, &s, "K").await;
+        let calls = ctl.calls();
+        assert!(
+            calls.contains(&"snapshot".to_string()),
+            "recorded while the guests ran: {calls:?}"
+        );
+        assert!(calls.contains(&"resume-io".to_string()), "{calls:?}");
+        assert!(*ctl.suspended.lock().unwrap(), "{calls:?}");
+        s.clear();
+        // The dom0 counterpart: a fifth tapdisk, not in the recorded set.
+        let s = store("rxc-dom0");
+        let ctl = FakeGuests {
+            dps_fail: true,
+            close_blocks_while_suspended: true,
+            ..FakeGuests::with_guests(vec![g(34, "Test 2"), g(35, "Test 3")])
+        };
+        *ctl.suspended.lock().unwrap() = true;
+        let mut with_job = taps.clone();
+        with_job.push(Tapdisk {
+            pid: 690001,
+            minor: 4,
+            path: format!("/dev/VG_XenStorage-{SR}/VHD-0b1c2d3e-0000-0000-0000-000000000004"),
+        });
+        *ctl.taps.lock().unwrap() = with_job;
+        *ctl.guest_taps.lock().unwrap() = taps;
+        let outcome = establish(&ctl, &s, "K").await;
+        // The release times out on the frozen copy; the hold names the job,
+        // not the stopped guests.
+        assert!(
+            matches!(&outcome, BoundaryOutcome::Hold { step: Step::Dom0Job, detail, .. }
+                if detail.split("; ").next().is_some_and(|head| head.contains(&vdi(4))
+                    && !head.contains("VHD-d7d51dff"))),
+            "{outcome:?}"
+        );
+        let calls = ctl.calls();
+        assert!(!calls.contains(&"resume-io".to_string()), "{calls:?}");
+        assert!(*ctl.suspended.lock().unwrap());
+        s.clear();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_later_pass_lifts_on_the_tapdisks_its_episode_recorded() {
+        // A restarted daemon resumes the episode: the guests are already
+        // gone, their tapdisks still open, the storage layer silent. The
+        // record carries the tapdisks recorded before the poweroff.
+        let s = store("lift-later-pass");
+        let mut r = rec(Phase::Stopping, false, vec![g(1, "a")]);
+        r.stopped_taps = [tap(34167, 0)].iter().filter_map(TapRef::of).collect();
+        assert_eq!(Record::parse(&r.render()), Some(r.clone()));
+        s.save(&r).unwrap();
+        let ctl = FakeGuests {
+            dps_fail: true,
+            close_blocks_while_suspended: true,
+            ..Default::default()
+        };
+        *ctl.suspended.lock().unwrap() = true;
+        *ctl.taps.lock().unwrap() = vec![tap(34167, 0)];
+        let _ = establish(&ctl, &s, "K").await;
+        let calls = ctl.calls();
+        assert!(calls.contains(&"resume-io".to_string()), "{calls:?}");
+        assert!(*ctl.suspended.lock().unwrap(), "{calls:?}");
+        s.clear();
+        // Another episode's record: its tapdisks do not count.
+        let s = store("lift-later-pass-other");
+        let mut r = rec(Phase::Stopping, false, vec![g(1, "a")]);
+        r.key = "OTHER".into();
+        r.stopped_taps = [tap(34167, 0)].iter().filter_map(TapRef::of).collect();
+        s.save(&r).unwrap();
+        let ctl = FakeGuests {
+            dps_fail: true,
+            close_blocks_while_suspended: true,
+            ..Default::default()
+        };
+        *ctl.suspended.lock().unwrap() = true;
+        *ctl.taps.lock().unwrap() = vec![tap(34167, 0)];
+        let _ = establish(&ctl, &s, "K").await;
+        let calls = ctl.calls();
+        assert!(!calls.contains(&"resume-io".to_string()), "{calls:?}");
+        s.clear();
+    }
+
+    #[test]
+    fn a_release_held_by_a_tapdisk_of_no_stopped_guest_is_reported_as_a_dom0_job() {
+        let timeout = SweepFail::other(
+            "releasing the disk handles on the SR did not finish within 20 s (the storage layer \
+             or a tapdisk close is blocked)",
+        );
+        let recorded: Vec<TapRef> = [tap(10, 0), tap(11, 1)]
+            .iter()
+            .filter_map(TapRef::of)
+            .collect();
+        // Only the stopped guests' tapdisks left: the release itself.
+        let (step, detail) = sweep_hold_step(&timeout, &recorded, Some(&[tap(10, 0), tap(11, 1)]));
+        assert_eq!(step, Step::Tapdisks);
+        assert_eq!(detail, timeout.detail);
+        // A tapdisk of no stopped guest: the job, with the release kept.
+        let (step, detail) = sweep_hold_step(&timeout, &recorded, Some(&[tap(10, 0), tap(77, 4)]));
+        assert_eq!(step, Step::Dom0Job);
+        assert!(
+            detail.contains(&vdi(4))
+                && detail.contains("pid 77 minor 4")
+                && !detail.contains("pid 10 ")
+                && detail.contains("did not finish within 20 s"),
+            "{detail}"
+        );
+        // Nothing recorded, or the tapdisks unreadable: as before.
+        assert_eq!(
+            sweep_hold_step(&timeout, &[], Some(&[tap(77, 4)])).0,
+            Step::Tapdisks
+        );
+        assert_eq!(sweep_hold_step(&timeout, &recorded, None).0, Step::Tapdisks);
+        // Named by the sweep itself.
+        let named = SweepFail {
+            detail: "VDI(s) x are held by a job in the control domain".into(),
+            starting: true,
+            dom0: true,
+        };
+        assert_eq!(
+            sweep_hold_step(&named, &[], None),
+            (Step::Dom0Job, named.detail.clone())
+        );
+    }
+
+    #[test]
+    fn the_lift_verdict_needs_positive_knowledge() {
+        let quiet = Ok(LocalScan::default());
+        let empty: Result<DpState, String> = Ok(DpState::default());
+        let failed: Result<DpState, String> = Err("message-cli DP.diagnostics: timed out".into());
+        let attributed = Ok(LiftAttribution {
+            taps: vec![tap(1, 0)],
+        });
+        let recorded: Vec<TapRef> = [tap(1, 0)].iter().filter_map(TapRef::of).collect();
+        // (a): a guest on the SR, or an unreadable scan, never lifts.
+        let busy = Ok(LocalScan {
+            all: vec![(3, "x".into())],
+            on_sr: vec![(3, "x".into())],
+        });
+        assert!(matches!(
+            lift_verdict(&busy, &empty, None, &[], &[]),
+            LiftVerdict::NoLift(_)
+        ));
+        assert!(matches!(
+            lift_verdict(&Err("xl".into()), &empty, None, &[], &[]),
+            LiftVerdict::NoLift(_)
+        ));
+        // (b) read: decides alone, even with an attribution that would lift.
+        assert_eq!(
+            lift_verdict(&quiet, &empty, None, &[], &[]),
+            LiftVerdict::Lift
+        );
+        let dom0 = Ok(DpState {
+            live_vdis: vec![vdi(5)],
+            other_live: vec![dp("vbd/0/xvdb", 5)],
+            ..Default::default()
+        });
+        assert!(matches!(
+            lift_verdict(&quiet, &dom0, Some(&attributed), &recorded, &[]),
+            LiftVerdict::NoLift(r) if r.contains(&vdi(5))
+        ));
+        assert_eq!(
+            lift_verdict(&quiet, &dom0, None, &[], &[vdi(5)]),
+            LiftVerdict::Lift,
+            "the gate's jobs on the kept copy"
+        );
+        let building = Ok(DpState {
+            live_vdis: vec![vdi(4)],
+            guest_live_vdis: vec![vdi(4)],
+            ..Default::default()
+        });
+        assert!(matches!(
+            lift_verdict(&quiet, &building, None, &[], &[vdi(4)]),
+            LiftVerdict::NoLift(_)
+        ));
+        // (b) unreadable: the tapdisks recorded before the poweroff decide.
+        assert_eq!(
+            lift_verdict(&quiet, &failed, Some(&attributed), &recorded, &[]),
+            LiftVerdict::Lift
+        );
+        let dom0_tap = Ok(LiftAttribution {
+            taps: vec![tap(1, 0), tap(2, 5)],
+        });
+        assert!(matches!(
+            lift_verdict(&quiet, &failed, Some(&dom0_tap), &recorded, &[]),
+            LiftVerdict::NoLift(r) if r.contains("pid 2")
+        ));
+        // Same image and minor, another process: not the recorded tapdisk.
+        let reopened = Ok(LiftAttribution {
+            taps: vec![tap(9, 0)],
+        });
+        assert!(matches!(
+            lift_verdict(&quiet, &failed, Some(&reopened), &recorded, &[]),
+            LiftVerdict::NoLift(r) if r.contains("pid 9")
+        ));
+        assert!(matches!(
+            lift_verdict(
+                &quiet,
+                &failed,
+                Some(&Err("tap-ctl list failed".into())),
+                &recorded,
+                &[]
+            ),
+            LiftVerdict::NoLift(_)
+        ));
+        assert!(matches!(
+            lift_verdict(&quiet, &failed, None, &recorded, &[]),
+            LiftVerdict::NoLift(_)
+        ));
+        // Nothing recorded (no guest stopped here, or the record could not
+        // be read before the poweroff): no lift on a failed read, even with
+        // no tapdisk open.
+        assert!(matches!(
+            lift_verdict(&quiet, &failed, Some(&attributed), &[], &[]),
+            LiftVerdict::NoLift(r) if r.contains("recorded")
+        ));
+        assert!(matches!(
+            lift_verdict(
+                &quiet,
+                &failed,
+                Some(&Ok(LiftAttribution::default())),
+                &[],
+                &[]
+            ),
+            LiftVerdict::NoLift(_)
+        ));
+        assert_eq!(
+            lift_verdict(
+                &quiet,
+                &failed,
+                Some(&Ok(LiftAttribution::default())),
+                &recorded,
+                &[]
+            ),
+            LiftVerdict::Lift,
+            "the recorded tapdisks are all closed"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_lift_check_retries_a_quick_failure_and_never_reaches_the_fallback_on_a_read() {
+        // A read that fails once then answers: lift on the answer, no
+        // attribution read.
+        let ctl = FakeGuests::default();
+        *ctl.dps_fail_reads.lock().unwrap() = 1;
+        assert!(quiet_to_lift(&ctl, &[], &[]).await);
+        assert!(
+            !ctl.calls().contains(&"attr".to_string()),
+            "{:?}",
+            ctl.calls()
+        );
+        // A read that answers with a live dom0 VDI: no lift, and the
+        // fallback is never consulted.
+        let ctl = FakeGuests::default();
+        *ctl.dom0_dps.lock().unwrap() = vec![dp("vbd/0/xvdb", 5)];
+        let recorded5: Vec<TapRef> = [tap(1, 5)].iter().filter_map(TapRef::of).collect();
+        assert!(!quiet_to_lift(&ctl, &[], &recorded5).await);
+        assert!(!ctl.calls().contains(&"attr".to_string()));
+        // Failing throughout with every tapdisk recorded: lift.
+        let ctl = FakeGuests {
+            dps_fail: true,
+            ..Default::default()
+        };
+        *ctl.taps.lock().unwrap() = vec![tap(1, 0)];
+        let recorded: Vec<TapRef> = [tap(1, 0)].iter().filter_map(TapRef::of).collect();
+        assert!(quiet_to_lift(&ctl, &[], &recorded).await);
+        // Failing throughout with tap-ctl unreadable: no lift.
+        let ctl = FakeGuests {
+            dps_fail: true,
+            attr_fails: true,
+            ..Default::default()
+        };
+        assert!(!quiet_to_lift(&ctl, &[], &recorded).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dom0_writer_never_sees_the_copy_lifted_when_the_storage_layer_is_silent() {
+        // The rig's A3Wb shape: guests powered off, the storage layer times
+        // out, a dom0 job's tapdisk (no backend) is open. No resume-io.
+        let s = store("a3wb");
+        let ctl = FakeGuests {
+            dps_fail: true,
+            xc: true,
+            close_blocks_while_suspended: true,
+            ..FakeGuests::with_guests(vec![g(1, "a")])
+        };
+        *ctl.suspended.lock().unwrap() = true;
+        *ctl.taps.lock().unwrap() = vec![tap(77100, 0), tap(77138, 4)];
+        *ctl.guest_taps.lock().unwrap() = vec![tap(77100, 0)];
+        let _ = establish(&ctl, &s, "K").await;
+        let calls = ctl.calls();
+        assert!(!calls.contains(&"resume-io".to_string()), "{calls:?}");
+        assert!(*ctl.suspended.lock().unwrap());
         s.clear();
     }
 
@@ -6642,6 +7436,7 @@ pid=34235 minor=1 state=0 args=vhd:/dev/VG_XenStorage-5e5e000f-0000-4000-8000-00
             owed: Vec::new(),
             leaked: Vec::new(),
             on_winner: Vec::new(),
+            stopped_taps: Vec::new(),
         }
     }
 
