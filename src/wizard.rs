@@ -510,7 +510,13 @@ async fn offer_to_free_empty_local_srs(blockers: &[SrBlocker]) -> Result<bool> {
             // An SR holding virtual disks is the note's business; say why
             // any other one is not offered.
             if !why.starts_with("it holds") || why.contains("other files") {
-                println!("\nThe SR {label}({uuid}) is not offered for destruction: {why}.");
+                println!(
+                    "\n{}",
+                    crate::render::wrap_after(
+                        "",
+                        &format!("The SR {label}({uuid}) is not offered for destruction: {why}.")
+                    )
+                );
             }
             continue;
         }
@@ -673,11 +679,34 @@ fn sr_blocker_note(blockers: &[SrBlocker]) -> Option<String> {
             .as_deref()
             .map(|n| format!(" \"{n}\""))
             .unwrap_or_default();
+        // No name from XAPI: XAPI does not list the SR, only its LVM label
+        // is left on the disk (the TwinStor SR after `uninstall --keep-data`,
+        // or any forgotten SR). The xe commands below cannot reach it.
+        let line = if b.name.is_none() {
+            format!(
+                "{} carries the LVM label of an SR that XAPI does not list (uuid {}), such as \
+                 the TwinStor SR left on its disk by `twinstor uninstall --keep-data`",
+                kernel_dev(&b.dev),
+                b.uuid
+            )
+        } else {
+            format!(
+                "{} is used by local SR{} (uuid {})",
+                kernel_dev(&b.dev),
+                label,
+                b.uuid
+            )
+        };
+        s.push_str(&crate::render::wrap_prefixed("  - ", 4, 4, &line));
+        s.push('\n');
+    }
+    if let Some(b) = blockers.iter().find(|b| b.name.is_none()) {
         s.push_str(&format!(
-            "  - {} is used by local SR{} (uuid {})\n",
-            kernel_dev(&b.dev),
-            label,
-            b.uuid
+            "An SR that XAPI does not list holds no live disk any more: once its data is no\n\
+             longer needed, clear it with\n\
+             \x20   vgchange -an VG_XenStorage-{}; wipefs -a {}\n",
+            b.uuid,
+            kernel_dev(&b.dev)
         ));
     }
     s.push_str(
@@ -1128,10 +1157,11 @@ async fn peer_host_name() -> Option<String> {
 fn ask_second_node_chap(peer: &str, check: Option<&str>) -> Result<String> {
     use crate::setup::{ChapVerdict, chap_verdict, normalize_chap_paste};
     loop {
-        let raw = ask(
-            &format!("CHAP password (paste the one {peer} printed)"),
-            None,
-        )?;
+        // Not echoed: a password on screen ends up in scrollback, screen
+        // captures and recordings of the session.
+        let raw = crate::pool_join::ask_secret(&format!(
+            "CHAP password (paste the one {peer} printed; not shown)"
+        ))?;
         let pw = normalize_chap_paste(&raw);
         if pw.is_empty() {
             println!(
@@ -1687,9 +1717,9 @@ async fn insist_on_answering_target(
     loop {
         let answer = ask(
             if second_host {
-                "Enter to check again, or the word to go on without"
+                "Enter to check again, or the word"
             } else {
-                "Client probes, Enter to check again, or the word to go on without"
+                "Client probes (Enter: check again)"
             },
             Some(""),
         )?;
@@ -2141,10 +2171,34 @@ async fn link_evidence(device: &str, peer_pif: &str) -> Option<LinkEvidence> {
         .get("MAC")
         .cloned()
         .unwrap_or_default();
+    // The guests of the pool are not a switch: a VM on the other host with a
+    // network card on this network sends its frames over the cable, and the
+    // bridge learns its MAC behind the same port as the peer's. XAPI knows
+    // every VIF's MAC, so those are not counted as other devices.
+    let mut allowed = vec![peer_mac.clone()];
+    allowed.extend(pool_vif_macs().await);
     Some(LinkEvidence {
         peer_seen: mac_on_port(&fdb, port.trim(), &peer_mac),
-        foreign: foreign_macs(&fdb, port.trim(), std::slice::from_ref(&peer_mac)),
+        foreign: foreign_macs(&fdb, port.trim(), &allowed),
     })
+}
+
+/// The MACs of every VIF in the pool, from XAPI (empty when it does not
+/// answer: the check then counts them as other devices, as before).
+async fn pool_vif_macs() -> Vec<String> {
+    cmd_output("xe", &["vif-list", "params=MAC", "--minimal"])
+        .await
+        .map(|out| parse_vif_macs(&out))
+        .unwrap_or_default()
+}
+
+/// `xe vif-list params=MAC --minimal` output: comma-separated MACs.
+fn parse_vif_macs(out: &str) -> Vec<String> {
+    out.split(',')
+        .map(str::trim)
+        .filter(|m| m.len() == 17 && m.matches(':').count() == 5)
+        .map(str::to_string)
+        .collect()
 }
 
 /// What a network both hosts share looks like on the wire. The two kinds of
@@ -2497,7 +2551,15 @@ async fn follow_inherited_direct_link(
     let mut answers = false;
     let mut has_local_end = false;
     if let Some(ip) = first_end {
-        println!("Direct link: {peer}'s end is {ip} (set up by {peer}); checking it answers...");
+        println!(
+            "{}",
+            crate::render::wrap_after(
+                "",
+                &format!(
+                    "Direct link: {peer}'s end is {ip} (set up by {peer}); checking it answers..."
+                )
+            )
+        );
         for _ in 0..5 {
             if ping_once(&ip.to_string()).await {
                 answers = true;
@@ -3239,8 +3301,14 @@ pub async fn run() -> Result<Option<SetupParams>> {
         // IP it published, so both ends agree without another prompt.
         if let Some(n) = nets.iter().find(|n| n.peer_ip == inh.peer_ip) {
             println!(
-                "The other node is already set up; reaching it at {} on \"{}\".",
-                n.peer_ip, n.name
+                "{}",
+                crate::render::wrap_after(
+                    "",
+                    &format!(
+                        "The other node is already set up; reaching it at {} on \"{}\".",
+                        n.peer_ip, n.name
+                    )
+                )
             );
             (n.peer_ip, Some(n.local_ip))
         } else {
@@ -3438,17 +3506,19 @@ pub async fn run() -> Result<Option<SetupParams>> {
         } else {
             ""
         };
+        // The stable name goes on its own line: with it the line ran past an
+        // 80-column console.
         println!(
-            "  {}) /dev/{:<12} {:>6} GB  {:<9} {:<8} {:<20} [{}]{}",
+            "  {}) /dev/{:<12} {:>6} GB  {:<9} {:<8} {:<20}{}",
             i + 1,
             d.kernel,
             d.size_gb,
             kind,
             contents,
             d.model,
-            id,
             marker
         );
+        println!("       {id}");
     }
     let default_choice = if disks.len() == 1 {
         Some("1".to_string())
@@ -3476,8 +3546,8 @@ pub async fn run() -> Result<Option<SetupParams>> {
     let full_sync = match &inherited {
         Some(inh) => inh.full_sync,
         None => ask_yes_no(
-            "\nCopy this host's whole disk to the other host, instead of starting from two\n\
-             empty disks? Only when the disks hold data to keep; for fresh disks answer no",
+            "\nCopy this host's whole disk to the other host, instead of starting from\n\
+             two empty disks? Only when the disks hold data to keep; fresh disks: no",
             false,
         )?,
     };
@@ -3489,9 +3559,8 @@ pub async fn run() -> Result<Option<SetupParams>> {
             inherited.as_ref().and_then(|i| i.chap_check.as_deref()),
         )?)
     } else {
-        let chap = ask(
-            &format!("CHAP password (Enter to generate one; you will paste it on {peer_name})"),
-            Some(""),
+        let chap = crate::pool_join::ask_secret(
+            "CHAP password (Enter: generate one; typing is not shown)",
         )?;
         let chap = crate::setup::normalize_chap_paste(&chap);
         if chap.is_empty() { None } else { Some(chap) }
@@ -3552,10 +3621,10 @@ pub async fn run() -> Result<Option<SetupParams>> {
         let gateway = crate::setup::detect_default_gateway().await;
         match &gateway {
             Some(gw) => println!(
-                "\nIf the two hosts lose sight of each other, each pings the gateway ({gw}) to\n\
-                 decide which one keeps running (the tiebreaker). You can add other always-on\n\
-                 addresses on the gateway's network (a switch, a second router). Do not\n\
-                 enter the other host's addresses."
+                "\nIf the two hosts lose sight of each other, each pings the gateway\n\
+                 ({gw}) to decide which one keeps running (the tiebreaker). You can add\n\
+                 other always-on addresses on the gateway's network (a switch, a second\n\
+                 router). Do not enter the other host's addresses."
             ),
             None => println!(
                 "\nWARNING: no default gateway detected. If the two hosts lose sight of each\n\
@@ -3636,7 +3705,10 @@ pub async fn run() -> Result<Option<SetupParams>> {
     // 4. Summary + explicit destructive confirmation
     println!("\nSummary:");
     println!("  peer:    {peer_ip}");
-    println!("  mode:    {}", mode_summary(direct_ip, separate_network));
+    println!(
+        "{}",
+        crate::render::wrap_after("  mode:    ", &mode_summary(direct_ip, separate_network))
+    );
     println!("  device:  {} (will be wiped)", backing_device.display());
     println!(
         "  sync:    {}",
@@ -3660,18 +3732,30 @@ pub async fn run() -> Result<Option<SetupParams>> {
     );
     if have_probe {
         println!(
-            "  probes:  {} (client probes, pinged beside the gateway)",
-            crate::client_probe::shown(if client_probes.is_empty() {
-                &existing_probes
-            } else {
-                &client_probes
-            })
+            "{}",
+            crate::render::wrap_after(
+                "  probes:  ",
+                &format!(
+                    "{} (client probes, pinged beside the gateway)",
+                    crate::client_probe::shown(if client_probes.is_empty() {
+                        &existing_probes
+                    } else {
+                        &client_probes
+                    })
+                )
+            )
         );
     }
     if allow_silent_client_network {
         println!(
-            "  client:  nothing answers ping on the client network (going on without, {})",
-            crate::setup::SILENT_CLIENT_NETWORK_FLAG
+            "{}",
+            crate::render::wrap_after(
+                "  client:  ",
+                &format!(
+                    "nothing answers ping on the client network (going on without, {})",
+                    crate::setup::SILENT_CLIENT_NETWORK_FLAG
+                )
+            )
         );
     }
     let params = SetupParams {
@@ -4008,6 +4092,17 @@ mod tests {
         assert!(note.contains("storage traffic (iSCSI) to the other host"));
         assert!(note.contains("fallback path for replication"));
         assert!(note.lines().all(|l| l.len() <= 80));
+        // No hold while pool HA still hears the other host: a router outage
+        // with the switch up pauses nothing.
+        assert!(!note.contains("handled the same way"));
+        assert!(note.contains("router outage seen by both hosts while the switch still works"));
+        assert!(note.contains("pauses\nnothing"), "{note}");
+        // No line ends half-way through a sentence's clause.
+        assert!(
+            note.lines()
+                .all(|l| l.len() >= 40 || l.starts_with("https://") || l.ends_with(':')),
+            "{note}"
+        );
     }
 
     #[test]
@@ -4062,6 +4157,17 @@ mod tests {
                    \x20   1     0  aa:bb:cc:00:00:01    3\n\
                    \x20   2     0  aa:bb:cc:00:00:02    1\n";
         assert!(mac_on_port(fdb, "1", "AA:BB:CC:00:00:01"));
+        // A guest of the pool behind the cable port (its MAC known to XAPI
+        // as a VIF) is not another device; an unknown MAC is.
+        let guest = " port  VLAN  MAC                Age\n\
+                    \x20   1     0  aa:bb:cc:00:00:01    3\n\
+                    \x20   1     0  ee:cf:9a:12:34:56    5\n";
+        let vifs = parse_vif_macs("ee:cf:9a:12:34:56, 7a:00:00:00:00:01,,garbage");
+        assert_eq!(vifs.len(), 2);
+        let mut allowed = vec!["aa:bb:cc:00:00:01".to_string()];
+        assert_eq!(foreign_macs(guest, "1", &allowed).len(), 1);
+        allowed.extend(vifs);
+        assert!(foreign_macs(guest, "1", &allowed).is_empty());
         assert!(!mac_on_port(fdb, "2", "aa:bb:cc:00:00:01"));
         assert!(!mac_on_port("", "1", "aa:bb:cc:00:00:01"));
         assert!(!mac_on_port(fdb, "1", ""));
@@ -4945,5 +5051,21 @@ tmpfs /dev/shm tmpfs rw 0 0\n";
         assert!(note.contains("sr-destroy"));
         assert!(note.contains("sr-forget"));
         assert!(sr_blocker_note(&[]).is_none());
+        // An SR XAPI does not list (the TwinStor SR kept by --keep-data): said
+        // so, with the commands that clear it.
+        let kept = vec![SrBlocker {
+            dev: "/dev/nvme0n1".into(),
+            uuid: "23f361c6".into(),
+            name: None,
+        }];
+        let note = sr_blocker_note(&kept).unwrap();
+        let flat = note.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains("XAPI does not list"), "{note}");
+        assert!(flat.contains("uninstall --keep-data"), "{note}");
+        assert!(
+            note.contains("vgchange -an VG_XenStorage-23f361c6; wipefs -a /dev/nvme0n1"),
+            "{note}"
+        );
+        assert!(note.lines().all(|l| l.chars().count() <= 80), "{note}");
     }
 }

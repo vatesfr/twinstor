@@ -186,28 +186,79 @@ impl std::error::Error for CliError {
     }
 }
 
+/// The width the CLI's prose is wrapped to: an 80-column terminal, the one a
+/// console or a serial line on a host gives.
+pub const TEXT_WIDTH: usize = 80;
+
+/// `text` wrapped to `TEXT_WIDTH`, its first line after `first` (whose
+/// visible width is `first_width`, as it may carry colour codes) and every
+/// other line indented by `indent` spaces. A line of the text that starts
+/// with a blank (a command to copy, a list entry) is kept whole, with its own
+/// indentation: a split command no longer pastes. A single word longer than
+/// the width (a URL, a device path) stays on its own line.
+pub fn wrap_prefixed(first: &str, first_width: usize, indent: usize, text: &str) -> String {
+    let pad = " ".repeat(indent);
+    let mut out: Vec<String> = Vec::new();
+    for (i, segment) in text.split('\n').enumerate() {
+        if i > 0 && (segment.is_empty() || segment.starts_with(char::is_whitespace)) {
+            out.push(segment.trim_end().to_string());
+            continue;
+        }
+        let mut line = if i == 0 {
+            first.to_string()
+        } else {
+            pad.clone()
+        };
+        let mut width = if i == 0 { first_width } else { indent };
+        let mut fresh = true;
+        for word in segment.split_whitespace() {
+            let w = word.chars().count();
+            if !fresh && width + 1 + w > TEXT_WIDTH {
+                out.push(std::mem::replace(&mut line, pad.clone()));
+                width = indent;
+                fresh = true;
+            }
+            if !fresh {
+                line.push(' ');
+                width += 1;
+            }
+            line.push_str(word);
+            width += w;
+            fresh = false;
+        }
+        out.push(line.trim_end().to_string());
+    }
+    out.join("\n")
+}
+
+/// `wrap_prefixed` for a plain prefix, continuation lines under the text.
+pub fn wrap_after(prefix: &str, text: &str) -> String {
+    let w = prefix.chars().count();
+    wrap_prefixed(prefix, w, w, text)
+}
+
 /// Print a command failure to stderr: `error: <what>`, the cause chain, then
-/// the guidance (why + `next:`) when the error carries any.
+/// the guidance (why + `next:`) when the error carries any, each wrapped to
+/// an 80-column terminal.
 pub fn report_error(err: &anyhow::Error) {
     let st = Style::for_stderr();
-    eprintln!(
-        "{} {err}",
-        if st.color {
-            "\x1b[1;31merror:\x1b[0m"
-        } else {
-            "error:"
-        }
-    );
+    let label = if st.color {
+        "\x1b[1;31merror:\x1b[0m "
+    } else {
+        "error: "
+    };
+    eprintln!("{}", wrap_prefixed(label, 7, 7, &err.to_string()));
     for cause in err.chain().skip(1) {
-        eprintln!("  caused by: {cause}");
+        eprintln!("{}", wrap_after("  caused by: ", &cause.to_string()));
     }
     if let Some(g) = err.downcast_ref::<CliError>() {
         if let Some(x) = &g.explain {
             eprintln!();
-            eprintln!("  {x}");
+            eprintln!("{}", wrap_after("  ", x));
         }
         eprintln!();
-        eprintln!("  {} {}", st.bold("next:"), g.next);
+        let next = format!("  {} ", st.bold("next:"));
+        eprintln!("{}", wrap_prefixed(&next, 8, 8, &g.next));
     }
 }
 
@@ -332,6 +383,31 @@ impl Spinner {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn prose_wraps_to_eighty_columns_and_commands_stay_whole() {
+        let text = format!(
+            "{} and then more words to go past the edge of the terminal for sure\n      twinstor setup --peer-ip 192.168.1.138 --chap-password x --direct-ip 10.99.99.1 --backing-device <disk-on-peer> --yes\nhttps://docs.vates.tech/tech-preview/twinstor/installation/#requirements-and-more-long-url",
+            "word ".repeat(30)
+        );
+        let out = super::wrap_prefixed("error: ", 7, 7, &text);
+        let lines: Vec<&str> = out.lines().collect();
+        assert!(lines[0].starts_with("error: word"));
+        for l in &lines {
+            if l.trim_start().starts_with("twinstor setup") || l.contains("https://") {
+                continue;
+            }
+            assert!(l.chars().count() <= super::TEXT_WIDTH, "{l}");
+        }
+        assert!(lines[1].starts_with("       word"), "{out}");
+        assert!(
+            lines.contains(&"      twinstor setup --peer-ip 192.168.1.138 --chap-password x --direct-ip 10.99.99.1 --backing-device <disk-on-peer> --yes"),
+            "{out}"
+        );
+        // A word longer than the width stays whole on its own line.
+        assert!(lines.iter().any(|l| l.trim() == "https://docs.vates.tech/tech-preview/twinstor/installation/#requirements-and-more-long-url"));
+        assert_eq!(super::wrap_after("  ", "short"), "  short");
+    }
+
     use super::*;
 
     fn plain() -> Style {

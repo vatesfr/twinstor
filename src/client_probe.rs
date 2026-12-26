@@ -674,6 +674,24 @@ pub fn temp_path() -> String {
     )
 }
 
+/// The status line for client probes that do not answer while the client
+/// network still reads as reachable (the gateway or another probe answers):
+/// nothing is degraded, but such a probe no longer stands for the client
+/// network, and one that stays silent is a list to fix.
+pub fn silent_probe_status_text(silent: &[Ipv4Addr]) -> String {
+    let list: Vec<String> = silent.iter().map(|p| p.to_string()).collect();
+    let (what, verb) = if silent.len() == 1 {
+        ("client probe", "does")
+    } else {
+        ("client probes", "do")
+    };
+    format!(
+        "{what} {} {verb} not answer ping (the client network still answers through the \
+         others); fix the address or clear it: `twinstor client-probe show`",
+        list.join(", ")
+    )
+}
+
 /// What to tell the operator after a change on this host: when it takes
 /// effect, and that the other host needs the same.
 pub fn after_change_note(
@@ -688,7 +706,8 @@ pub fn after_change_note(
         )
     } else if arbitrated {
         format!(
-            "Run the same command on {peer}. Until both hosts hold the same list, neither acts \
+            "If not already done, run the same command on {peer}. Until both hosts hold the same \
+             list, neither acts \
              on the other's reading: no hold through a switch outage, and a pool member that \
              loses its switch link is not stopped. The pool master still decides its own \
              isolation on its own reading, so when the old list no longer answers, set the new \
@@ -696,13 +715,13 @@ pub fn after_change_note(
         )
     } else {
         format!(
-            "Run the same command on {peer}, so that both hosts read the client network the \
-             same way."
+            "If not already done, run the same command on {peer}, so that both hosts read the \
+             client network the same way."
         )
     };
     let when = if daemon_running {
-        "The daemon uses it within seconds. No restart is needed. `twinstor status` shows \
-         it after the daemon's next pings, within about a minute."
+        "The daemon takes it up within about a minute or two (its next client-network \
+         pings); no restart is needed, and `twinstor status` shows it then."
     } else {
         "The daemon is not running on this host: it reads the list when it starts."
     };
@@ -1407,23 +1426,39 @@ mod tests {
         // Without a direct link the comparison is not made, and says so.
         let (warn, text) = agreement_text(None, &a, "node-b");
         assert!(!warn && text.contains("not compared"), "{text}");
+        let one = silent_probe_status_text(&["192.0.2.7".parse().unwrap()]);
+        assert!(
+            one.starts_with("client probe 192.0.2.7 does not answer ping"),
+            "{one}"
+        );
+        assert!(one.contains("twinstor client-probe show"), "{one}");
+        let two =
+            silent_probe_status_text(&["192.0.2.7".parse().unwrap(), "192.0.2.8".parse().unwrap()]);
+        assert!(
+            two.starts_with("client probes 192.0.2.7, 192.0.2.8 do not"),
+            "{two}"
+        );
         let note = after_change_note(true, "node-b", true, false);
         assert!(
             note.contains("Until both hosts hold the same list"),
             "{note}"
         );
         assert!(
-            note.starts_with("The daemon uses it within seconds."),
+            note.starts_with("The daemon takes it up within about a minute or two"),
             "{note}"
         );
-        assert!(note.contains("within about a minute"), "{note}");
+        assert!(!note.contains("within seconds"), "{note}");
+        assert!(
+            note.contains("If not already done, run the same command"),
+            "{note}"
+        );
         // The second host's run, once both hold the same list, asks nothing.
         let same = after_change_note(true, "node-b", true, true);
         assert!(
             same.contains("node-b already holds the same list"),
             "{same}"
         );
-        assert!(!same.contains("Run the same command"), "{same}");
+        assert!(!same.contains("run the same command"), "{same}");
         assert!(!after_change_note(false, "node-b", true, false).contains("switch outage"));
         // Nothing is promised of a daemon that is not running.
         let stopped = after_change_note(true, "node-b", false, false);

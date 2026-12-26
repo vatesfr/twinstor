@@ -14,10 +14,12 @@ pub async fn run_uninstall(skip_confirm: bool, keep_data: bool, force: bool) -> 
     println!("  2. unplug PBDs and destroy the twinstor SR");
     println!("  3. stop the twinstor daemon");
     println!("  4. stop iSCSI target and DRBD resource");
-    if !keep_data {
+    if keep_data {
+        println!("  5. remove config files (the backing device is kept)\n");
+    } else {
         println!("  5. wipe the backing device (all data will be lost)");
+        println!("  6. remove config files\n");
     }
-    println!("  6. remove config files\n");
 
     // Load config up front: it names the resource, backing device, and iSCSI
     // target IQN, and the IQN feeds the by-IQN SR-uuid fallback used below (a
@@ -171,6 +173,8 @@ pub async fn run_uninstall(skip_confirm: bool, keep_data: bool, force: bool) -> 
     // which survives an SR rename that a name-label lookup would miss).
     print_step(2, "destroying twinstor SR");
     let sr_uuid = sr_uuid.trim();
+    let sr_found = !sr_uuid.is_empty();
+    let mut sr_already_gone = false;
 
     if sr_uuid.is_empty() {
         println!("  no twinstor SR found, skipping");
@@ -194,16 +198,35 @@ pub async fn run_uninstall(skip_confirm: bool, keep_data: bool, force: bool) -> 
             }
         }
 
-        // Forget (not destroy) the SR: the LV removal handles the data
+        // Destroy, else forget: the data goes with the backing device (wiped
+        // below, or kept on purpose), so a forget loses nothing.
         print!("  destroying SR {sr_uuid}... ");
         match run_cmd_quiet("xe", &["sr-destroy", &format!("uuid={sr_uuid}")]).await {
             Ok(()) => println!("ok"),
             Err(e) => {
-                println!("failed ({})", failure_reason(&e));
-                print!("  forgetting SR {sr_uuid}... ");
-                match run_cmd_quiet("xe", &["sr-forget", &format!("uuid={sr_uuid}")]).await {
-                    Ok(()) => println!("ok"),
-                    Err(e) => println!("failed ({})", failure_reason(&e)),
+                let reason = failure_reason(&e);
+                match sr_destroy_outcome(&reason) {
+                    SrDestroyOutcome::AlreadyGone => {
+                        sr_already_gone = true;
+                        println!("already removed (by the other host's uninstall)")
+                    }
+                    outcome => {
+                        if outcome == SrDestroyOutcome::NotEmpty {
+                            println!(
+                                "not destroyed: XAPI still lists disks on it (the HA metadata \
+                                 disk stays after HA is disabled); forgetting it instead, as \
+                                 usual"
+                            );
+                        } else {
+                            println!("failed ({reason})");
+                        }
+                        print!("  forgetting SR {sr_uuid}... ");
+                        match run_cmd_quiet("xe", &["sr-forget", &format!("uuid={sr_uuid}")]).await
+                        {
+                            Ok(()) => println!("ok"),
+                            Err(e) => println!("failed ({})", failure_reason(&e)),
+                        }
+                    }
                 }
             }
         }
@@ -363,9 +386,9 @@ pub async fn run_uninstall(skip_confirm: bool, keep_data: bool, force: bool) -> 
 
     println!("\ntwinstor uninstalled.");
     if keep_data {
-        println!("the backing device was preserved (--keep-data).");
+        println!("{}", keep_data_note(backing_dev.as_deref()));
     }
-    println!("run this command on the peer node as well.");
+    println!("{}", peer_step_note(sr_found, sr_already_gone));
 
     Ok(())
 }
@@ -413,6 +436,54 @@ pub(crate) async fn release_for_rerun() {
     stop_daemon().await;
     stop_target_and_drbd(&res, config.as_ref().map(|c| c.iscsi.target_iqn.as_str())).await;
     println!();
+}
+
+/// The last line: the other host still needs the same command, unless its
+/// uninstall already ran (it removed the SR this host found recorded).
+fn peer_step_note(sr_found: bool, sr_already_gone: bool) -> &'static str {
+    match (sr_found, sr_already_gone) {
+        (true, true) => "the other host's uninstall already ran: nothing more to do there.",
+        (true, false) => "run this command on the peer node as well.",
+        (false, _) => {
+            "if the peer node still has TwinStor installed, run this command there as well."
+        }
+    }
+}
+
+/// What a failed `xe sr-destroy` means here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SrDestroyOutcome {
+    /// The other host's uninstall removed the SR already.
+    AlreadyGone,
+    /// XAPI still lists a disk on it (the HA metadata disk XAPI keeps after
+    /// HA is disabled): the forget that follows is the normal way.
+    NotEmpty,
+    Other,
+}
+
+fn sr_destroy_outcome(reason: &str) -> SrDestroyOutcome {
+    if reason.contains("uuid you supplied was invalid") {
+        SrDestroyOutcome::AlreadyGone
+    } else if reason.contains("SR is not empty") {
+        SrDestroyOutcome::NotEmpty
+    } else {
+        SrDestroyOutcome::Other
+    }
+}
+
+/// The closing note of `--keep-data`: the disk still carries the old SR's
+/// LVM label, so a new setup lists it as used until it is cleared.
+fn keep_data_note(backing: Option<&std::path::Path>) -> String {
+    let dev = backing.map_or("<backing device>".to_string(), |d| d.display().to_string());
+    crate::render::wrap_after(
+        "",
+        &format!(
+            "the backing device was preserved (--keep-data). It still carries the old SR's LVM \
+             label, so `twinstor setup` and the wizard list {dev} as used by an SR until it is \
+             cleared; once its data is no longer needed: `vgchange -an` on its \
+             VG_XenStorage-<uuid> volume group, then `wipefs -a {dev}`."
+        ),
+    )
 }
 
 fn print_step(n: u32, msg: &str) {
@@ -720,7 +791,22 @@ async fn remove_firewall_rules() {
         .join("\n");
 
     if let Ok(()) = tokio::fs::write(iptables_file, format!("{new_content}\n")).await {
-        let _ = run_cmd("systemctl", &["restart", "iptables"]).await;
+        // The running rules setup inserted go one by one: a restart of the
+        // iptables service would reload the file and drop every rule an
+        // operator added at runtime without saving it.
+        for port in ["7789", "3260"] {
+            let rule = ["INPUT", "-p", "tcp", "--dport", port, "-j", "ACCEPT"];
+            for _ in 0..8 {
+                let check = [&["-C"][..], &rule[..]].concat();
+                if run_cmd_quiet("iptables", &check).await.is_err() {
+                    break;
+                }
+                let delete = [&["-D"][..], &rule[..]].concat();
+                if run_cmd_quiet("iptables", &delete).await.is_err() {
+                    break;
+                }
+            }
+        }
         println!("  removed firewall rules");
     }
 }
@@ -741,6 +827,28 @@ fn failure_reason(e: &anyhow::Error) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn uninstall_words_the_sr_fallback_and_the_peer_step() {
+        use super::{SrDestroyOutcome, peer_step_note, sr_destroy_outcome};
+        assert_eq!(
+            sr_destroy_outcome("The SR operation cannot be performed because the SR is not empty."),
+            SrDestroyOutcome::NotEmpty
+        );
+        assert_eq!(
+            sr_destroy_outcome("The uuid you supplied was invalid."),
+            SrDestroyOutcome::AlreadyGone
+        );
+        assert_eq!(sr_destroy_outcome("timeout"), SrDestroyOutcome::Other);
+        assert!(peer_step_note(true, false).starts_with("run this command on the peer"));
+        assert!(peer_step_note(true, true).contains("already ran"));
+        let note = super::keep_data_note(Some(std::path::Path::new("/dev/nvme0n1")));
+        assert!(
+            note.contains("LVM label") && note.contains("wipefs -a /dev/nvme0n1"),
+            "{note}"
+        );
+        assert!(note.lines().all(|l| l.chars().count() <= 80), "{note}");
+    }
+
     use super::{
         failure_reason, remove_dir_contents, tail_zero_seek_mib, unpatch_lvm_global_filter,
     };

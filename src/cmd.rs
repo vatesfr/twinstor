@@ -15,10 +15,46 @@ use tracing::{debug, info, warn};
 const DEFAULT_CMD_TIMEOUT: Duration = Duration::from_secs(120); // side-effecting
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(60); // read-only (cmd_output)
 
+/// The command line as it is logged and reported, with secret values
+/// masked: these lines reach the daemon's log, the support bundle and the
+/// terminal, and some commands carry the CHAP password (targetcli's `set auth
+/// ... password=`, `xe sr-create device-config:chappassword=`, iscsiadm's
+/// `-n node.session.auth.password -v <value>`) or a root password
+/// (`master-password=`).
+pub fn shown_command(cmd: &str, args: &[&str]) -> String {
+    let mut out = String::from(cmd);
+    let mut secret_key = false;
+    let mut mask_next = false;
+    for a in args {
+        out.push(' ');
+        if mask_next {
+            out.push_str("***");
+            mask_next = false;
+            secret_key = false;
+            continue;
+        }
+        if secret_key && *a == "-v" {
+            out.push_str(a);
+            mask_next = true;
+            continue;
+        }
+        secret_key = a.contains("auth.password");
+        let masked: Vec<String> = a
+            .split(' ')
+            .map(|tok| match tok.to_ascii_lowercase().find("password=") {
+                Some(i) => format!("{}***", &tok[..i + "password=".len()]),
+                None => tok.to_string(),
+            })
+            .collect();
+        out.push_str(&masked.join(" "));
+    }
+    out
+}
+
 /// Unbounded run. Private so that every public entry point goes through
 /// `bounded`.
 async fn run_cmd_unbounded(cmd: &str, args: &[&str], quiet: bool) -> Result<()> {
-    let full = format!("{cmd} {}", args.join(" "));
+    let full = shown_command(cmd, args);
     debug!(command = %full, "running");
     let out = tokio::process::Command::new(cmd)
         .args(args)
@@ -80,12 +116,12 @@ async fn cmd_output_unbounded(cmd: &str, args: &[&str]) -> Result<String> {
         .kill_on_drop(true)
         .output()
         .await
-        .with_context(|| format!("{cmd} {}", args.join(" ")))?;
+        .with_context(|| shown_command(cmd, args))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         bail!(
-            "{cmd} {}: exit {:?}: {stderr}",
-            args.join(" "),
+            "{}: exit {:?}: {stderr}",
+            shown_command(cmd, args),
             out.status.code()
         );
     }
@@ -175,7 +211,7 @@ pub fn ended(e: &anyhow::Error) -> Ended {
 }
 
 pub async fn run_cmd(cmd: &str, args: &[&str]) -> Result<()> {
-    let full = format!("{cmd} {}", args.join(" "));
+    let full = shown_command(cmd, args);
     bounded(
         &full,
         DEFAULT_CMD_TIMEOUT,
@@ -188,7 +224,7 @@ pub async fn run_cmd(cmd: &str, args: &[&str]) -> Result<()> {
 /// whose failure the caller expects and handles, such as iSCSI discovery
 /// against a peer target that is still starting.
 pub async fn run_cmd_quiet(cmd: &str, args: &[&str]) -> Result<()> {
-    let full = format!("{cmd} {}", args.join(" "));
+    let full = shown_command(cmd, args);
     bounded(
         &full,
         DEFAULT_CMD_TIMEOUT,
@@ -198,13 +234,13 @@ pub async fn run_cmd_quiet(cmd: &str, args: &[&str]) -> Result<()> {
 }
 
 pub async fn cmd_output(cmd: &str, args: &[&str]) -> Result<String> {
-    let full = format!("{cmd} {}", args.join(" "));
+    let full = shown_command(cmd, args);
     bounded(&full, DEFAULT_READ_TIMEOUT, cmd_output_unbounded(cmd, args)).await
 }
 
 /// `run_cmd` with an explicit bound in seconds instead of the default.
 pub async fn run_cmd_for(cmd: &str, args: &[&str], secs: u64) -> Result<()> {
-    let full = format!("{cmd} {}", args.join(" "));
+    let full = shown_command(cmd, args);
     bounded(
         &full,
         Duration::from_secs(secs),
@@ -215,7 +251,7 @@ pub async fn run_cmd_for(cmd: &str, args: &[&str], secs: u64) -> Result<()> {
 
 /// `cmd_output` with an explicit wall-clock bound (see `run_cmd_for`).
 pub async fn cmd_output_for(cmd: &str, args: &[&str], secs: u64) -> Result<String> {
-    let full = format!("{cmd} {}", args.join(" "));
+    let full = shown_command(cmd, args);
     bounded(
         &full,
         Duration::from_secs(secs),
@@ -229,7 +265,7 @@ pub async fn cmd_output_for(cmd: &str, args: &[&str], secs: u64) -> Result<Strin
 /// "no valid meta data" versus "no such file", for example). Returns `Err`
 /// only when the command cannot be spawned or times out.
 pub async fn cmd_status_for(cmd: &str, args: &[&str], secs: u64) -> Result<(bool, String, String)> {
-    let full = format!("{cmd} {}", args.join(" "));
+    let full = shown_command(cmd, args);
     bounded(&full, Duration::from_secs(secs), async {
         let out = tokio::process::Command::new(cmd)
             .args(args)
@@ -248,6 +284,49 @@ pub async fn cmd_status_for(cmd: &str, args: &[&str], secs: u64) -> Result<(bool
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn logged_command_lines_never_carry_a_password() {
+        use super::shown_command;
+        let t = shown_command(
+            "targetcli",
+            &["/iscsi/iqn.x/tpg1/acls/iqn.y set auth userid=twinstor password=s3cr3t"],
+        );
+        assert!(!t.contains("s3cr3t"), "{t}");
+        assert!(t.contains("userid=twinstor password=***"), "{t}");
+        let x = shown_command("xe", &["sr-create", "device-config:chappassword=s3cr3t"]);
+        assert_eq!(x, "xe sr-create device-config:chappassword=***");
+        let i = shown_command(
+            "iscsiadm",
+            &[
+                "-m",
+                "node",
+                "-n",
+                "node.session.auth.password",
+                "-v",
+                "s3cr3t",
+                "--op",
+                "update",
+            ],
+        );
+        assert!(!i.contains("s3cr3t"), "{i}");
+        assert!(
+            i.contains("node.session.auth.password -v *** --op update"),
+            "{i}"
+        );
+        // The user name is not a secret, and other commands are unchanged.
+        let u = shown_command(
+            "iscsiadm",
+            &["-n", "node.session.auth.username", "-v", "twinstor"],
+        );
+        assert!(u.ends_with("-v twinstor"), "{u}");
+        assert_eq!(
+            shown_command("drbdadm", &["status", "twinstor-data"]),
+            "drbdadm status twinstor-data"
+        );
+        let j = shown_command("xe", &["pool-join", "master-password=rootpw"]);
+        assert!(!j.contains("rootpw"), "{j}");
+    }
+
     use super::*;
 
     #[test]

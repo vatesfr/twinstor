@@ -125,7 +125,7 @@ async fn host_name(uuid: &str) -> String {
 /// operator who scripted the command decides from the output).
 pub(crate) async fn run(interactive: bool) -> Result<()> {
     println!(
-        "Checking the requirements (https://docs.vates.tech/tech-preview/twinstor/installation/#requirements):"
+        "Checking the requirements (see\n https://docs.vates.tech/tech-preview/twinstor/installation/#requirements):"
     );
 
     // 1. A pool of exactly two hosts. When this host is alone, the wizard

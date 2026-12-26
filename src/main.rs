@@ -78,9 +78,14 @@ fn init_logging(
         // `status --json` / `--plain` are polled by monitors, and a probe that
         // times out on wedged backing logs a warning at that moment; on
         // stdout (the fmt default) it would make the JSON unparseable.
+        // Colour only on a terminal: captured into a file or a pipe, the
+        // escape codes turned every line into noise.
+        use std::io::IsTerminal;
+        let ansi = std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none();
         tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_writer(std::io::stderr)
+            .with_ansi(ansi)
             .with_timer(timer)
             .init();
         Ok(None)

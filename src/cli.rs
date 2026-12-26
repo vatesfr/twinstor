@@ -315,8 +315,8 @@ enum Command {
     /// detected: do not name one.
     ///
     /// Run the same command on both hosts. The list takes effect within
-    /// seconds, without a restart, and the two hosts act on each other's
-    /// reading only while they hold the same list.
+    /// about a minute or two, without a restart, and the two hosts act on
+    /// each other's reading only while they hold the same list.
     #[command(display_order = 6, verbatim_doc_comment)]
     ClientProbe {
         #[command(subcommand)]
@@ -2055,6 +2055,31 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
         crate::heal_state::unix_now(),
     );
     let client_probe_mismatch = client_probe_peer.is_some();
+    // A probe that went silent while the gateway (or another probe) still
+    // answers leaves the client network reading as reachable, so nothing
+    // above degrades; but that probe no longer stands for the client
+    // network, and only `client-probe show` and doctor said so. Pinged here,
+    // all at once, so a dead probe costs one ping timeout.
+    let silent_probes: Vec<std::net::Ipv4Addr> =
+        if client_net_state == crate::state_machine::ClientNetState::Ok {
+            let handles: Vec<_> = client_probes
+                .iter()
+                .map(|p| tokio::spawn(crate::state_machine::client_probe_answers(*p)))
+                .collect();
+            let mut answers = Vec::with_capacity(handles.len());
+            for h in handles {
+                // A ping that could not run is no evidence of silence.
+                answers.push(h.await.unwrap_or(true));
+            }
+            client_probes
+                .iter()
+                .zip(answers)
+                .filter(|(_, ok)| !ok)
+                .map(|(p, _)| *p)
+                .collect()
+        } else {
+            Vec::new()
+        };
 
     // Kernel/module coverage: warn before a reboot into a kernel that has no
     // DRBD module (a host that boots without storage after a kernel update).
@@ -2419,6 +2444,10 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
         }
         if client_probe_mismatch {
             println!("client_probe_peer\tdiffers");
+        }
+        if !silent_probes.is_empty() {
+            let list: Vec<String> = silent_probes.iter().map(|p| p.to_string()).collect();
+            println!("client_probe_silent\t{}", list.join(", "));
         }
         if !missing_kernels.is_empty() {
             println!("kernels_missing_drbd\t{}", missing_kernels.join(", "));
@@ -2853,6 +2882,23 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
                 }
                 (0, None) => println!("{g}client net:  {line}"),
                 _ => println!("{g}             {line}"),
+            }
+        }
+    }
+    if !silent_probes.is_empty() {
+        let text = crate::client_probe::silent_probe_status_text(&silent_probes);
+        for (n, line) in crate::client_probe::wrapped(&text, CLIENT_NET_WIDTH)
+            .lines()
+            .enumerate()
+        {
+            if n == 0 {
+                println!(
+                    "{}             {}",
+                    st.marker(Sev::Warn),
+                    st.paint(Sev::Warn, line)
+                );
+            } else {
+                println!("{g}             {line}");
             }
         }
     }

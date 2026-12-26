@@ -64,19 +64,21 @@ const DRBD_CONF_DIR: &str = "/etc/drbd.d";
 pub const ARBITRATED_MODE_NOTE: &str = "\
 Note: in arbitrated mode, replication runs over the direct cable. The switched
 network carries the storage traffic (iSCSI) to the other host and is the
-fallback path for replication, so a switch failure does not split the
-two copies. If the whole switch dies, each host still sees the other over the
-cable and learns that it lost the gateway too; after 15 s both pause the
-automatic HA reboot (fencing) and keep their VMs running (unreachable by
-clients until the switch returns), then turn it back on. A router outage seen
-by both hosts is handled the same way. When a host loses only its own switch
-link, pool HA keeps one of the two hosts, in a fixed host order, and resets
-the other about twice its timeout later; the VMs then run on the host it
-kept, which clients may not reach until the link returns. A host that loses
-only its gateway while the other host still answers
-over the management network is not stopped. That check applies only when the
-other host's address is on that network. The direct link protects the storage
-path, not the VMs' network. How to choose the mode:
+fallback path for replication, so a switch failure does not split the two
+copies. If the whole switch dies, each host still sees the other over the
+cable and learns that it lost the gateway too; about 15 to 30 s later both
+pause the automatic HA reboot (fencing) and keep their VMs running
+(unreachable by clients until the switch returns), then turn it back on. A
+router outage seen by both hosts while the switch still works pauses
+nothing: pool HA still hears both hosts, both keep running, and status
+reports the outage. When a host loses only its own switch link, pool HA
+keeps one of the two hosts, in a fixed host order, and resets the other
+about twice its timeout later; the VMs then run on the host it kept, which
+clients may not reach until the link returns. A host that loses only its
+gateway while the other host still answers over the management network is
+not stopped (that check applies only when the other host's address is on
+that network). The direct link protects the storage path, not the VMs'
+network. How to choose the mode:
 https://docs.vates.tech/tech-preview/twinstor/installation/";
 
 pub struct SetupParams {
@@ -302,6 +304,21 @@ pub(crate) fn silent_client_network_refusal(gateway: Option<&str>, probes: &str)
     )
 }
 
+/// The warning of a second host that follows the first host's
+/// `--allow-silent-client-network`.
+pub(crate) fn silent_client_network_followed(gateway: Option<&str>, peer: &str) -> String {
+    let what = match gateway {
+        Some(gw) => format!("the default gateway ({gw}) does not answer ping from this host"),
+        None => "this host has no default gateway".to_string(),
+    };
+    format!(
+        "{what}, and {peer} was set up with {SILENT_CLIENT_NETWORK_FLAG}. This host follows \
+         {peer}'s choice: the pool starts in a fault state that `twinstor status` and \
+         `twinstor doctor` keep reporting until an address on the client network answers \
+         (allow ICMP echo on the gateway, or set one with `twinstor client-probe set`)."
+    )
+}
+
 /// Who decided on fate-shared mode before this run, if anyone: the first
 /// host when its published choice is fate-shared (`inherited_arbitrated` is
 /// its mode, None when it published nothing), else the pool itself when it
@@ -447,7 +464,7 @@ pub async fn run_setup(params: SetupParams) -> Result<()> {
     {
         match client_probe_setup_outcome(probe_source, &why, &peer_name) {
             Err(refusal) => anyhow::bail!("{refusal}"),
-            Ok(warning) => println!("  WARNING: {warning}"),
+            Ok(warning) => println!("{}", crate::render::wrap_after("  WARNING: ", &warning)),
         }
     }
     // An accidental re-run on a working pair must stop before any file is
@@ -462,6 +479,7 @@ pub async fn run_setup(params: SetupParams) -> Result<()> {
             pair.peer_uptodate,
         ),
         &peer_name,
+        pair.drbd_unread.as_deref(),
     ) {
         return Err(refusal.into());
     }
@@ -469,9 +487,25 @@ pub async fn run_setup(params: SetupParams) -> Result<()> {
     // without one is in a fault state from the start. A rebuild of a pool in
     // service follows the pool, with the warning printed further on.
     let gateway = detect_default_gateway().await;
+    let client_answers = client_network_answers(gateway.as_deref(), &client_probes).await;
+    // The second host follows the first host's choice to go on without an
+    // answering address, as it follows its other pool-wide choices: refusing
+    // here would leave half a pool installed.
+    let first_host_allowed = inherited
+        .as_ref()
+        .is_some_and(|inh| inh.silent_client_network);
+    if !client_answers && first_host_allowed && !params.allow_silent_client_network {
+        println!(
+            "{}",
+            crate::render::wrap_after(
+                "  WARNING: ",
+                &silent_client_network_followed(gateway.as_deref(), &peer_name)
+            )
+        );
+    }
     match client_net_gate(
-        client_network_answers(gateway.as_deref(), &client_probes).await,
-        params.allow_silent_client_network,
+        client_answers,
+        params.allow_silent_client_network || first_host_allowed,
         live,
     ) {
         ClientNetGate::Proceed | ClientNetGate::Warn => {}
@@ -486,10 +520,21 @@ pub async fn run_setup(params: SetupParams) -> Result<()> {
     // A rebuild of a live pair copies back from the peer: make sure its
     // DRBD answers now, before anything is stopped or wiped. Without it the
     // run would take the first-node path and promote an empty disk.
-    if live && !wait_for_peer(params.peer_ip, params.drbd_port.unwrap_or(7789), 15).await {
-        return Err(rerun_refusal(RerunGuard::PeerUnknown, &peer_name)
-            .expect("a refusal")
-            .into());
+    if live
+        && !rebuild_peer_proven(
+            pair.connected,
+            pair.peer_uptodate,
+            wait_for_peer(params.peer_ip, params.drbd_port.unwrap_or(7789), 15),
+        )
+        .await
+    {
+        return Err(rerun_refusal(
+            RerunGuard::PeerUnknown,
+            &peer_name,
+            pair.drbd_unread.as_deref(),
+        )
+        .expect("a refusal")
+        .into());
     }
     // Fate-shared mode with the peer, or a ping target, on a network that
     // can fail while another tiebreaker still answers lets both hosts keep
@@ -834,15 +879,27 @@ initiator_iqns = [{iqn_list}]
     let speed = |m: Option<u32>| m.map_or("speed unknown".to_string(), |m| format!("{m} Mbps"));
     if direct.is_some() {
         println!(
-            "  link:    direct cable {}, switched {} (arbitrated) -> resync c-fill-target \
-             {fill_target}, c-min-rate {min_rate}",
-            speed(direct_mbps),
-            speed(link_mbps)
+            "{}",
+            crate::render::wrap_after(
+                "  link:    ",
+                &format!(
+                    "direct cable {}, switched {} (arbitrated) -> resync c-fill-target \
+                     {fill_target}, c-min-rate {min_rate}",
+                    speed(direct_mbps),
+                    speed(link_mbps)
+                )
+            )
         );
     } else {
         println!(
-            "  link:    {} (fate-shared) -> resync c-fill-target {fill_target}, c-min-rate {min_rate}",
-            speed(link_mbps)
+            "{}",
+            crate::render::wrap_after(
+                "  link:    ",
+                &format!(
+                    "{} (fate-shared) -> resync c-fill-target {fill_target}, c-min-rate {min_rate}",
+                    speed(link_mbps)
+                )
+            )
         );
     }
 
@@ -850,7 +907,14 @@ initiator_iqns = [{iqn_list}]
     // paths (arbitrated mode, --direct-ip). See drbd_topology().
     if let Some((local_direct, _)) = direct {
         println!(
-            "  direct:  arbitrated mode: replication over {local_ip} (switch) + {local_direct} (direct link)"
+            "{}",
+            crate::render::wrap_after(
+                "  direct:  ",
+                &format!(
+                    "arbitrated mode: replication over {local_ip} (switch) + {local_direct} \
+                     (direct link)"
+                )
+            )
         );
         // Show the scope note (storage-path redundancy only) before writing
         // the config, so the operator knows what arbitrated mode does and does
@@ -995,6 +1059,7 @@ initiator_iqns = [{iqn_list}]
             chap_user: chap_user.clone(),
             publisher_uuid: local_host_uuid().await.unwrap_or_default(),
             chap_check: Some(chap_check_value(&chap_password)),
+            silent_client_network: params.allow_silent_client_network,
         })
         .await;
     }
@@ -1334,6 +1399,10 @@ pub(crate) struct PairState {
     pub connected: bool,
     /// The peer's disk is UpToDate as this host sees it right now.
     pub peer_uptodate: bool,
+    /// Why DRBD's status could not be read here, when it could not: a
+    /// refusal that rests on an unread status says so instead of reading as
+    /// "the other copy is not current".
+    pub drbd_unread: Option<String>,
 }
 
 impl PairState {
@@ -1375,15 +1444,30 @@ pub(crate) async fn twinstor_sr_exists() -> bool {
 }
 
 pub(crate) async fn live_pair_state() -> PairState {
-    let status = tokio::process::Command::new("drbdadm")
-        .args(["status", "twinstor-data"])
-        .output()
-        .await
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| crate::drbd::parse_drbdadm_text(&String::from_utf8_lossy(&o.stdout)).ok());
+    // Read twice before giving up: a single failed read (a drbdadm call that
+    // met a state change, a timeout) turned a healthy pair into "cannot see
+    // the other copy" at a rebuild.
+    let mut drbd_unread = None;
+    let mut status = None;
+    for attempt in 0..2 {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        match crate::cmd::cmd_output_for("drbdadm", &["status", "twinstor-data"], 15).await {
+            Ok(text) => match crate::drbd::parse_drbdadm_text(&text) {
+                Ok(s) => {
+                    status = Some(s);
+                    drbd_unread = None;
+                    break;
+                }
+                Err(e) => drbd_unread = Some(format!("{e:#}")),
+            },
+            Err(e) => drbd_unread = Some(format!("{e:#}")),
+        }
+    }
     use crate::drbd::{ConnectionState::Connected, DiskState::UpToDate};
     PairState {
+        drbd_unread,
         sr_exists: twinstor_sr_exists().await,
         local_uptodate: status.as_ref().is_some_and(|s| s.disk == UpToDate),
         connected: status.as_ref().is_some_and(|s| s.connection == Connected),
@@ -1441,7 +1525,11 @@ const REPLACE_BACKING_HINT: &str = "to give this host a new disk, use `twinstor 
      <new-device>`, which copies the data back from the other host";
 
 /// The refusal for a guard that stops setup, with the way out.
-pub(crate) fn rerun_refusal(guard: RerunGuard, peer: &str) -> Option<crate::render::CliError> {
+pub(crate) fn rerun_refusal(
+    guard: RerunGuard,
+    peer: &str,
+    drbd_unread: Option<&str>,
+) -> Option<crate::render::CliError> {
     match guard {
         RerunGuard::Proceed => None,
         RerunGuard::LiveSr => Some(
@@ -1464,6 +1552,20 @@ pub(crate) fn rerun_refusal(guard: RerunGuard, peer: &str) -> Option<crate::rend
                 "wait until `twinstor status` shows both copies UpToDate",
             )
             .explain("rebuilding this host would erase the only good copy"),
+        ),
+        RerunGuard::PeerUnknown if drbd_unread.is_some() => Some(
+            crate::render::CliError::new(
+                format!(
+                    "this pool already has a TwinStor SR, and DRBD's status could not be read \
+                     on this host ({}); nothing was changed",
+                    drbd_unread.unwrap_or_default()
+                ),
+                format!(
+                    "check `drbdadm status twinstor-data` here; when it shows {peer}'s copy \
+                     UpToDate, run this again"
+                ),
+            )
+            .explain("erasing this host's disk is only safe while the other copy is current"),
         ),
         RerunGuard::PeerUnknown => Some(
             crate::render::CliError::new(
@@ -1555,15 +1657,26 @@ async fn write_ping_targets(targets: &[IpAddr]) -> Result<()> {
         match &gateway {
             Some(gw) => {
                 println!(
-                    "  note: no extra ping targets set. Only the default gateway ({gw}) will be\n\
-                     \x20       used as the partition tiebreaker. Recommended: add a local always-on\n\
-                     \x20       IP (e.g. your switch) with --ping-target, or edit {PING_TARGETS_PATH}."
+                    "{}",
+                    crate::render::wrap_after(
+                        "  note: ",
+                        &format!(
+                            "no extra ping targets set. Only the default gateway ({gw}) will be \
+                             used as the partition tiebreaker. Recommended: add a local \
+                             always-on IP (e.g. your switch) with --ping-target, or edit \
+                             {PING_TARGETS_PATH}."
+                        )
+                    )
                 );
             }
             None => println!(
-                "  warning: no extra ping targets set and no default gateway detected \
-                 (--allow-no-tiebreaker accepted). The fence-peer handler has nothing to \
-                 probe and will freeze this node on any DRBD disconnect."
+                "{}",
+                crate::render::wrap_after(
+                    "  warning: ",
+                    "no extra ping targets set and no default gateway detected \
+                     (--allow-no-tiebreaker accepted). The fence-peer handler has nothing to \
+                     probe and will freeze this node on any DRBD disconnect."
+                )
             ),
         }
     } else {
@@ -1704,9 +1817,15 @@ async fn validate_direct_link(peer_direct: IpAddr) -> Result<()> {
             .unwrap_or(false);
         if !ok {
             println!(
-                "  WARNING: a full-MTU ({mtu} on {dev}) do-not-fragment ping to {peer} \
-                 fails: MTU mismatch on the direct link. Replication will underperform \
-                 or stall on large writes; align the MTU on both ends."
+                "{}",
+                crate::render::wrap_after(
+                    "  WARNING: ",
+                    &format!(
+                        "a full-MTU ({mtu} on {dev}) do-not-fragment ping to {peer} fails: MTU \
+                         mismatch on the direct link. Replication will underperform or stall on \
+                         large writes; align the MTU on both ends."
+                    )
+                )
             );
         }
     }
@@ -1714,9 +1833,14 @@ async fn validate_direct_link(peer_direct: IpAddr) -> Result<()> {
     if let Some(speed) = detect_link_speed_mbps(peer_direct).await {
         if speed < 1000 {
             println!(
-                "  WARNING: the direct link negotiated only {speed} Mbps. Every \
-                 synchronous write rides this cable; check for a bad cable/NIC or \
-                 autonegotiation failure."
+                "{}",
+                crate::render::wrap_after(
+                    "  WARNING: ",
+                    &format!(
+                        "the direct link negotiated only {speed} Mbps. Every synchronous write \
+                         rides this cable; check for a bad cable/NIC or autonegotiation failure."
+                    )
+                )
             );
         } else {
             println!("  direct link speed: {speed} Mbps");
@@ -2033,7 +2157,10 @@ async fn install_lvm_filter(backing: &Path) -> Result<()> {
             crate::cli::write_atomic_mode(std::path::Path::new(conf), patched.as_bytes(), 0o644)
                 .await
                 .with_context(|| format!("writing {conf}"))?;
-            println!("LVM filter: hiding {name} in {conf}");
+            println!(
+                "{}",
+                crate::render::wrap_after("LVM filter: ", &format!("hiding {name} in {conf}"))
+            );
         }
     }
     let _ = run_cmd("pvscan", &["--cache"]).await;
@@ -2285,12 +2412,15 @@ async fn report_gateway_answer(arbitrated: bool, extra_targets: bool, peer_ip: &
         arbitrated,
         extra_targets,
     );
-    println!("  {text}");
+    println!("{}", crate::render::wrap_prefixed("  ", 2, 4, &text));
     if never_answers
         && arbitrated
         && let Some(why) = crate::state_machine::peer_off_gateway_network(peer_ip).await
     {
-        println!("  WARNING: {}", master_stop_expected_text(peer_ip, &why));
+        println!(
+            "{}",
+            crate::render::wrap_after("  WARNING: ", &master_stop_expected_text(peer_ip, &why))
+        );
     }
 }
 
@@ -2313,6 +2443,11 @@ pub(crate) enum ProbeSource {
 /// two different lists are worse than one unconfirmed, and a host whose
 /// list has not answered decides nothing about isolation. A list already
 /// set is kept too: setup did not choose it.
+/// `text` ending with exactly one full stop.
+fn sentence(text: &str) -> String {
+    format!("{}.", text.trim_end().trim_end_matches(['.', ';']))
+}
+
 pub(crate) fn client_probe_setup_outcome(
     source: ProbeSource,
     why: &crate::client_probe::Refusal,
@@ -2320,9 +2455,12 @@ pub(crate) fn client_probe_setup_outcome(
 ) -> std::result::Result<String, String> {
     match source {
         ProbeSource::Given => Err(format!(
-            "{}. {}; or run setup without --client-probe.",
+            "{}. {} Fix the address (or name another one that answers), or, to install \
+             without an answering address on the client network, leave out --client-probe \
+             and add {SILENT_CLIENT_NETWORK_FLAG}: the pool then starts in a fault state \
+             that status and doctor keep reporting.",
             why.text(),
-            capitalized(&why.hint())
+            sentence(&capitalized(&why.hint()))
         )),
         ProbeSource::Inherited => Ok(format!(
             "the client probe set on {peer_name} cannot be confirmed from this host: {}. It is \
@@ -2697,9 +2835,11 @@ async fn open_firewall_ports(drbd_port: u16) {
     }
     let new_content = out.join("\n") + "\n";
 
-    if let Ok(()) = tokio::fs::write(iptables_file, &new_content).await {
-        let _ = run_cmd("systemctl", &["restart", "iptables"]).await;
-    }
+    // The file is for the next boot (or the next iptables restart); the
+    // running rules get the same two ACCEPTs inserted below. No restart of
+    // the iptables service here: it reloads the file and drops every rule an
+    // operator added at runtime without saving it.
+    let _ = tokio::fs::write(iptables_file, &new_content).await;
 
     // Also add live rules in case iptables service uses a different chain.
     // Guard each insert with `-C` so repeated `twinstor setup` runs don't stack
@@ -2761,6 +2901,19 @@ fn peer_wait_timeout_text(
          promoting this host...",
         waited_secs / 60
     )
+}
+
+/// Whether a rebuild may count on the peer's copy: this host sees the pair
+/// Connected with the peer UpToDate (DRBD stops listening on a path once the
+/// connection is up, so the peer's port does not answer on a healthy pair,
+/// and a rebuild of one was refused), else the peer's DRBD port answers
+/// (`probe`, run only when needed: it waits up to its timeout).
+async fn rebuild_peer_proven(
+    connected: bool,
+    peer_uptodate: bool,
+    probe: impl std::future::Future<Output = bool>,
+) -> bool {
+    (connected && peer_uptodate) || probe.await
 }
 
 async fn wait_for_peer(peer_ip: IpAddr, drbd_port: u16, timeout_secs: u64) -> bool {
@@ -2934,6 +3087,11 @@ pub struct SharedSetup {
     /// it wipes anything. None from a first node that predates it: the paste
     /// is then accepted unchecked, as before.
     pub chap_check: Option<String>,
+    /// The first node was set up with `--allow-silent-client-network`
+    /// (nothing on the client network answered there): the second node
+    /// follows that choice with a warning instead of refusing. False from a
+    /// first node that predates it.
+    pub silent_client_network: bool,
 }
 
 impl SharedSetup {
@@ -2949,7 +3107,7 @@ impl SharedSetup {
             .join(",");
         let direct = self.direct_ip.map(|d| d.to_string()).unwrap_or_default();
         format!(
-            "v=1;arbitrated={};peer_ip={};direct_ip={};ping={};full_sync={};drbd_port={};chap_user={};publisher={};chap_check={};client_probe={}",
+            "v=1;arbitrated={};peer_ip={};direct_ip={};ping={};full_sync={};drbd_port={};chap_user={};publisher={};chap_check={};client_probe={};silent_client={}",
             self.arbitrated as u8,
             self.peer_ip,
             direct,
@@ -2960,6 +3118,7 @@ impl SharedSetup {
             self.publisher_uuid,
             self.chap_check.as_deref().unwrap_or_default(),
             crate::client_probe::canonical(&self.client_probes),
+            self.silent_client_network as u8,
         )
     }
 
@@ -3010,6 +3169,7 @@ impl SharedSetup {
                 .get("chap_check")
                 .filter(|c| !c.is_empty())
                 .map(|c| c.to_string()),
+            silent_client_network: map.get("silent_client") == Some(&"1"),
         })
     }
 }
@@ -4432,12 +4592,13 @@ mod tests {
             chap_user: "twinstor".into(),
             publisher_uuid: "u".into(),
             chap_check: None,
+            silent_client_network: false,
         };
         let line = s.encode();
         // An added key at the end: the format stays v=1.
         assert!(line.starts_with("v=1;"), "{line}");
         assert!(
-            line.ends_with(";client_probe=192.0.2.10,192.0.2.11"),
+            line.ends_with(";client_probe=192.0.2.10,192.0.2.11;silent_client=0"),
             "{line}"
         );
         let back = SharedSetup::decode(&line).unwrap();
@@ -6485,7 +6646,13 @@ mod tests {
             refused.contains("physical device outside the pool"),
             "{refused}"
         );
-        assert!(refused.contains("without --client-probe"), "{refused}");
+        assert!(refused.contains("Fix the address"), "{refused}");
+        assert!(
+            refused.contains("leave out --client-probe and add --allow-silent-client-network"),
+            "{refused}"
+        );
+        assert!(!refused.contains(".;"), "{refused}");
+        assert!(!refused.contains(".."), "{refused}");
         // The first host's list: kept, with what it means for this host.
         let kept = client_probe_setup_outcome(ProbeSource::Inherited, &why, "node-a").unwrap();
         assert!(kept.contains("set on node-a cannot be confirmed"), "{kept}");
@@ -6521,6 +6688,7 @@ mod tests {
             chap_user: "twinstor".to_string(),
             publisher_uuid: "5e5e0004-0000-4000-8000-000000000004".to_string(),
             chap_check: Some(chap_check_value("s3cret")),
+            silent_client_network: true,
         };
         assert_eq!(SharedSetup::decode(&s.encode()), Some(s));
     }
@@ -6538,8 +6706,31 @@ mod tests {
             chap_user: "twinstor".to_string(),
             publisher_uuid: "abc".to_string(),
             chap_check: None,
+            silent_client_network: false,
         };
         assert_eq!(SharedSetup::decode(&s.encode()), Some(s));
+    }
+
+    /// A first host set up with --allow-silent-client-network hands that
+    /// choice to the second host (an older first host's line reads false),
+    /// and the second host says it follows it.
+    #[test]
+    fn the_second_host_follows_the_first_hosts_silent_client_network_choice() {
+        let line = "v=1;arbitrated=1;peer_ip=192.0.2.133;direct_ip=;ping=;full_sync=0;drbd_port=7789;chap_user=twinstor;publisher=u;chap_check=;client_probe=";
+        assert!(!SharedSetup::decode(line).unwrap().silent_client_network);
+        let with = format!("{line};silent_client=1");
+        assert!(SharedSetup::decode(&with).unwrap().silent_client_network);
+        let w = super::silent_client_network_followed(Some("192.0.2.1"), "host-a");
+        assert!(
+            w.contains("host-a was set up with --allow-silent-client-network"),
+            "{w}"
+        );
+        assert!(w.contains("This host follows host-a's choice"), "{w}");
+        // The gate lets a second host on when the first host chose it.
+        assert_eq!(
+            super::client_net_gate(false, true, false),
+            super::ClientNetGate::Warn
+        );
     }
 
     #[test]
@@ -7188,20 +7379,50 @@ mod setup_flow_tests {
 
     #[test]
     fn rerun_refusals_say_nothing_changed_and_the_way_out() {
-        assert!(rerun_refusal(RerunGuard::Proceed, "host-a").is_none());
-        let live = rerun_refusal(RerunGuard::LiveSr, "host-a").expect("refused");
+        assert!(rerun_refusal(RerunGuard::Proceed, "host-a", None).is_none());
+        let live = rerun_refusal(RerunGuard::LiveSr, "host-a", None).expect("refused");
         let text = format!("{live} {live:?}");
         assert!(text.contains("nothing was changed"), "{text}");
         assert!(text.contains("replace-backing"), "{text}");
         assert!(text.contains("twinstor status"), "{text}");
-        let unknown = rerun_refusal(RerunGuard::PeerUnknown, "host-a").expect("refused");
+        let unknown = rerun_refusal(RerunGuard::PeerUnknown, "host-a", None).expect("refused");
         let text = format!("{unknown} {unknown:?}");
         assert!(text.contains("nothing was changed"), "{text}");
         assert!(text.contains("replace-backing"), "{text}");
-        let only = rerun_refusal(RerunGuard::OnlyCurrentCopy, "host-a").expect("refused");
+        let only = rerun_refusal(RerunGuard::OnlyCurrentCopy, "host-a", None).expect("refused");
         let text = format!("{only} {only:?}");
         assert!(text.contains("only current copy"), "{text}");
         assert!(text.contains("host-a"), "{text}");
+        // A status that could not be read is named as such, not as a peer
+        // copy that is not current.
+        let unread = rerun_refusal(
+            RerunGuard::PeerUnknown,
+            "host-a",
+            Some("drbdadm status twinstor-data: exit Some(10)"),
+        )
+        .expect("refused");
+        let text = format!("{unread} {unread:?}");
+        assert!(text.contains("could not be read"), "{text}");
+        assert!(text.contains("exit Some(10)"), "{text}");
+        assert!(!text.contains("cannot see"), "{text}");
+    }
+
+    /// A rebuild of a healthy, Connected pair: the peer's DRBD port does not
+    /// answer (DRBD listens only while connecting), and the Connected,
+    /// UpToDate view proves the peer's copy instead. The probe is not run.
+    #[tokio::test]
+    async fn a_rebuild_of_a_connected_pair_needs_no_port_answer() {
+        let probe_ran = std::sync::atomic::AtomicBool::new(false);
+        let probe = async {
+            probe_ran.store(true, std::sync::atomic::Ordering::SeqCst);
+            false
+        };
+        assert!(rebuild_peer_proven(true, true, probe).await);
+        assert!(!probe_ran.load(std::sync::atomic::Ordering::SeqCst));
+        // Not Connected, or the peer not UpToDate: the port must answer.
+        assert!(!rebuild_peer_proven(true, false, async { false }).await);
+        assert!(!rebuild_peer_proven(false, true, async { false }).await);
+        assert!(rebuild_peer_proven(false, false, async { true }).await);
     }
 
     #[test]
@@ -7306,7 +7527,10 @@ mod setup_flow_tests {
         assert_eq!(client_net_gate(true, false, false), ClientNetGate::Proceed);
         assert_eq!(client_net_gate(true, true, true), ClientNetGate::Proceed);
         assert_eq!(client_net_gate(false, false, false), ClientNetGate::Refuse);
-        assert_eq!(client_net_gate(false, true, false), ClientNetGate::Warn);
+        assert_eq!(
+            super::client_net_gate(false, true, false),
+            super::ClientNetGate::Warn
+        );
         // A rebuild of a pool in service follows the pool, with the warning.
         assert_eq!(client_net_gate(false, false, true), ClientNetGate::Warn);
         let gw = silent_client_network_refusal(Some("192.0.2.1"), "");

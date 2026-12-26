@@ -155,7 +155,7 @@ impl Drop for NoEcho {
 }
 
 /// Read a secret from the terminal without echoing it.
-fn ask_secret(prompt: &str) -> Result<String> {
+pub(crate) fn ask_secret(prompt: &str) -> Result<String> {
     print!("{prompt}: ");
     std::io::stdout().flush()?;
     let mut line = String::new();
