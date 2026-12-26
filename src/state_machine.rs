@@ -14458,6 +14458,8 @@ impl StateMachine {
             masterless_last_recover: None,
             readmission_alerted_at: None,
         };
+        // The beacon's `acked=` line reads the record this daemon reads.
+        sm.beacon.set_acked_path(&sm.acked_record_path);
         sm.episode_recover_orphan();
         // A crash-boundary record from a previous daemon life is a restart
         // obligation: the pump resumes it.
@@ -32007,6 +32009,10 @@ impl StateMachine {
                       "freeze mode: the freeze budget ran out after the peer gave way; resuming \
                        this copy's I/O before the I/O stack could fail it (the peer discards its \
                        copy on the next handshake)");
+                // A lift while disconnected: make sure a generation carries
+                // the writes from here on (whatever the guard finds, the
+                // budget is out, so the copy is resumed as before).
+                let _ = self.fresh_generation_guard("freeze_budget_keep").await;
                 match self.drbd.resume_io().await {
                     Ok(()) => {
                         let _ = std::fs::remove_file(&self.yield_path);
@@ -32304,19 +32310,23 @@ impl StateMachine {
                     // new generation, and past the budget this copy is kept
                     // and resumed (`freeze_tick`), never discarded under it.
                     if read_fork_record(&self.win_path).is_none() {
-                        match self.drbd.new_current_uuid().await {
-                            Ok(()) => {
+                        // Only through the generation guard: a second
+                        // generation in the same disconnect would make the
+                        // peer's resync a full one.
+                        match self.fresh_generation_guard("freeze_keep").await {
+                            GenGuard::Started | GenGuard::Exists => {
                                 warn!(heal_event = "freeze_keep", incident = ?self.incident_id,
                                       local_current = ?hs.map(|h| format!("{:016X}", h.local.current)),
                                       peer_current = ?hs.map(|h| format!("{:016X}", h.peer.current)),
                                       "freeze mode: the peer gave way to this node's frozen guests; \
-                                       new data generation here, resuming the guests and connecting \
-                                       as the sync source");
+                                       a new data generation here (started now, or already for this \
+                                       disconnect), resuming the guests and connecting as the sync \
+                                       source");
                                 write_fork_record(&self.win_path, hs.map(|h| h.peer.current));
                             }
-                            Err(e) => {
-                                warn!(heal_event = "freeze_keep", step = "new_generation_failed", error = %e,
-                                      "freeze mode: could not start a new data generation; retrying");
+                            other => {
+                                warn!(heal_event = "freeze_keep", step = "new_generation_failed", guard = ?other,
+                                      "freeze mode: could not make sure of a new data generation; retrying");
                                 return true;
                             }
                         }
@@ -33007,6 +33017,60 @@ impl StateMachine {
     /// generation (every later handshake then reads the peer's copy as behind
     /// and never exchanges the conflicting writes), the yield files gone (a
     /// fence-peer run that gets its lock afterwards reads the keep intent),
+    /// The daemon's side of the generation guard (the fence-peer handler's
+    /// `fresh_generation_guard` says why it exists): before a lift while not
+    /// Connected, start a new data generation when none exists toward the
+    /// peer (bitmap generation 0), never a second one (that would make the
+    /// next handshake a full resync), and none when the bitmap generation
+    /// cannot be read. When DRBD's own pending generation was intact, its
+    /// rotation at the lift then starts nothing, so this is the generation
+    /// DRBD would have started. `lift` names the caller, for the log.
+    async fn fresh_generation_guard(&self, lift: &'static str) -> GenGuard {
+        let Ok(s) = self.drbd.status().await else {
+            return GenGuard::Unread;
+        };
+        if s.connection == ConnectionState::Connected {
+            return GenGuard::Connected;
+        }
+        if s.disk != DiskState::UpToDate {
+            info!(heal_event = "generation_guard", lift, disk = ?s.disk,
+                  "not UpToDate: no new data generation started before the lift");
+            return GenGuard::NotUpToDate;
+        }
+        match self.drbd.peer_bitmap_uuid().await {
+            None => {
+                warn!(
+                    heal_event = "generation_guard",
+                    lift,
+                    "the bitmap generation toward the peer could not be read (drbdsetup \
+                       get-gi): no new data generation started"
+                );
+                GenGuard::Unread
+            }
+            Some(bm) if bm != 0 => {
+                info!(heal_event = "generation_guard", lift, bitmap = %format!("{bm:016X}"),
+                      "a data generation exists for this disconnect: none started");
+                GenGuard::Exists
+            }
+            Some(_) => match self.drbd.new_current_uuid().await {
+                Ok(()) => {
+                    warn!(
+                        heal_event = "generation_guard",
+                        lift,
+                        "new data generation started before the lift, so the writes from \
+                           here on resync to the peer"
+                    );
+                    GenGuard::Started
+                }
+                Err(e) => {
+                    warn!(heal_event = "generation_guard", lift, error = %e,
+                          "new-current-uuid failed");
+                    GenGuard::Failed
+                }
+            },
+        }
+    }
+
     /// then the resume.
     async fn arb_keep_step(&mut self, peer_gen: u64) {
         let Ok(s) = self.drbd.status().await else {
@@ -33029,13 +33093,18 @@ impl StateMachine {
             return;
         }
         let current = self.drbd.local_current_uuid().await;
-        if current.is_none_or(|c| same_gen(c, peer_gen))
-            && let Err(e) = self.drbd.new_current_uuid().await
-        {
-            warn!(heal_event = "arb_mutual_freeze_new_gen_failed", error = %e,
-                  incident = ?self.incident_id,
-                  "arbitrated: could not start a new data generation; retrying");
-            return;
+        // Only through the generation guard: a second generation in the same
+        // disconnect would turn the peer's resync into a full one.
+        if current.is_none_or(|c| same_gen(c, peer_gen)) {
+            match self.fresh_generation_guard("arb_keep").await {
+                GenGuard::Started | GenGuard::Exists => {}
+                other => {
+                    warn!(heal_event = "arb_mutual_freeze_new_gen_failed", guard = ?other,
+                          incident = ?self.incident_id,
+                          "arbitrated: could not make sure of a new data generation; retrying");
+                    return;
+                }
+            }
         }
         for p in [&self.yield_path, &self.latch_path, &self.yield_guests_path] {
             let _ = std::fs::remove_file(p);
@@ -33946,7 +34015,8 @@ impl StateMachine {
                                 self.sb_resolved_alerted = xapi::send_split_brain_alert(
                                     "TwinStor split-brain auto-resolved: this node won the \
                                      resolution, kept its data and is the sync source. The peer's \
-                                     diverged writes were discarded. Verify any VMs that were \
+                                     diverged writes are replaced as it resyncs from this node. \
+                                     Verify any VMs that were \
                                      running on the peer during the partition.",
                                 )
                                 .await;
@@ -34193,10 +34263,11 @@ impl StateMachine {
                             self.spawn_survivor_ha_reset();
                         }
                     } else {
+                        let next = winner_waiting_next(&self.config.node.peer);
                         self.heal_state_update(
                             "winner_waiting",
                             "split-brain resolved in this node's favor (this node keeps its data); waiting for the peer to reconnect and resync",
-                            None,
+                            Some(&next),
                         );
                         info!("split-brain: peer has not resynced yet, will retry next tick");
                     }
@@ -34209,10 +34280,11 @@ impl StateMachine {
                     // healthy sweep does), and re-arming the restart here would
                     // let a flapping link drive repeated restarts.
                     self.survivor_episode_end();
+                    let next = winner_waiting_next(&self.config.node.peer);
                     self.heal_state_update(
                         "winner_waiting",
                         "split-brain resolved in this node's favor (this node keeps its data); waiting for the peer to reconnect and resync",
-                        None,
+                        Some(&next),
                     );
                     info!("split-brain: peer has not resynced yet, will retry next tick");
                 }
@@ -37869,6 +37941,35 @@ const BOUNDARY_RESTART_SLOW: Duration = Duration::from_secs(15 * 60);
 
 /// The fork's identity for the boundary record: the two diverged current
 /// generation UUIDs as this node saw them at the handshake.
+/// What the generation guard did (`StateMachine::fresh_generation_guard`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GenGuard {
+    /// A new data generation was started.
+    Started,
+    /// One exists already toward the peer: none started.
+    Exists,
+    /// The pair is Connected: no lift while disconnected (DRBD refuses a
+    /// new generation then).
+    Connected,
+    /// This copy is not UpToDate: none started.
+    NotUpToDate,
+    /// The status or the bitmap generation could not be read: none started.
+    Unread,
+    /// `new-current-uuid` failed.
+    Failed,
+}
+
+/// The next step a waiting split-brain winner names: nothing here, and
+/// where to look when the peer does not come by itself (it may hold for the
+/// operator, be StandAlone, or be down). Pure.
+fn winner_waiting_next(peer: &str) -> String {
+    format!(
+        "nothing to do on this node; if {peer} has not reconnected within a few minutes, run \
+         `twinstor status` on {peer}: it says what holds it and the step to take there (a host \
+         that is down resyncs from this node when it comes back)"
+    )
+}
+
 fn fork_key(hs: &crate::drbd::HandshakeGen) -> String {
     format!("{:016X}-{:016X}", hs.local.current, hs.peer.current)
 }
@@ -38272,9 +38373,9 @@ fn diverged_alert_body(
              activity-log marks DRBD sets at restart rather than writes made during the split, \
              and its count cannot tell the two apart. Weighed without that allowance, the kept \
              copy holds ~{kept_w} blocks against ~{lost_w} on {rolled_back_host} (raw counts {} \
-             vs {}). Up to ~{} blocks on {rolled_back_host} were discarded; if {rolled_back_host} \
-             served guest writes after the split and before its crash, those writes are among \
-             them.",
+             vs {}). Up to ~{} blocks on {rolled_back_host} are discarded when it resyncs from \
+             the kept copy; if {rolled_back_host} served guest writes after the split and before \
+             its crash, those writes are among them.",
             DRBD_DEFAULT_AL_EXTENTS * BITS_PER_AL_EXTENT,
             if lost.crashed_primary() {
                 lost.bits
@@ -38287,15 +38388,19 @@ fn diverged_alert_body(
         )
     } else {
         format!(
-            "twinstor kept the copy holding the most un-replicated writes (~{} vs ~{} blocks); \
-             ~{} un-replicated blocks written on {rolled_back_host} were discarded.",
+            "twinstor keeps the copy holding the most un-replicated writes (~{} vs ~{} blocks); \
+             the ~{} un-replicated blocks written on {rolled_back_host} are discarded when \
+             {rolled_back_host} resyncs from the kept copy.",
             kept.bits, lost.bits, lost.bits
         )
     };
     format!(
-        "TwinStor: split-brain resolved as a true fork: both nodes wrote committed data while \
-         disconnected, so there is no merge. {why} Any VM that was running on {rolled_back_host} \
-         during the partition lost its most recent writes to the TwinStor SR; verify those VMs. \
+        "TwinStor: split-brain decided as a true fork: both nodes wrote committed data while \
+         disconnected, so there is no merge. {why} This alert is sent when the copy to keep is \
+         decided, before that resync: until {rolled_back_host} takes it, nothing is discarded, \
+         and if {rolled_back_host} holds instead, its status says what is pending. Any VM that \
+         was running on {rolled_back_host} during the partition loses its most recent writes to \
+         the TwinStor SR with that resync; verify those VMs. \
          This happens when both hosts keep serving while they cannot see each other (a \
          replication-only cut while both still reach the gateway), until HA fences one of them."
     )
@@ -39410,6 +39515,9 @@ mod tests {
         peer_missing: AtomicBool,
         // `recreate_connection` refuses before deleting anything.
         refuse_recreate: AtomicBool,
+        // The bitmap generation toward the peer (`peer_bitmap_uuid`; None =
+        // unreadable). `new_current_uuid` sets it, as DRBD's rotation does.
+        peer_bitmap: Mutex<Option<u64>>,
     }
 
     impl MockDrbd {
@@ -39434,6 +39542,7 @@ mod tests {
                 fail_recreate: AtomicBool::new(false),
                 peer_missing: AtomicBool::new(false),
                 refuse_recreate: AtomicBool::new(false),
+                peer_bitmap: Mutex::new(Some(0)),
                 handshake: Mutex::new(None),
                 reads: Mutex::new(Vec::new()),
                 primary_called: AtomicBool::new(false),
@@ -39626,7 +39735,12 @@ mod tests {
         }
         async fn new_current_uuid(&self) -> Result<()> {
             self.record("new_current_uuid");
+            let current = self.current_uuid.lock().unwrap().unwrap_or(0x5EED);
+            *self.peer_bitmap.lock().unwrap() = Some(current);
             Ok(())
+        }
+        async fn peer_bitmap_uuid(&self) -> Option<u64> {
+            *self.peer_bitmap.lock().unwrap()
         }
         async fn set_fencing(&self, policy: &str) -> Result<()> {
             *self.fencing.lock().unwrap() = Some(policy.to_string());
@@ -39792,6 +39906,9 @@ mod tests {
         }
         async fn new_current_uuid(&self) -> Result<()> {
             self.0.new_current_uuid().await
+        }
+        async fn peer_bitmap_uuid(&self) -> Option<u64> {
+            self.0.peer_bitmap_uuid().await
         }
         async fn attach(&self) -> Result<()> {
             self.0.attach().await
@@ -45130,7 +45247,7 @@ poll_interval_ms = 10
             );
             assert_eq!(
                 line.split_once('\n').map(|(_, rest)| rest),
-                Some(list_line(&watch.list).as_str()),
+                Some(format!("{}acked=0\n", list_line(&watch.list)).as_str()),
                 "{step}: {line}"
             );
         };
@@ -45177,7 +45294,9 @@ poll_interval_ms = 10
         assert!(!client_net_watch_read(&mut w, Some(&beacon), Ok(vec![])));
         assert!(client_net_watch_read(&mut w, Some(&beacon), Ok(vec![])));
         check(&w, Served::Unknown, "removed");
-        assert_eq!(beacon.wire_line().matches('\n').count(), 1);
+        // The first line, then the record line alone (no probe line).
+        assert_eq!(beacon.wire_line().matches('\n').count(), 2);
+        assert!(!beacon.wire_line().contains("probe="));
         // A restart restores a confirmation for its own list only.
         let beacon = crate::peer_signal::PeerBeacon::new("node-a", "data");
         let w = client_net_watch_start(Some(&beacon), a.clone(), false, Some("192.0.2.10"));
@@ -45189,7 +45308,7 @@ poll_interval_ms = 10
         let beacon = crate::peer_signal::PeerBeacon::new("node-a", "data");
         let w = client_net_watch_start(Some(&beacon), vec![], true, Some("192.0.2.10"));
         assert!(w.answered && beacon.confirmed());
-        assert_eq!(beacon.wire_line(), "? twinstor1 node-a data ?\n");
+        assert_eq!(beacon.wire_line(), "? twinstor1 node-a data ?\nacked=0\n");
         // Without a beacon (fate-shared) the steps are the watch's own.
         let mut w = client_net_watch_start(Option::None, a, false, Option::None);
         assert_eq!(

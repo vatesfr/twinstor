@@ -29,13 +29,15 @@ echo "$(date '+%Y-%m-%d %H:%M:%S') resource=$RESOURCE" > "$MARKER"
 log "DETECTED on $RESOURCE - marker written, daemon will auto-resolve"
 
 # Best-effort immediate notification. The daemon sends a richer alert once it
-# resolves; this one fires the moment DRBD detects the split-brain. Wrap xe in
+# resolves; this one fires the moment DRBD detects the split-brain, before any
+# decision, so it states nothing as done or as certain to happen: a split can
+# also end held for the operator. Wrap xe in
 # a timeout: handlers run with no controlling terminal and XAPI may be slow.
 HOST_UUID=$(timeout 5 xe host-list hostname="$(hostname)" params=uuid --minimal 2>/dev/null)
 if [ -n "$HOST_UUID" ]; then
     timeout 5 xe message-create host-uuid="$HOST_UUID" \
         name=twinstor_split_brain priority=1 \
-        body="TWINSTOR detected DRBD split-brain on $RESOURCE. Both nodes wrote independently while disconnected. Auto-resolving now: the losing node's diverged writes will be discarded and its VMs restarted on the winner. Verify any VMs that were running on the losing node." \
+        body="TWINSTOR detected DRBD split-brain on $RESOURCE: both copies took writes while the hosts were disconnected, so neither holds all of them. Nothing has been discarded yet. When TwinStor can tell which copy to keep, it resolves the split itself and a later alert names the copy kept and the writes given up; when it cannot, it changes nothing and a later alert or twinstor status says what to do." \
         >/dev/null 2>&1
 fi
 

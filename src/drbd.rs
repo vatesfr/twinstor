@@ -296,6 +296,15 @@ pub trait DrbdControl: Send + Sync {
     async fn local_current_uuid(&self) -> Option<u64> {
         None
     }
+    /// The bitmap generation toward the peer (`parse_gi_bitmap`), read from
+    /// the kernel with `drbdsetup get-gi <res> <peer-node-id> 0`: a lockless
+    /// netlink read that answers while the I/O is suspended. Never through
+    /// `drbdadm get-gi`, which falls back to the on-disk metadata (possibly
+    /// older than the kernel's) when its drbdsetup call fails. `None` when
+    /// unreadable. Default `None`.
+    async fn peer_bitmap_uuid(&self) -> Option<u64> {
+        None
+    }
     /// Per-path state of the connection (arbitrated mode has two paths;
     /// fate-shared one). Default is "unknown" (empty) so test doubles and
     /// transports without path visibility degrade to a no-op in callers.
@@ -430,6 +439,15 @@ impl DrbdController {
 
 #[async_trait::async_trait]
 impl DrbdControl for DrbdController {
+    async fn peer_bitmap_uuid(&self) -> Option<u64> {
+        let node = peer_node_id(&self.resource).await?.to_string();
+        let text =
+            crate::cmd::cmd_output_for("drbdsetup", &["get-gi", &self.resource, &node, "0"], 15)
+                .await
+                .ok()?;
+        parse_gi_bitmap(&text)
+    }
+
     async fn local_current_uuid(&self) -> Option<u64> {
         let text = crate::cmd::cmd_output_for("drbdadm", &["show-gi", &self.resource], 15)
             .await
@@ -1336,6 +1354,20 @@ pub fn scan_unfrozen_windows(dmesg: &str, resource: &str) -> Vec<UnfrozenWindow>
         }
     }
     out
+}
+
+/// The bitmap generation of a `drbdsetup get-gi` line (its second field):
+/// 0 while no new data generation was started since the copies were last
+/// in sync. `None` for anything else. Pure.
+pub fn parse_gi_bitmap(text: &str) -> Option<u64> {
+    let mut f = text.lines().next()?.trim().split(':');
+    let cur = f.next()?;
+    let bm = f.next()?;
+    if cur.len() != 16 || bm.len() != 16 {
+        return None;
+    }
+    u64::from_str_radix(cur, 16).ok()?;
+    u64::from_str_radix(bm, 16).ok()
 }
 
 /// The kernel message DRBD logs when it clears the bitmap and its base

@@ -4036,12 +4036,20 @@ mod tests {
                      dstate) cat $S/dstate 2>/dev/null || echo UpToDate/UpToDate ;;\n\
                      suspend-io) [ -f $S/suspend_rc ] && exit $(cat $S/suspend_rc); echo user,fencing > $S/susp; [ -f $S/suspend_hangs ] && sleep 30 ;;\n\
                      resume-io) echo no > $S/susp; [ -f $S/drop_on_resume ] && {{ echo '[9.9] drbd twinstor-data x: conn( Connected -> NetworkFailure )' >> $S/dmesg_after; echo Connecting > $S/cstate; }} ;;\n\
-                     new-current-uuid) [ -f $S/ncu_rc ] && {{ echo 'Failure: (151) Device is connected' >&2; exit $(cat $S/ncu_rc); }}; cat $S/gi_new > $S/gi ;;\n\
+                     new-current-uuid) [ -f $S/ncu_rc ] && {{ echo 'Failure: (151) Device is connected' >&2; exit $(cat $S/ncu_rc); }}; if [ -f $S/gi_new ]; then cat $S/gi_new > $S/gi; else g=$(cat $S/gi); r=${{g#*:}}; echo \"AAAA0000AAAA0000:${{g%%:*}}:${{r#*:}}\" > $S/gi; fi ;;\n\
                      esac\nexit 0\n",
                         st = st.display()
                     ),
                 ),
-                ("drbdsetup", "#!/bin/sh\nexit 0\n".to_string()),
+                (
+                    "drbdsetup",
+                    format!(
+                        "#!/bin/sh\nS={st}\ncase \"$1\" in\n\
+                     get-gi) echo \"$*\" >> $S/drbdsetup.calls; [ -f $S/getgi_fails ] && exit 10; cat $S/gi 2>/dev/null ;;\n\
+                     esac\nexit 0\n",
+                        st = st.display()
+                    ),
+                ),
                 (
                     "ping",
                     format!("#!/bin/sh\nexit $(cat {}/ping_rc)\n", st.display()),
@@ -4097,6 +4105,7 @@ mod tests {
                 .env("TWINSTOR_KMSG", self.root.join("state/kmsg"))
                 .env("TWINSTOR_VARLIB_DIR", self.root.join("varlib"))
                 .env("DRBD_RESOURCE", "twinstor-data")
+                .env("DRBD_PEER_NODE_ID", "1")
                 .env("TWINSTOR_DAEMON_EXE", self.daemon_exe());
             c
         }
@@ -4965,7 +4974,7 @@ mod tests {
             format!("peer_address = \"{ip}\"\ndrbd_port = {drbd_port}\n"),
         )
         .unwrap();
-        std::fs::write(rig.root.join("bin/drbdsetup"), format!("#!/bin/sh\necho 'exists connection name:twinstor-data peer-node-id:1 conn-name:twinstor-2 connection:StandAlone'\necho 'exists path name:twinstor-data peer-node-id:1 conn-name:twinstor-2 local:ipv4:127.0.0.1:7789 peer:ipv4:{ip}:7789 established:no'\n")).unwrap();
+        std::fs::write(rig.root.join("bin/drbdsetup"), format!("#!/bin/sh\nif [ \"$1\" = get-gi ]; then cat {st}/gi 2>/dev/null; exit 0; fi\necho 'exists connection name:twinstor-data peer-node-id:1 conn-name:twinstor-2 connection:StandAlone'\necho 'exists path name:twinstor-data peer-node-id:1 conn-name:twinstor-2 local:ipv4:127.0.0.1:7789 peer:ipv4:{ip}:7789 established:no'\n", st = rig.root.join("state").display())).unwrap();
         rig
     }
 
@@ -5588,46 +5597,57 @@ mod tests {
 
     fn acked_rig(tag: &str, dmesg: &str, gi: &str) -> (FenceRig, FakeProc) {
         let (rig, daemon) = unfrozen_flap_rig(tag);
+        // No gateway: the run yields, so no survive lift (and its generation
+        // guard) mixes into what detection itself did.
+        rig.set("ping_rc", "1");
         rig.set("dmesg", dmesg);
         rig.set("cstate", "Connecting");
         rig.set("gi", gi);
-        rig.set("gi_new", "1111222233334444:5F12914C7723CBA1:C02ABC42EBB4E4C4:0AC12B31A9D35152:1:1:0:0:0:0:0:0:0:1:0:1\n");
         (rig, daemon)
     }
 
     const GI_NO_NEW_GEN: &str = "5F12914C7723CBA1:0000000000000000:C02ABC42EBB4E4C4:0AC12B31A9D35152:1:1:0:0:0:0:0:0:0:1:0:1\n";
 
-    /// DRBD cleared the freeze of this very disconnect: the copy is frozen,
-    /// recorded durably (before the new generation), and a new data
-    /// generation is started while still disconnected, so the next handshake
-    /// resyncs the writes instead of calling the copies identical.
+    /// DRBD cleared the freeze of this very disconnect: the copy is frozen and
+    /// recorded durably, and no new data generation is started (on a test
+    /// pool one made the peer refuse the handshake and fork; without it the
+    /// next handshake is the old no-sync, which the repair command fixes).
     #[test]
-    fn fence_peer_records_and_regenerates_a_copy_drbd_unfroze() {
+    fn fence_peer_records_a_copy_drbd_unfroze_without_a_new_generation() {
         if !fence_rig_usable() {
             return;
         }
         let (rig, _daemon) = acked_rig("ackedwin", STALE_CLEAR_DMESG, GI_NO_NEW_GEN);
         let _ = rig.run(5);
         let calls = drbdadm_calls(&rig);
-        let susp = calls.find("suspend-io").expect("frozen");
-        let ncu = calls.find("new-current-uuid").expect("new generation");
-        assert!(susp < ncu, "{calls}");
+        assert!(calls.contains("suspend-io"), "frozen: {calls}");
+        assert!(!calls.contains("new-current-uuid"), "{calls}");
+        assert!(!calls.contains("get-gi"), "read with drbdsetup: {calls}");
+        let setup_calls =
+            std::fs::read_to_string(rig.root.join("state/drbdsetup.calls")).unwrap_or_default();
+        assert!(
+            setup_calls.contains("get-gi twinstor-data 1 0"),
+            "{setup_calls}"
+        );
         let rec = std::fs::read_to_string(rig.root.join("varlib/acked-while-disconnected"))
             .expect("recorded");
         assert!(rec.contains("old_current=5F12914C7723CBA1"), "{rec}");
-        assert!(rec.contains("new_current=1111222233334444"), "{rec}");
+        assert!(!rec.contains("new_current="), "{rec}");
         assert!(!rec.contains("verify=1"), "{rec}");
+        assert!(rig.log().contains("verify-and-repair"), "{}", rig.log());
         assert!(
-            rig.log().contains("a new data generation started"),
-            "{}",
-            rig.log()
+            std::fs::read_to_string(rig.root.join("state/kmsg"))
+                .unwrap_or_default()
+                .contains("twinstor-fence-peer acked twinstor-data"),
+            "the scan's mark"
         );
     }
 
-    /// A generation already started for this disconnect carries the writes:
-    /// recorded, no second generation.
+    /// A generation already started toward the peer carries the writes (the
+    /// next handshake is no no-sync): frozen, marked, but no record, and no
+    /// second generation.
     #[test]
-    fn fence_peer_records_without_a_second_generation_when_one_exists() {
+    fn fence_peer_does_not_record_a_window_a_generation_carries() {
         if !fence_rig_usable() {
             return;
         }
@@ -5635,25 +5655,51 @@ mod tests {
         let (rig, _daemon) = acked_rig("ackedgen", STALE_CLEAR_DMESG, gi);
         let _ = rig.run(5);
         assert!(!drbdadm_calls(&rig).contains("new-current-uuid"));
-        let rec = std::fs::read_to_string(rig.root.join("varlib/acked-while-disconnected"))
-            .expect("recorded");
-        assert!(rec.contains("new_current=1111222233334444"), "{rec}");
+        assert!(drbdadm_calls(&rig).contains("suspend-io"));
+        assert!(!rig.root.join("varlib/acked-while-disconnected").exists());
+        assert!(rig.log().contains("no record"), "{}", rig.log());
     }
 
-    /// The pair reconnected before the new generation: recorded with the
-    /// online verify flag, and said so.
+    /// The generation cannot be read: the window is recorded anyway (the
+    /// record is advisory, and a missing one would hide the interval).
     #[test]
-    fn fence_peer_flags_a_window_it_could_not_regenerate() {
+    fn fence_peer_records_a_window_when_the_generation_cannot_be_read() {
         if !fence_rig_usable() {
             return;
         }
-        let (rig, _daemon) = acked_rig("ackedconn", STALE_CLEAR_DMESG, GI_NO_NEW_GEN);
-        rig.set("ncu_rc", "10");
+        let (rig, _daemon) = acked_rig("ackedunread", STALE_CLEAR_DMESG, GI_NO_NEW_GEN);
+        rig.set("getgi_fails", "");
         let _ = rig.run(5);
         let rec = std::fs::read_to_string(rig.root.join("varlib/acked-while-disconnected"))
             .expect("recorded");
-        assert!(rec.contains("verify=1"), "{rec}");
-        assert!(rig.log().contains("online verify"), "{}", rig.log());
+        assert!(rec.contains("old_current=unknown"), "{rec}");
+        assert!(!drbdadm_calls(&rig).contains("new-current-uuid"));
+    }
+
+    /// DRBD's stale clear while a user suspend holds the I/O ("susp-io(
+    /// user,fencing -> user ) [after-fencing]"): nothing was acknowledged, so
+    /// no record, but the run says the pending generation is gone.
+    #[test]
+    fn fence_peer_notes_a_stale_clear_under_a_hold_without_a_record() {
+        if !fence_rig_usable() {
+            return;
+        }
+        let dmesg = "\
+[ 5000.100000] drbd twinstor-data xcp-ng-demo-2: conn( Connecting -> Connected ) peer( Unknown -> Primary ) [connected]\n\
+[ 5000.400100] drbd twinstor-data xcp-ng-demo-2: conn( Connected -> NetworkFailure ) peer( Primary -> Unknown )\n\
+[ 5000.400200] drbd twinstor-data: susp-io( user,fencing -> user ) [after-fencing]\n";
+        let (rig, _daemon) = acked_rig("ackeduser", dmesg, GI_NO_NEW_GEN);
+        rig.set("susp", "user");
+        rig.set("ping_rc", "1");
+        let _ = rig.run(5);
+        assert!(!rig.root.join("varlib/acked-while-disconnected").exists());
+        assert!(
+            rig.log()
+                .contains("pending new data generation was cleared too"),
+            "{}",
+            rig.log()
+        );
+        assert!(!drbdadm_calls(&rig).contains("new-current-uuid"));
     }
 
     /// A lift that belongs is not a window: a survive answer (fence-peer exit
@@ -5740,10 +5786,6 @@ mod tests {
         rig.set("susp", "user,fencing");
         rig.set("drop_on_resume", "");
         rig.set("gi", GI_NO_NEW_GEN);
-        rig.set(
-            "gi_new",
-            "1111222233334444:5F12914C7723CBA1:C02ABC42EBB4E4C4:0AC12B31A9D35152:1:1:0:0:0:0:0:0:0:1:0:1\n",
-        );
         let _ = rig.run(5);
         let calls = drbdadm_calls(&rig);
         let resume = calls.find("resume-io").expect("lifted");
@@ -5755,7 +5797,23 @@ mod tests {
             rec.contains("a lift on a settled link landed after a drop"),
             "{rec}"
         );
-        assert!(rec.contains("new_current=1111222233334444"), "{rec}");
+        assert!(!rec.contains("new_current="), "{rec}");
+        assert!(!drbdadm_calls(&rig).contains("new-current-uuid"));
+        // When the lift's resume-io started a generation (DRBD's pending one
+        // was intact), the next handshake carries the writes: no record.
+        let rig = FenceRig::new("liftracedgen");
+        let daemon = rig.fake_process("daemon");
+        rig.flag(daemon.pid());
+        rig.set("cstate", "Connected");
+        rig.set("susp", "user,fencing");
+        rig.set("drop_on_resume", "");
+        rig.set(
+            "gi",
+            "1111222233334444:5F12914C7723CBA1:C02ABC42EBB4E4C4:0AC12B31A9D35152:1:1:0:0:0:0:0:0:0:1:0:1\n",
+        );
+        let _ = rig.run(5);
+        assert!(drbdadm_calls(&rig).contains("resume-io"));
+        assert!(!rig.root.join("varlib/acked-while-disconnected").exists());
     }
 
     #[test]
@@ -5775,6 +5833,75 @@ mod tests {
             rig.log()
         );
         assert!(!rig.root.join("run/fence-entry-freeze").exists());
+    }
+
+    /// The generation guard. A lift while disconnected (the survivor's lift
+    /// of an entry freeze) starts a new data generation first when none was
+    /// started for this disconnect (bitmap generation 0, read with drbdsetup),
+    /// never a second one, none when the generation cannot be read or the
+    /// copy is not UpToDate, and the lift happens in every case. A plain
+    /// exit 4 starts none: DRBD lifts its own fencing freeze there and starts
+    /// the generation itself.
+    #[test]
+    fn fence_peer_starts_a_generation_before_a_disconnected_lift_only_when_none_exists() {
+        if !fence_rig_usable() {
+            return;
+        }
+        let run = |rig: &FenceRig| {
+            rig.command(5)
+                .env("TWINSTOR_PEER_SILENT_SECS", "1")
+                .status()
+                .unwrap()
+                .code()
+                .unwrap()
+        };
+        let (rig, _daemon) = unfrozen_flap_rig("guardzero");
+        rig.set("gi", GI_NO_NEW_GEN);
+        assert_eq!(run(&rig), 4, "{}", rig.log());
+        let calls = drbdadm_calls(&rig);
+        let ncu = calls.find("new-current-uuid").expect("new generation");
+        let resume = calls.find("resume-io").expect("lifted");
+        assert!(ncu < resume, "{calls}");
+        assert_eq!(calls.matches("new-current-uuid").count(), 1, "{calls}");
+        assert!(!calls.contains("get-gi"), "never drbdadm get-gi: {calls}");
+        assert!(
+            rig.log()
+                .contains("new data generation started before the lift"),
+            "{}",
+            rig.log()
+        );
+        let with_gen = "1111222233334444:5F12914C7723CBA1:C02ABC42EBB4E4C4:0AC12B31A9D35152:1:1:0:0:0:0:0:0:0:1:0:1\n";
+        for (tag, gi, extra) in [
+            ("guardgen", with_gen, None),
+            ("guardunread", GI_NO_NEW_GEN, Some(("getgi_fails", ""))),
+            (
+                "guardnotutd",
+                GI_NO_NEW_GEN,
+                Some(("dstate", "Consistent/DUnknown")),
+            ),
+        ] {
+            let (rig, _daemon) = unfrozen_flap_rig(tag);
+            rig.set("gi", gi);
+            if let Some((k, v)) = extra {
+                rig.set(k, v);
+            }
+            assert_eq!(run(&rig), 4, "{tag}: {}", rig.log());
+            let calls = drbdadm_calls(&rig);
+            assert!(!calls.contains("new-current-uuid"), "{tag}: {calls}");
+            assert!(
+                calls.contains("resume-io"),
+                "{tag}: the lift still happens: {calls}"
+            );
+        }
+        // A plain exit 4: only DRBD's fencing freeze, no user suspend.
+        let rig = FenceRig::new("guardplain");
+        let daemon = rig.fake_process("daemon");
+        rig.flag(daemon.pid());
+        rig.set("gi", GI_NO_NEW_GEN);
+        assert_eq!(run(&rig), 4, "{}", rig.log());
+        let calls = drbdadm_calls(&rig);
+        assert!(!calls.contains("new-current-uuid"), "{calls}");
+        assert!(!calls.contains("resume-io"), "{calls}");
     }
 
     #[test]
@@ -6068,7 +6195,13 @@ mod tests {
         assert!(!rig.root.join("run/fence-entry-freeze").exists());
         // Frozen by DRBD: the sticky run lifts it.
         assert_eq!(keeper_run(&rig, "fencing"), 4, "{}", rig.log());
-        assert!(drbdadm_calls(&rig).contains("resume-io"));
+        // The lift is while disconnected and no generation exists toward
+        // the peer yet: the guard starts one first, exactly once.
+        let calls = drbdadm_calls(&rig);
+        let resume = calls.find("resume-io").expect("lifted");
+        let ncu = calls.find("new-current-uuid").expect("guard");
+        assert!(ncu < resume, "{calls}");
+        assert_eq!(calls.matches("new-current-uuid").count(), 1, "{calls}");
         // A loss after this run's start mark: the sticky lift is bound to the
         // disconnect the run decides, so it decides in full instead.
         rig.set("dmesg_after", KEEPER_DROP);

@@ -121,6 +121,13 @@ pub struct PeerBeacon {
     identity: Arc<(String, String)>,
     /// Split-brain claim served for the current fork (see the module docs).
     claim: Arc<std::sync::Mutex<Option<ForkClaim>>>,
+    /// The record that this copy may hold writes acknowledged while
+    /// disconnected (`state_machine::AckedRecord`): served as the last line,
+    /// `acked=1` while the file exists and `acked=0` otherwise, read at each
+    /// connection so it is never older than the file. Always served, so a
+    /// reader tells "no record" (`acked=0`) from a version that predates the
+    /// line (no such line).
+    acked_path: Arc<std::sync::Mutex<String>>,
 }
 
 /// A split-brain claim this node attests about the current fork, bound to its
@@ -162,7 +169,24 @@ impl PeerBeacon {
             bouncing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             identity: Arc::new((node_name.to_string(), resource.to_string())),
             claim: Arc::new(std::sync::Mutex::new(None)),
+            acked_path: Arc::new(std::sync::Mutex::new(
+                crate::state_machine::acked_record_marker(),
+            )),
         }
+    }
+
+    /// Where the record served as `acked=` lives (the daemon's own path).
+    pub fn set_acked_path(&self, path: &str) {
+        if let Ok(mut p) = self.acked_path.lock() {
+            *p = path.to_string();
+        }
+    }
+
+    fn acked(&self) -> bool {
+        self.acked_path
+            .lock()
+            .ok()
+            .is_some_and(|p| std::path::Path::new(p.as_str()).exists())
     }
 
     /// Set (or clear) the split-brain claim served on the beacon line.
@@ -268,15 +292,18 @@ impl PeerBeacon {
             .and_then(|c| *c)
             .map(|c| format!(" {}", c.token()))
             .unwrap_or_default();
-        // The list line follows only with a probe set: without one the
-        // reply is the one line every version serves.
+        // The list line follows only with a probe set. The `acked=` line
+        // comes last, after it: readers up to 0.7.7 read the first line only,
+        // the probe readers since take the second line as the list only when
+        // it starts with `probe=`, so neither sees it.
         let list = self.list();
         format!(
-            "{} twinstor1 {node} {res} {}{claim}{bounce}\n{}",
+            "{} twinstor1 {node} {res} {}{claim}{bounce}\n{}{ACKED_LINE_PREFIX}{}\n",
             crate::client_probe::gateway_byte(self.gw_served(), crate::client_probe::tag(&list))
                 as char,
             self.backing.load(Ordering::Relaxed) as char,
             crate::client_probe::list_line(&list),
+            u8::from(self.acked()),
         )
     }
 }
@@ -382,6 +409,12 @@ pub async fn peer_reply(peer_dl_ip: &str) -> Option<crate::client_probe::PeerRep
 }
 
 async fn peer_reply_port(peer_ip: &str, port: u16) -> Option<crate::client_probe::PeerReply> {
+    crate::client_probe::parse_reply(&peer_reply_bytes(peer_ip, port).await?)
+}
+
+/// The whole reply, bounded in size and time. `None` on any transport
+/// failure, a timeout before the peer closed included.
+async fn peer_reply_bytes(peer_ip: &str, port: u16) -> Option<Vec<u8>> {
     let mut stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((peer_ip, port)))
         .await
         .ok()?
@@ -399,7 +432,63 @@ async fn peer_reply_port(peer_ip: &str, port: u16) -> Option<crate::client_probe
         Some(())
     };
     tokio::time::timeout(READ_TIMEOUT, read).await.ok()??;
-    crate::client_probe::parse_reply(&buf)
+    Some(buf)
+}
+
+/// The beacon line naming the peer's record (see `PeerBeacon::acked_path`).
+const ACKED_LINE_PREFIX: &str = "acked=";
+
+/// What the peer's beacon says about its own record of writes acknowledged
+/// while disconnected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerAcked {
+    /// `acked=1`: the peer's copy may hold writes this copy lacks.
+    Record,
+    /// `acked=0`: no record on the peer.
+    NoRecord,
+    /// The peer answered without the line: a version before 0.7.8, which
+    /// cannot say.
+    Absent,
+    /// No answer, or one cut short.
+    Unreachable,
+}
+
+/// The `acked=` line of a whole reply: only a line after the first, ended by
+/// its newline (a reply cut short could end inside it). Pure.
+pub fn parse_acked(bytes: &[u8]) -> PeerAcked {
+    if bytes.is_empty() {
+        return PeerAcked::Unreachable;
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let lines: Vec<&str> = text.split('\n').collect();
+    // The last element follows the last newline: never a whole line.
+    let whole = &lines[..lines.len() - 1];
+    match whole
+        .iter()
+        .skip(1)
+        .find_map(|l| l.trim_end().strip_prefix(ACKED_LINE_PREFIX))
+    {
+        Some("1") => PeerAcked::Record,
+        Some("0") => PeerAcked::NoRecord,
+        Some(_) => PeerAcked::Absent,
+        None if whole.is_empty() => PeerAcked::Unreachable,
+        None => PeerAcked::Absent,
+    }
+}
+
+/// Ask the peer's beacon (at `peer_ip`) whether it holds a record. A reply
+/// whose first line does not name the expected peer and resource (another
+/// host behind that address, a bare byte of an old daemon) is no answer.
+pub async fn peer_acked(peer_ip: &str, expect_node: &str, expect_resource: &str) -> PeerAcked {
+    let Some(b) = peer_reply_bytes(peer_ip, GATEWAY_SIGNAL_PORT).await else {
+        return PeerAcked::Unreachable;
+    };
+    let text = String::from_utf8_lossy(&b);
+    let first = text.split('\n').next().unwrap_or("");
+    if parse_tail(first, expect_node, expect_resource).is_none() {
+        return PeerAcked::Unreachable;
+    }
+    parse_acked(&b)
 }
 
 async fn query(peer_dl_ip: &str) -> Option<u8> {
@@ -658,7 +747,9 @@ mod tests {
     use super::*;
 
     fn test_beacon() -> PeerBeacon {
-        PeerBeacon::new("peer-node", "data")
+        let b = PeerBeacon::new("peer-node", "data");
+        b.set_acked_path("/nonexistent/twinstor-test-acked-record");
+        b
     }
 
     #[test]
@@ -681,9 +772,9 @@ mod tests {
         b.set_gateway(true);
         assert_eq!(b.wire_line().as_bytes()[0], b'1');
         b.set_backing(crate::drbd::BackingMeta::Destroyed);
-        assert_eq!(b.wire_line(), "1 twinstor1 peer-node data D\n");
+        assert_eq!(b.wire_line(), "1 twinstor1 peer-node data D\nacked=0\n");
         b.set_gateway(false);
-        assert_eq!(b.wire_line(), "0 twinstor1 peer-node data D\n");
+        assert_eq!(b.wire_line(), "0 twinstor1 peer-node data D\nacked=0\n");
     }
 
     #[test]
@@ -734,7 +825,7 @@ mod tests {
         b.set_gateway(false);
         assert_eq!(b.gw_wire_byte(), gateway_byte(Served::Down, tag(&a)));
         assert!(
-            b.wire_line().ends_with("\nprobe=192.0.2.10\n"),
+            b.wire_line().ends_with("\nprobe=192.0.2.10\nacked=0\n"),
             "{}",
             b.wire_line()
         );
@@ -753,12 +844,13 @@ mod tests {
         // not depend on what the list is.
         b.reset_list(&clash);
         assert_eq!(b.gw_wire_byte(), b'?');
-        // The probe removed: one line, the bytes every version serves.
+        // The probe removed: the first line every version serves, then only
+        // the record line.
         b.reset_list(&[]);
         b.set_gateway(false);
         assert_eq!(b.gw_wire_byte(), b'?');
         b.set_gateway(true);
-        assert_eq!(b.wire_line(), "1 twinstor1 peer-node data ?\n");
+        assert_eq!(b.wire_line(), "1 twinstor1 peer-node data ?\nacked=0\n");
     }
 
     #[test]
@@ -788,6 +880,174 @@ mod tests {
             reply.split('\n').nth(1),
             Some("probe=192.0.2.10,192.0.2.11")
         );
+    }
+
+    /// The `acked=` line: `1` while the record file exists, `0` otherwise,
+    /// always the last line, read whole only.
+    #[test]
+    fn the_record_line_says_whether_the_record_stands() {
+        let dir = crate::heal_state::test_tmp_dir()
+            .join(format!("twinstor-test-acked-line-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let rec = dir.join("acked-while-disconnected");
+        let _ = std::fs::remove_file(&rec);
+        let b = test_beacon();
+        b.set_acked_path(rec.to_str().unwrap());
+        b.set_gateway(true);
+        assert_eq!(parse_acked(b.wire_line().as_bytes()), PeerAcked::NoRecord);
+        std::fs::write(&rec, "at=1\n").unwrap();
+        assert!(b.wire_line().ends_with("\nacked=1\n"), "{}", b.wire_line());
+        assert_eq!(parse_acked(b.wire_line().as_bytes()), PeerAcked::Record);
+        b.reset_list(&["192.0.2.10".parse().unwrap()]);
+        assert_eq!(parse_acked(b.wire_line().as_bytes()), PeerAcked::Record);
+        // A version before the line, a reply cut short, nothing at all.
+        assert_eq!(
+            parse_acked(b"1 twinstor1 peer-node data O\n"),
+            PeerAcked::Absent
+        );
+        assert_eq!(
+            parse_acked(b"1 twinstor1 peer-node data O\nprobe=192.0.2.10\n"),
+            PeerAcked::Absent
+        );
+        assert_eq!(
+            parse_acked(b"1 twinstor1 peer-node data O\nacked=1"),
+            PeerAcked::Absent
+        );
+        assert_eq!(parse_acked(b"1"), PeerAcked::Unreachable);
+        assert_eq!(parse_acked(b""), PeerAcked::Unreachable);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Readers of earlier versions never see the `acked=` line, with or
+    /// without a probe list and whatever the first line carries. Each reader
+    /// below is copied verbatim from git history: the 0.7.7 daemon reads the
+    /// first line only (`query_line`, a byte loop that stops at the newline)
+    /// and parses it with `parse_tail` / `parse_claim_token` (commit 01c22361,
+    /// "TwinStor 0.7.7", src/peer_signal.rs); the 0.7.8-rc.5 and rc.6 daemons
+    /// read the list with `client_probe::parse_reply`, which this crate still
+    /// carries unchanged (no change to it between 71b9879b, rc.5, and this
+    /// tree); every fence-peer handler from 0.7.7 to rc.6 reads `head -c 192`
+    /// of the reply into `peer_bounce_flagged` and `keeper_peer_objects`,
+    /// whose patterns are run here through bash as written.
+    #[test]
+    fn older_readers_ignore_the_record_line() {
+        fn first_line_077(reply: &[u8]) -> String {
+            let mut buf = Vec::new();
+            for &byte in reply {
+                if buf.len() >= 256 || byte == b'\n' {
+                    break;
+                }
+                buf.push(byte);
+            }
+            String::from_utf8(buf).unwrap()
+        }
+        fn parse_claim_token_077(t: &str) -> Option<ForkClaim> {
+            let (kind, hex) = t.split_at_checked(1)?;
+            if hex.len() != 16 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            let u = u64::from_str_radix(hex, 16).ok()?;
+            match kind {
+                "Y" => Some(ForkClaim::Yielded(u)),
+                "W" => Some(ForkClaim::Won(u)),
+                "G" => Some(ForkClaim::FrozenGuests(u)),
+                "R" => Some(ForkClaim::GiveWay(u)),
+                _ => None,
+            }
+        }
+        fn parse_tail_077<'a>(
+            line: &'a str,
+            expect_node: &str,
+            expect_resource: &str,
+        ) -> Option<(&'a str, Option<&'a str>)> {
+            let mut parts = line.trim_end().split(' ');
+            let gw_ok = parts.next().is_some_and(|g| g.chars().count() == 1);
+            if !gw_ok
+                || parts.next() != Some("twinstor1")
+                || parts.next() != Some(expect_node)
+                || parts.next() != Some(expect_resource)
+            {
+                return None;
+            }
+            let backing = parts.next()?;
+            let rest: Vec<&str> = parts.collect();
+            let claim = match rest.as_slice() {
+                [] | ["B"] => None,
+                [c] | [c, "B"] if parse_claim_token_077(c).is_some() => Some(*c),
+                _ => return None,
+            };
+            Some((backing, claim))
+        }
+        let handler = r#"
+            RES_SHORT=data; RESOURCE=twinstor-data
+            line=$(printf '%s' "$REPLY" | head -c 192)
+            case "$line" in
+                *" twinstor1 "*" $RES_SHORT "*" B"*) echo bounce ;;
+                *" twinstor1 "*" $RES_SHORT "*)      echo nobounce ;;
+                *) echo unparsed ;;
+            esac
+            case "$line" in
+                *" twinstor1 "*" ${RESOURCE#twinstor-} "*)
+                    echo "$line" | awk -v r="${RESOURCE#twinstor-}" '
+                        $2 == "twinstor1" && $4 == r { for (i = 6; i <= NF; i++) if ($i ~ /^W/ || $i == "B") { found = 1 } }
+                        END { exit !found }' && echo objects || echo noobjects
+                    ;;
+            esac
+        "#;
+        let run_handler = |reply: &str| -> String {
+            let out = std::process::Command::new("bash")
+                .args(["-c", handler])
+                .env("REPLY", reply)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let dir = crate::heal_state::test_tmp_dir()
+            .join(format!("twinstor-test-acked-old-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let rec = dir.join("acked-while-disconnected");
+        std::fs::write(&rec, "at=1\n").unwrap();
+        for probe in [false, true] {
+            for (claim, bounce) in [
+                (None, false),
+                (Some(ForkClaim::Won(0x711F_99C5_62B8_1B52)), false),
+                (Some(ForkClaim::Yielded(0x711F_99C5_62B8_1B52)), true),
+            ] {
+                let b = test_beacon();
+                b.set_acked_path(rec.to_str().unwrap());
+                if probe {
+                    b.reset_list(&["192.0.2.10".parse().unwrap()]);
+                }
+                b.set_gateway(true);
+                b.set_backing(crate::drbd::BackingMeta::Attached);
+                b.set_claim(claim);
+                b.set_bouncing(bounce);
+                let with = b.wire_line();
+                assert!(with.contains("acked=1"), "{with}");
+                let without = with.replace("acked=1\n", "");
+                let tag = format!("probe={probe} claim={claim:?} bounce={bounce}");
+                // 0.7.7 daemon.
+                let first = first_line_077(with.as_bytes());
+                assert_eq!(first, first_line_077(without.as_bytes()), "{tag}");
+                assert_eq!(
+                    parse_tail_077(&first, "peer-node", "data")
+                        .map(|(b, c)| (b.to_string(), c.map(str::to_string))),
+                    Some(("O".to_string(), claim.map(|c| c.token()))),
+                    "{tag}"
+                );
+                // rc.5 and rc.6 daemons.
+                assert_eq!(
+                    crate::client_probe::parse_reply(with.as_bytes()),
+                    crate::client_probe::parse_reply(without.as_bytes()),
+                    "{tag}"
+                );
+                // Handlers 0.7.7 to rc.6.
+                assert_eq!(run_handler(&with), run_handler(&without), "{tag}");
+                let expect_bounce = if bounce { "bounce" } else { "nobounce" };
+                assert!(run_handler(&with).starts_with(expect_bounce), "{tag}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -1006,12 +1266,12 @@ mod tests {
         let b = test_beacon();
         b.set_gateway(true);
         b.set_backing(crate::drbd::BackingMeta::Attached);
-        assert_eq!(b.wire_line(), "1 twinstor1 peer-node data O\n");
+        assert_eq!(b.wire_line(), "1 twinstor1 peer-node data O\nacked=0\n");
         b.set_bouncing(true);
-        assert_eq!(b.wire_line(), "1 twinstor1 peer-node data O B\n");
+        assert_eq!(b.wire_line(), "1 twinstor1 peer-node data O B\nacked=0\n");
         assert_eq!(b.wire_line().as_bytes()[0], b'1');
         b.set_bouncing(false);
-        assert_eq!(b.wire_line(), "1 twinstor1 peer-node data O\n");
+        assert_eq!(b.wire_line(), "1 twinstor1 peer-node data O\nacked=0\n");
     }
 
     #[test]
@@ -1021,27 +1281,27 @@ mod tests {
         b.set_backing(crate::drbd::BackingMeta::Attached);
         assert_eq!(
             b.wire_line(),
-            "1 twinstor1 peer-node data O\n",
+            "1 twinstor1 peer-node data O\nacked=0\n",
             "no claim outside an episode"
         );
         b.set_claim(Some(ForkClaim::Yielded(0x35F4_1E02_F8DB_6890)));
         assert_eq!(
             b.wire_line(),
-            "1 twinstor1 peer-node data O Y35F41E02F8DB6890\n"
+            "1 twinstor1 peer-node data O Y35F41E02F8DB6890\nacked=0\n"
         );
         b.set_bouncing(true);
         assert_eq!(
             b.wire_line(),
-            "1 twinstor1 peer-node data O Y35F41E02F8DB6890 B\n"
+            "1 twinstor1 peer-node data O Y35F41E02F8DB6890 B\nacked=0\n"
         );
         b.set_bouncing(false);
         b.set_claim(Some(ForkClaim::Won(1)));
         assert_eq!(
             b.wire_line(),
-            "1 twinstor1 peer-node data O W0000000000000001\n"
+            "1 twinstor1 peer-node data O W0000000000000001\nacked=0\n"
         );
         b.set_claim(None);
-        assert_eq!(b.wire_line(), "1 twinstor1 peer-node data O\n");
+        assert_eq!(b.wire_line(), "1 twinstor1 peer-node data O\nacked=0\n");
     }
 
     #[test]
@@ -1115,7 +1375,7 @@ mod tests {
             b.set_claim(Some(c));
             assert!(!b.wire_line().contains(" B"), "{}", b.wire_line());
             b.set_bouncing(true);
-            assert!(b.wire_line().trim_end().ends_with(" B"));
+            assert!(b.wire_line().lines().next().unwrap().ends_with(" B"));
         }
     }
 

@@ -76,48 +76,110 @@ stale_fencing_clear() {
         drop && index($0, r) && index($0, "[after-fencing]") && !answered { cleared = 1 }
         END { exit !cleared }'
 }
-# This copy acknowledged writes while disconnected ($1 says how it was found):
-# freeze it, record that durably, then make the next handshake honest. The
-# record comes first and survives a reboot: while it stands the daemon never
-# discards this copy by any automatic path. `new-current-uuid` is accepted only
-# while disconnected (DRBD refuses it on a connected peer); without its bitmap
-# option it rotates the current generation into the peer's bitmap slot and
-# keeps every dirty bit, so the next handshake reads this copy as ahead of the
-# peer (or a fork) and resyncs those blocks, never "no-sync". It runs only when
-# no generation was started since the disconnect (bitmap generation still 0):
-# one that exists already carries the writes.
+# The live data generation and the bitmap generation toward the peer, as
+# "current bitmap" (16 hex digits each), or status 1. Read with `drbdsetup
+# get-gi`, which reads DRBD's in-memory state over netlink without taking a
+# lock, so it answers while the I/O is suspended. Never `drbdadm get-gi`: when
+# its drbdsetup call fails it falls back to drbdmeta, which reads the on-disk
+# metadata, and that can be older than the kernel's.
+live_gi() {
+    local node line cur rest bm
+    node="${DRBD_PEER_NODE_ID:-}"
+    [ -n "$node" ] || node=$(timeout 10 drbdsetup events2 "$RESOURCE" --now 2>/dev/null \
+        | grep -o 'peer-node-id:[0-9]*' | head -1 | cut -d: -f2)
+    case "$node" in ""|*[!0-9]*) return 1 ;; esac
+    line=$(timeout 10 drbdsetup get-gi "$RESOURCE" "$node" 0 2>/dev/null | head -1)
+    cur=${line%%:*}
+    rest=${line#*:}
+    bm=${rest%%:*}
+    is_gen "$cur" && is_gen "$bm" || return 1
+    echo "$cur $bm"
+}
+
+# This copy may have acknowledged writes while disconnected ($1 says how it
+# was found): freeze it, mark the kernel log, and record it durably. The
+# record is advisory: it names the interval for the alert, `twinstor status`
+# and `twinstor verify-and-repair`, which compares both copies and resyncs
+# what differs from this one. It changes no decision of the daemon.
+# No new data generation is started here: on a test pool that turned the next
+# handshake into a refusal by the peer ("I shall become SyncTarget, but I am
+# primary!"), the peer then survived alone on a generation of its own (a fork
+# of the two copies), and the writes were lost anyway. Without it the next
+# handshake is the same no-sync as before this record existed, and the repair
+# command recovers the blocks while both hosts keep serving. No record when a
+# generation already exists toward the peer (a lift that landed after a drop
+# starts one): the next handshake is then not "no-sync", and it resyncs or
+# reports the split itself.
 acked_window() {
-    local gi cur bm out rc newgi
+    local gi cur bm
     suspend_io_live || log "WARNING: $1: suspend-io failed; this copy's I/O may still flow"
     # Marks the window as one a run acted on, for the daemon's after-the-fact
     # check of the kernel log (it alerts only on windows nobody recorded).
     echo "twinstor-fence-peer acked $RESOURCE $$ $(date +%s%N)" >> "$KMSG" 2>/dev/null
-    gi=$(timeout 10 drbdadm get-gi "$RESOURCE" 2>/dev/null | head -1)
-    cur=$(echo "$gi" | cut -d: -f1)
-    bm=$(echo "$gi" | cut -d: -f2)
+    cur=unknown
+    bm=""
+    if gi=$(live_gi); then
+        cur=${gi% *}
+        bm=${gi#* }
+    fi
+    if [ -n "$bm" ] && [ "$bm" != "0000000000000000" ]; then
+        log "$1: this copy ran unfrozen while disconnected; frozen now; a data generation exists toward the peer ($cur over $bm), so the next handshake resyncs or reports these writes: no record"
+        return 0
+    fi
     mkdir -p "$VARLIB" 2>/dev/null
     {
-        echo "# this copy acknowledged writes while disconnected; never discard it automatically"
+        echo "# this copy may hold writes acknowledged while disconnected that the peer lacks (advisory: see twinstor verify-and-repair)"
         echo "old_current=$cur"
         echo "at=$(date +%s)"
         echo "run=$$"
         echo "why=$1"
     } > "$ACKED_RECORD.tmp" 2>/dev/null && sync && mv -f "$ACKED_RECORD.tmp" "$ACKED_RECORD" 2>/dev/null && sync
-    if [ "$bm" = "0000000000000000" ] && is_gen "$cur"; then
-        out=$(timeout 10 drbdadm new-current-uuid "$RESOURCE" 2>&1 9>&-)
-        rc=$?
-        if [ "$rc" = 0 ]; then
-            newgi=$(timeout 10 drbdadm get-gi "$RESOURCE" 2>/dev/null | head -1)
-            echo "new_current=$(echo "$newgi" | cut -d: -f1)" >> "$ACKED_RECORD" 2>/dev/null && sync
-            log "$1: this copy acknowledged writes while disconnected; frozen, recorded, and a new data generation started ($cur -> $(echo "$newgi" | cut -d: -f1)), so the next handshake resyncs them instead of calling the copies identical"
-        else
-            echo "verify=1" >> "$ACKED_RECORD" 2>/dev/null && sync
-            log "WARNING: $1: this copy acknowledged writes while disconnected and no new data generation could be started (rc=$rc: $(echo "$out" | head -1)); if the pair reconnected meanwhile without a resync, the copies may differ: run an online verify (drbdadm verify $RESOURCE)"
-        fi
-    else
-        echo "new_current=$cur" >> "$ACKED_RECORD" 2>/dev/null && sync
-        log "$1: this copy acknowledged writes while disconnected; frozen and recorded (a data generation was already started for this disconnect: $cur over $bm)"
+    log "$1: this copy ran unfrozen while disconnected and may hold acknowledged writes the peer lacks; frozen now and recorded ($ACKED_RECORD); no new data generation, so the next reconnect may call the copies identical: run twinstor verify-and-repair on this host once the pair is Connected and UpToDate"
+}
+
+# DRBD's stale after-fencing step also clears the mark that makes this Primary
+# start a new data generation before its next write (NEW_CUR_UUID), and it
+# does so even while a user suspend still holds the I/O. A lift while
+# disconnected then serves the whole partition under the old generation, and
+# the next handshake with a peer that kept it calls the copies identical and
+# drops every block written meanwhile ("no-sync by rule=reconnected"). So
+# before a lift while disconnected, when no generation was started for this
+# disconnect (the bitmap generation toward the peer is still 0), one is
+# started here. Never a second one: with one in place, another would push the
+# peer's generation into history and make the next handshake a full resync.
+# When DRBD's mark was not cleared, DRBD's own rotation at the lift then finds
+# the peer's bitmap slot taken and starts nothing, so this is exactly the one
+# generation DRBD would have started. Nothing is started when the generation
+# cannot be read: the lift then goes on as it did before this guard. Primary
+# runs only (a promote-time run is called under DRBD's admin lock, which
+# new-current-uuid needs too). $1 names the lift, for the log.
+fresh_generation_guard() {
+    local disk gi cur bm out rc
+    [ "$LOCAL_ROLE" = "Primary" ] || return 0
+    connected_now && return 0
+    disk=$(timeout 10 drbdadm dstate "$RESOURCE" 2>/dev/null | head -1 | cut -d/ -f1)
+    if [ "$disk" != "UpToDate" ]; then
+        log "generation guard ($1): this copy is ${disk:-unreadable}, not UpToDate: no new data generation started"
+        return 0
     fi
+    if ! gi=$(live_gi); then
+        log "WARNING: generation guard ($1): the data generation could not be read (drbdsetup get-gi): lifting without starting one"
+        return 0
+    fi
+    cur=${gi% *}
+    bm=${gi#* }
+    if [ "$bm" != "0000000000000000" ]; then
+        log "generation guard ($1): a data generation exists for this disconnect ($cur over $bm): none started"
+        return 0
+    fi
+    out=$(timeout 10 drbdadm new-current-uuid "$RESOURCE" 2>&1 9>&-)
+    rc=$?
+    if [ "$rc" = 0 ]; then
+        log "generation guard ($1): new data generation started before the lift (it was $cur), so the writes from here on resync to the peer"
+    else
+        log "WARNING: generation guard ($1): new-current-uuid failed (rc=$rc: $(echo "$out" | head -1)): lifting without a new generation"
+    fi
+    return 0
 }
 
 # Only the user suspend is left: DRBD has applied its own after-fencing for
@@ -282,6 +344,7 @@ entry_freeze_release() {
         return 0
     fi
     local pid
+    fresh_generation_guard survive_lift
     timeout 10 drbdadm resume-io "$RESOURCE" >/dev/null 2>&1 9>&- &
     pid=$!
     for _ in $(seq 1 20); do
@@ -589,6 +652,7 @@ keeper_record_decision() {
 keeper_lift() {
     local pid
     io_suspended || return 0
+    fresh_generation_guard "$1"
     timeout 10 drbdadm resume-io "$RESOURCE" >/dev/null 2>&1 9>&- &
     pid=$!
     for _ in $(seq 1 20); do
@@ -989,10 +1053,21 @@ other_run_deciding() {
 if { [ "$FREEZE" = 1 ] || [ -n "$DIRECT_PEER" ]; } && [ "$LOCAL_ROLE" = "Primary" ] \
     && ! connected_now && stale_fencing_clear; then
     io_suspended
-    if [ $? = 1 ] && [ "$(timeout 10 drbdadm dstate "$RESOURCE" 2>/dev/null | head -1 | cut -d/ -f1)" != "Diskless" ]; then
-        acked_window "DRBD cleared the freeze of this disconnect"
-        user_suspended && { ENTRY_FROZE=1; echo "$$" > "$ENTRY_FREEZE" 2>/dev/null; }
-    fi
+    case $? in
+        1)
+            if [ "$(timeout 10 drbdadm dstate "$RESOURCE" 2>/dev/null | head -1 | cut -d/ -f1)" != "Diskless" ]; then
+                acked_window "DRBD cleared the freeze of this disconnect"
+                user_suspended && { ENTRY_FROZE=1; echo "$$" > "$ENTRY_FREEZE" 2>/dev/null; }
+            fi
+            ;;
+        0)
+            # A user suspend held the I/O through DRBD's stale clear, so
+            # nothing was acknowledged; but the mark that starts a new data
+            # generation before the next write went with it. Every lift while
+            # disconnected starts that generation first (`fresh_generation_guard`).
+            user_suspended && log "DRBD cleared the fencing freeze of this disconnect while a user suspend held the I/O: nothing was acknowledged, but its pending new data generation was cleared too; a lift while disconnected starts one first"
+            ;;
+    esac
 fi
 if { [ "$FREEZE" = 1 ] || [ -n "$DIRECT_PEER" ]; } && [ "$LOCAL_ROLE" = "Primary" ] \
     && { [ "$RECENT_RUN" = 1 ] || other_run_deciding; }; then

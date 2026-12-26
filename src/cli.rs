@@ -877,8 +877,13 @@ async fn run_discard_and_resync(
         let mut input = String::new();
         std::io::stdin().read_line(&mut input)?;
         if input.trim() != "DISCARD" {
-            println!("aborted, nothing changed.");
-            return Ok(());
+            // A declined prompt is no success: scripts and runbooks read the
+            // exit status.
+            return Err(crate::render::CliError::new(
+                "aborted at the prompt: nothing was changed",
+                "re-run and type DISCARD to proceed",
+            )
+            .into());
         }
     }
 
@@ -1632,8 +1637,11 @@ async fn run_upgrade_apply(
         let mut input = String::new();
         std::io::stdin().read_line(&mut input)?;
         if !input.trim().eq_ignore_ascii_case("y") {
-            println!("aborted.");
-            return Ok(());
+            return Err(crate::render::CliError::new(
+                "aborted at the prompt: nothing was changed",
+                "re-run and answer y to proceed",
+            )
+            .into());
         }
         println!();
     }
@@ -3532,8 +3540,11 @@ async fn run_replace_backing(
         let mut input = String::new();
         std::io::stdin().read_line(&mut input)?;
         if !input.trim().eq_ignore_ascii_case("y") {
-            println!("aborted.");
-            return Ok(());
+            return Err(crate::render::CliError::new(
+                "aborted at the prompt: nothing was changed",
+                "re-run and answer y to proceed",
+            )
+            .into());
         }
         println!();
     }
