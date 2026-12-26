@@ -339,9 +339,9 @@ fn client_net_advice(c: &ClientNet, arbitrated: bool) -> String {
         });
     }
     if c.probes.len() == 1 {
-        lines.push(format!(
-            "             {}",
-            crate::client_probe::single_probe_cost(arbitrated)
+        lines.push(crate::render::wrap_after(
+            "             ",
+            crate::client_probe::single_probe_cost(arbitrated),
         ));
     }
     lines.join("\n")
@@ -1085,7 +1085,19 @@ mod tests {
         // One address is a single point of failure, and it is said.
         c.agreement = Some(Agreement::Same);
         c.probes.truncate(1);
-        assert!(client_net_advice(&c, true).contains("With one address only"));
+        let one = client_net_advice(&c, true);
+        assert!(one.contains("With one address only"), "{one}");
+        // Wrapped under the column the other lines' text starts in.
+        let note: Vec<&str> = one
+            .lines()
+            .skip_while(|l| !l.contains("With one address only"))
+            .collect();
+        assert!(note.len() > 1, "{one}");
+        assert!(
+            note.iter()
+                .all(|l| l.chars().count() <= 80 && l.starts_with("             ")),
+            "{one}"
+        );
         // A stored address that no longer passes the check: why, and what
         // to do (the second host keeps the first one's list unconfirmed).
         c.probes = vec![(

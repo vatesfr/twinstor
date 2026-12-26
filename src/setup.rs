@@ -369,10 +369,25 @@ pub(crate) fn part_way_failure(
         .into()
 }
 
+/// Whether DRBD names the iSCSI target configuration tool as the opener of
+/// the device (its "list of openers" in the refused down): the host's own
+/// TwinStor target holds it, which no guest move releases.
+fn held_by_own_target(down_error: &str) -> bool {
+    down_error.contains("opened by targetcli")
+}
+
 /// The refusal when the DRBD resource cannot be taken down (the iSCSI target
 /// or a VM still holds it). Nothing was wiped; it says whether the service
-/// setup stopped is running again.
-fn down_refused(service_was_active: bool, restarted: bool) -> crate::render::CliError {
+/// setup stopped is running again. When the opener is this host's own
+/// target, the pair is in service and moving guests does not help, so the
+/// guest advice would send the operator the wrong way. The tools it names
+/// are said only for what they do, and the reinstall only with its cost
+/// (the SR goes), so a hint never steers anyone into removing the SR.
+fn down_refused(
+    service_was_active: bool,
+    restarted: bool,
+    own_target: bool,
+) -> crate::render::CliError {
     let service = match (service_was_active, restarted) {
         (true, true) => " The twinstor service was started again.",
         (true, false) => {
@@ -381,14 +396,26 @@ fn down_refused(service_was_active: bool, restarted: bool) -> crate::render::Cli
         }
         (false, _) => "",
     };
+    let next = if own_target {
+        "this host's own TwinStor iSCSI target holds the DRBD device because the pair is in \
+         service, and moving or stopping guests does not release it: setup cannot rebuild a \
+         host while the pair is in service, and nothing was erased. To put this host's copy \
+         on a replaced or new blank disk, run `twinstor replace-backing <new-device>` with its \
+         /dev/disk/by-id path: it resyncs that disk in full from the other host. `twinstor \
+         discard-and-resync` only gives up this host's copy in a split-brain TwinStor holds \
+         (it refuses on a connected pair). A full reinstall of the pair is `twinstor \
+         uninstall` on both hosts, which removes the TwinStor SR"
+    } else {
+        "if VMs on this host use the TwinStor SR, move them to the other host or shut them \
+         down, then run `twinstor setup` again; or run `twinstor uninstall` to remove what \
+         setup did"
+    };
     crate::render::CliError::new(
         format!(
             "could not take this host's DRBD resource down: something still uses it. Nothing \
              was erased.{service}"
         ),
-        "if VMs on this host use the TwinStor SR, move them to the other host or shut them \
-         down, then run `twinstor setup` again; or run `twinstor uninstall` to remove what \
-         setup did",
+        next,
     )
 }
 
@@ -802,8 +829,11 @@ initiator_iqns = [{iqn_list}]
         );
         if client_probes.len() == 1 {
             println!(
-                "  note: {}",
-                crate::client_probe::single_probe_cost(direct.is_some())
+                "{}",
+                crate::render::wrap_after(
+                    "  note: ",
+                    crate::client_probe::single_probe_cost(direct.is_some())
+                )
             );
         }
     }
@@ -1017,7 +1047,10 @@ initiator_iqns = [{iqn_list}]
             if restarted {
                 SERVICE_STOPPED.store(false, std::sync::atomic::Ordering::SeqCst);
             }
-            return Err(down_refused(service_active, restarted).caused_by(e).into());
+            let own_target = held_by_own_target(&format!("{e:#}"));
+            return Err(down_refused(service_active, restarted, own_target)
+                .caused_by(e)
+                .into());
         }
     }
 
@@ -7583,11 +7616,52 @@ mod setup_flow_tests {
 
     #[test]
     fn a_resource_that_stays_up_leaves_the_service_running() {
-        let msg = |a, r| format!("{:?}", down_refused(a, r));
+        let msg = |a, r| format!("{:?}", down_refused(a, r, false));
         assert!(msg(true, true).contains("started again"));
         assert!(msg(true, false).contains("systemctl start twinstor"));
         assert!(!msg(false, false).contains("systemctl start"));
         assert!(msg(false, false).contains("Nothing was erased"));
+        assert!(msg(true, true).contains("if VMs on this host use the TwinStor SR"));
+    }
+
+    /// A down refused because this host's own target holds the device (the
+    /// opener DRBD listed on a test pool): the hint names the target and
+    /// taking the pair out of service, not moving guests.
+    #[test]
+    fn a_down_held_by_the_own_target_says_the_pair_is_in_service() {
+        let err = "drbdadm down twinstor-data: exit Some(11): twinstor-data: State change \
+                   failed: (-12) Device is held open by someone\nadditional info from kernel:\n\
+                   failed to demote\n/dev/drbd0 open_ro_cnt:0, open_rw_cnt:1; list of openers \
+                   follows\ndrbd0 opened by targetcli (pid 916270) at 2026-12-26 14:33:50.975";
+        assert!(held_by_own_target(err));
+        assert!(!held_by_own_target("drbd0 opened by tapdisk (pid 4242)"));
+        let t = format!("{:?}", down_refused(true, true, true));
+        assert!(
+            t.contains("this host's own TwinStor iSCSI target holds"),
+            "{t}"
+        );
+        assert!(t.contains("because the pair is in service"), "{t}");
+        assert!(
+            t.contains("setup cannot rebuild a host while the pair is in service"),
+            "{t}"
+        );
+        assert!(t.contains("nothing was erased"), "{t}");
+        assert!(t.contains("`twinstor replace-backing <new-device>`"), "{t}");
+        assert!(
+            t.contains("only gives up this host's copy in a split-brain"),
+            "{t}"
+        );
+        // The reinstall only as such, with its cost, never as the way on.
+        assert!(
+            t.contains(
+                "A full reinstall of the pair is `twinstor uninstall` on both hosts, which \
+                        removes the TwinStor SR"
+            ),
+            "{t}"
+        );
+        assert!(!t.contains("then `twinstor setup`"), "{t}");
+        assert!(!t.contains("if VMs on this host use"), "{t}");
+        assert!(t.contains("started again"), "{t}");
     }
 
     #[test]

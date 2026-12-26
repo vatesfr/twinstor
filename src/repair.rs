@@ -1987,6 +1987,10 @@ mod tests {
         );
         assert!(next.contains("2026-12-25 05:16:31 UTC"), "{next}");
         assert!(!next.contains("with support"), "{next}");
+        assert!(
+            next.contains("do not reboot a host that holds a record"),
+            "{next}"
+        );
         // An older peer or no answer: refused, saying why and what to do.
         let (what, next) =
             plan("demo-1", "demo-2", true, PLAIN, &peer(PeerAcked::Absent)).unwrap_err();
@@ -2116,6 +2120,9 @@ mod tests {
         assert!(what.contains("XAPI places guests"), "{what}");
         let (_, next) = keep_guest_refusal("demo-2", PeerGuests::Absent, None).unwrap();
         assert!(next.contains("upgrade demo-2"), "{next}");
+        // A release names no candidate.
+        assert!(next.contains("TwinStor 0.7.8 or later"), "{next}");
+        assert!(!next.contains("-rc."), "{next}");
         let (what, next) = keep_guest_refusal("demo-2", PeerGuests::Unknown, None).unwrap();
         assert!(what.contains("guests_on_sr=?"), "{what}");
         assert!(next.starts_with("retry in a moment"), "{next}");

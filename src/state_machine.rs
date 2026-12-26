@@ -3646,11 +3646,20 @@ pub(crate) fn acked_record_interval_sentence(node: &str, r: &AckedRecord) -> Str
 }
 
 /// What the record means for the two copies, from this host's record only.
+/// The reset sentence says what would happen, not what did: DRBD resyncs a
+/// copy that went down as a Primary from the survivor at the handshake after
+/// the bring-up, which nothing in this release holds, so only the operator
+/// can avoid it. Said here, not in the advice, so the views where the
+/// peer's record is unknown carry it too.
 fn acked_record_effect(node: &str, peer: &str) -> String {
     format!(
         "Writes acknowledged then are on this copy, and the copy on {peer} may lack them: \
          DRBD's next reconnect can call the copies identical without copying those blocks. \
-         Nothing was changed automatically, and the guests on {node} see their own writes."
+         Nothing was changed automatically, and the guests on {node} see their own writes. \
+         If {node} is reset (pool HA fencing it, a reboot or a crash) before the repair while \
+         {peer} keeps serving, DRBD resyncs the copy on {node} from {peer}'s at the reconnect \
+         and the writes acknowledged only here would be lost: run the repair before anything \
+         resets {node}, and do not reboot it."
     )
 }
 
@@ -3815,14 +3824,102 @@ fn acked_record_kept_text(
     }
 }
 
+/// Which guests a loss of the record's writes concerns, from the guest list
+/// the daemon wrote into the record when it first saw it (`names`: each
+/// uuid listed, with its name-label when XAPI gave one). The operator has
+/// to check exactly those, and the record is about to be removed, so this
+/// is the last moment the list can be said. Pure.
+pub(crate) fn lost_guests_phrase(
+    node: &str,
+    r: &AckedRecord,
+    names: &[(String, Option<String>)],
+) -> String {
+    match &r.guests {
+        RecordGuests::Known(uuids) if uuids.is_empty() => format!(
+            "the record lists no guest with a disk on the TwinStor SR running on {node} at that \
+             time"
+        ),
+        RecordGuests::Known(uuids) => {
+            let listed: Vec<String> = uuids
+                .iter()
+                .map(|u| {
+                    match names
+                        .iter()
+                        .find(|(n, _)| n == u)
+                        .and_then(|(_, l)| l.as_deref())
+                    {
+                        Some(l) => format!("{l} ({u})"),
+                        None => u.clone(),
+                    }
+                })
+                .collect();
+            format!(
+                "the guests the record lists as running on {node} with a disk on the TwinStor \
+                 SR at that time: {}",
+                listed.join(", ")
+            )
+        }
+        RecordGuests::Unknown | RecordGuests::NotWritten => {
+            let when = match &r.interval {
+                Some(i) => i.clone(),
+                None => format!("at {}", acked_record_when(r)),
+            };
+            format!(
+                "the record does not list the guests: they are the guests with a disk on the \
+                 TwinStor SR that ran on {node} {when}"
+            )
+        }
+    }
+}
+
+/// The name-labels of the guests a record lists, for the loss alert. One
+/// bounded XAPI call per guest, and none after one goes unanswered, so a
+/// quiet XAPI costs the tick one wait and the alert still names the uuids.
+async fn record_guest_labels(guests: &RecordGuests) -> Vec<(String, Option<String>)> {
+    let RecordGuests::Known(uuids) = guests else {
+        return Vec::new();
+    };
+    let mut answering = !cfg!(test);
+    let mut out = Vec::with_capacity(uuids.len());
+    for u in uuids {
+        let label = if answering {
+            xapi::vm_name_label(u).await
+        } else {
+            None
+        };
+        answering &= label.is_some();
+        out.push((u.clone(), label.filter(|l| !l.is_empty())));
+    }
+    out
+}
+
 /// The alert when the record holder's copy was resynced from the peer (or
 /// discarded) before the repair ran: those writes are gone from both copies.
-fn acked_record_lost_text(node: &str, peer: &str, r: &AckedRecord, how: &str) -> String {
+/// It has to stand alone: the record goes with it, and nothing durable is
+/// left for `twinstor status` to show afterwards. The usual way there needs
+/// no operator, so the alert says it, or the operator looks for a command
+/// someone ran.
+fn acked_record_lost_text(
+    node: &str,
+    peer: &str,
+    r: &AckedRecord,
+    how: &str,
+    names: &[(String, Option<String>)],
+) -> String {
+    let guests = lost_guests_phrase(node, r, names);
+    let mut c = guests.chars();
+    let guests = c.next().map_or(String::new(), |f| {
+        f.to_uppercase().collect::<String>() + c.as_str()
+    });
     format!(
         "TwinStor on {node}: the copy on {node} held writes acknowledged at {} while the hosts \
          were disconnected, which {peer}'s copy may have lacked, and it was {how} before \
          `twinstor verify-and-repair` ran. Those writes, if {peer} lacked them, are lost: {}. \
-         The record is cleared.",
+         {guests}. The record is cleared. This can happen with no operator action: when {node} \
+         is reset (pool HA fencing it, a reboot or a crash) while {peer} keeps serving, DRBD \
+         resyncs the copy on {node} from {peer}'s as soon as they reconnect. `twinstor status` \
+         shows nothing of this loss from now on: keep this alert; the daemon log on {node} \
+         has it too (heal_event acked_writes_lost).",
         acked_record_when(r),
         interval_loss_consequence(node)
     )
@@ -3832,7 +3929,11 @@ fn acked_record_lost_text(node: &str, peer: &str, r: &AckedRecord, how: &str) ->
 /// writes the other lacks. Shared by `twinstor status` and the refusal of
 /// `twinstor verify-and-repair`. Not alarmist and precise: nothing is lost
 /// yet, and it becomes a loss only for the guests of a host whose copy is
-/// later resynced from the other.
+/// later resynced from the other. The reset exception is said here because
+/// DRBD takes that direction itself at the handshake that follows the reset
+/// host's bring-up, which nothing in this release holds, and a test pool
+/// lost a guest's filesystem that way while this text said that nothing
+/// would change.
 pub(crate) fn both_records_text(node: &str, peer: &str, peer_when: Option<&str>) -> String {
     let peer_when = peer_when.map_or(String::new(), |w| format!(" (from {w})"));
     format!(
@@ -3840,7 +3941,15 @@ pub(crate) fn both_records_text(node: &str, peer: &str, peer_when: Option<&str>)
          of writes the other lacks. Nothing is lost yet: the guests running on each host see \
          their own writes. The difference becomes a loss only for the guests of a host whose \
          copy is later resynced from the other, because a resync copies whole blocks and does \
-         not merge them. TwinStor therefore picks no direction by itself and changes nothing. \
+         not merge them. TwinStor therefore picks no direction by itself and changes nothing, \
+         with one exception that needs no operator action: if a host that holds a record is \
+         reset (pool HA fencing it, a reboot or a crash) while the other host keeps serving, \
+         DRBD resyncs the reset host's copy from the other one as soon as they reconnect, as \
+         it does for any copy that went down as a Primary, and the guests that ran on the \
+         reset host lose the writes acknowledged only there (on a test pool, such a guest \
+         then needed a filesystem check). To avoid it, run the keep described below (or, \
+         once only one host holds a record, the repair) before anything resets a host, and \
+         do not reboot a host that holds a record. \
          To see how many blocks differ, run `twinstor verify-and-repair --verify-only` on \
          {node} (read-only). To keep one of the two copies, first shut down every guest with a \
          disk on the TwinStor SR that runs on the other host (shut down, not moved to the host \
@@ -4433,6 +4542,16 @@ fn sb_wedge_alert_text(f: &WedgeFacts) -> String {
         .map_or(String::new(), |c| format!(" {c}"));
     const STEPS_NEEDED: &str = "TwinStor does not keep a copy by itself in this state, so the \
                                 steps below are needed.";
+    // A missing proof is not a known risk: a node reset between its lift
+    // and its relatch has lost the latch even when its guests were off
+    // before the lift, and it must not be told it may hold writes it
+    // cannot know about.
+    const UNCHECKED: &str = "TwinStor could not check on this node that both copies hold every \
+                             acknowledged write (nothing on it records that it stood aside at \
+                             the generation both copies forked from and resumed its I/O only \
+                             after its guests were stopped; a reset between that resume and \
+                             the record leaves none): the copy given up may lose writes made \
+                             on it during the split, if any were acknowledged there.";
     let stood = |g: u64| {
         format!(
             "This node stood aside at generation {g:016X}, the one both copies forked from, and \
@@ -4463,15 +4582,12 @@ fn sb_wedge_alert_text(f: &WedgeFacts) -> String {
             stood(g)
         ),
         (None, _, Some(keep)) => format!(
-            "This node cannot show that both copies hold every acknowledged write: the copy \
-         given up may lose writes made on it during the split. If one disk is UpToDate, \
-         keep that one. If neither disk is UpToDate: {keep}.{crashed} {STEPS_NEEDED}"
+            "{UNCHECKED} If one disk is UpToDate, keep that one. If neither disk is UpToDate: \
+             {keep}.{crashed} {STEPS_NEEDED}"
         ),
-        (None, _, None) => format!(
-            "This node cannot show that both copies hold every acknowledged write: the copy \
-         given up may lose writes made on it during the split. Keep an UpToDate copy if \
-         there is one. {STEPS_NEEDED}"
-        ),
+        (None, _, None) => {
+            format!("{UNCHECKED} Keep an UpToDate copy if there is one. {STEPS_NEEDED}")
+        }
     };
     format!("{head} {choice} {}", sb_wedge_recipe(f.res))
 }
@@ -35032,15 +35148,25 @@ impl StateMachine {
             if wait_for_kept_note(peer.as_ref(), since.elapsed()) {
                 return;
             }
+            let names = record_guest_labels(&rec.guests).await;
+            let guests = lost_guests_phrase(&self.config.node.name, &rec, &names);
             warn!(
                 heal_event = "acked_writes_lost",
                 how,
+                guests = %guests,
                 "this copy was resynced from the peer before twinstor verify-and-repair ran: \
-                   the writes it may have acknowledged alone while disconnected are gone; \
-                   record cleared"
+                   the writes it may have acknowledged alone while disconnected ({}) are gone; \
+                   {guests}; run a filesystem check on each of those guests before trusting it; \
+                   record cleared, and twinstor status shows nothing of this loss from now on",
+                acked_record_when(&rec)
             );
-            let body =
-                acked_record_lost_text(&self.config.node.name, &self.config.node.peer, &rec, how);
+            let body = acked_record_lost_text(
+                &self.config.node.name,
+                &self.config.node.peer,
+                &rec,
+                how,
+                &names,
+            );
             xapi::drop_held_alert("twinstor_split_brain", ACKED_ALERT_KEY);
             let _ = xapi::send_split_brain_alert_keyed(ACKED_LOST_ALERT_KEY, &body).await;
             let _ = std::fs::remove_file(&self.acked_record_path);
@@ -50869,6 +50995,14 @@ poll_interval_ms = 10
         assert!(other.contains("steps below are needed"));
         assert!(!other.contains("by itself within"));
         assert!(other.contains("may lose writes made on it during the split"));
+        // No proof is not a known risk: the text says what was not checked
+        // and claims no loss it cannot know of.
+        assert!(
+            other.contains("TwinStor could not check on this node that both copies hold"),
+            "{other}"
+        );
+        assert!(other.contains("if any were acknowledged there"), "{other}");
+        assert!(!other.contains("cannot show"), "{other}");
         assert!(!other.contains("either may be kept"));
         assert!(!other.contains("normally the one that did not yield"));
         // Without the frozen evidence the copy is still named, with the risk.
@@ -50884,6 +51018,7 @@ poll_interval_ms = 10
             res: "twinstor-data",
         });
         assert!(unproven.contains("may lose writes"), "{unproven}");
+        assert!(unproven.contains("TwinStor could not check"), "{unproven}");
         assert!(unproven.contains("steps below are needed"), "{unproven}");
         // The copy to keep stands in a sentence of its own, not after a
         // semicolon at the end of a wrapped one.
@@ -56006,11 +56141,34 @@ poll_interval_ms = 10
             "{t}"
         );
         assert!(t.contains("Nothing was changed automatically"), "{t}");
+        // What a reset before the repair would do, said as a condition, with
+        // how to avoid it; never as something that happened.
+        assert!(
+            t.contains(
+                "If demo-1 is reset (pool HA fencing it, a reboot or a crash) before the repair"
+            ),
+            "{t}"
+        );
+        assert!(t.contains("would be lost"), "{t}");
+        assert!(
+            t.contains("run the repair before anything resets demo-1, and do not reboot it"),
+            "{t}"
+        );
+        assert!(!t.contains("are lost"), "{t}");
         for bad in ["discarded", "Auto-resolving", "stay frozen", "frozen until"] {
             assert!(!t.contains(bad), "{bad}: {t}");
         }
-        let lost = acked_record_lost_text("demo-1", "demo-2", &r, "resynced from the peer");
+        let lost = acked_record_lost_text("demo-1", "demo-2", &r, "resynced from the peer", &[]);
         assert!(lost.contains("resynced from the peer before"), "{lost}");
+        // No guest list in this record: the alert says so and names where
+        // and when the guests to check ran.
+        assert!(
+            lost.contains(
+                "The record does not list the guests: they are the guests with a disk on the \
+                 TwinStor SR that ran on demo-1 at about 2026-12-24 22:58:07 UTC"
+            ),
+            "{lost}"
+        );
         // A hole, not a step back in time: a filesystem check, and the
         // backup if it cannot repair. Never "may need their data checked".
         assert!(
@@ -56034,6 +56192,20 @@ poll_interval_ms = 10
         );
         assert!(both.contains("run a filesystem check"), "{both}");
         assert!(both.contains("without any notice"), "{both}");
+        // The one direction DRBD takes without the operator, and how to
+        // avoid it, said before the keep it points to.
+        assert!(
+            both.contains("with one exception that needs no operator action"),
+            "{both}"
+        );
+        assert!(
+            both.contains("DRBD resyncs the reset host's copy from the other one"),
+            "{both}"
+        );
+        assert!(
+            both.contains("before anything resets a host, and do not reboot a host that holds"),
+            "{both}"
+        );
         for bad in [
             "are lost",
             "both windows",
@@ -56042,6 +56214,60 @@ poll_interval_ms = 10
         ] {
             assert!(!both.contains(bad), "{bad}: {both}");
         }
+    }
+
+    /// The loss alert names the guests the record lists, with their names
+    /// where XAPI gave them, and says when the record lists none.
+    #[test]
+    fn the_loss_alert_names_the_guests_the_record_lists() {
+        let body = acked_record_body(
+            None,
+            1_798_153_087,
+            "DRBD cleared the freeze of this disconnect",
+            None,
+        );
+        let r = parse_acked_record(&format!(
+            "{body}{}",
+            record_guests_line(Some(&["68e2ab80".to_string(), "9128e483".to_string()]))
+        ));
+        let names = vec![
+            ("68e2ab80".to_string(), Some("Test 2".to_string())),
+            ("9128e483".to_string(), None),
+        ];
+        let lost = acked_record_lost_text("demo-2", "demo-1", &r, "resynced from the peer", &names);
+        assert!(
+            lost.contains(
+                "The guests the record lists as running on demo-2 with a disk on the TwinStor SR \
+                 at that time: Test 2 (68e2ab80), 9128e483."
+            ),
+            "{lost}"
+        );
+        assert!(lost.contains("run a filesystem check"), "{lost}");
+        // Alone it must say how this came about and that status keeps no
+        // trace of it.
+        assert!(
+            lost.contains("This can happen with no operator action: when demo-2 is reset"),
+            "{lost}"
+        );
+        assert!(
+            lost.contains("`twinstor status` shows nothing of this loss from now on"),
+            "{lost}"
+        );
+        let none = parse_acked_record(&format!("{body}{}", record_guests_line(Some(&[]))));
+        assert_eq!(
+            lost_guests_phrase("demo-2", &none, &[]),
+            "the record lists no guest with a disk on the TwinStor SR running on demo-2 at that \
+             time"
+        );
+        let interval = parse_acked_record(&acked_record_body(
+            None,
+            1_798_153_087,
+            "found afterwards in the kernel log: x",
+            Some("between about 2026-12-26 07:01:31 UTC and 2026-12-26 07:01:40 UTC"),
+        ));
+        assert!(lost_guests_phrase("demo-2", &interval, &[]).ends_with(
+            "ran on demo-2 between about 2026-12-26 07:01:31 UTC and 2026-12-26 07:01:40 UTC"
+        ));
     }
 
     /// The text of this host's record by what the peer's beacon said: the
@@ -56099,6 +56325,7 @@ poll_interval_ms = 10
                 "{t}"
             );
             assert!(t.contains(word), "{t}");
+            assert!(t.contains("do not reboot it"), "{t}");
             assert!(!t.contains(advice), "{t}");
             assert!(!t.contains("holds such a record too:"), "{t}");
         }

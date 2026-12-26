@@ -438,7 +438,7 @@ pub(crate) fn ping_target_refusal(
         ),
     )
     .explain(
-        "a host keeps running when any ping target answers. If the network to the other host \
+        "A host keeps running when any ping target answers. If the network to the other host \
          fails alone and this target still answers, both hosts keep running, and one side's \
          recent writes are discarded when they reconnect.",
     )

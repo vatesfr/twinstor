@@ -1613,7 +1613,7 @@ async fn ask_client_probes(
                     }
                     return Ok(list);
                 }
-                Err(why) => println!("  {}; {}", why.text(), why.hint()),
+                Err(why) => println!("{}", probe_refusal_line(&why.text(), &why.hint())),
             },
         }
     }
@@ -1748,7 +1748,7 @@ async fn insist_on_answering_target(
             Ok(list) if list.is_empty() => {}
             Ok(list) => match crate::client_probe::validate(&list, not_probes).await {
                 Ok(()) => return Ok((list, false)),
-                Err(why) => println!("  {}; {}", why.text(), why.hint()),
+                Err(why) => println!("{}", probe_refusal_line(&why.text(), &why.hint())),
             },
         }
     }
@@ -2905,6 +2905,39 @@ fn network_entry(n: &PeerNetwork, kind: LinkKind) -> String {
     )
 }
 
+/// The wizard's opening paragraph, wrapped by width: the peer's name sets
+/// the length of its first line, so a fixed break overran 80 columns.
+fn wizard_intro(peer_label: &str) -> String {
+    crate::layout::wrap(
+        &format!(
+            "This wizard runs on both hosts: here, then on {peer_label}. It erases one disk on \
+             each host and creates a shared SR \"twinstor\", whose data DRBD (the Linux disk \
+             replication) keeps identical on both hosts. Nothing is changed until you confirm; \
+             Ctrl-C quits."
+        ),
+        80,
+    )
+}
+
+/// The line that names the only network the other host was found on,
+/// wrapped under its text: a long network name overran 80 columns.
+fn found_peer_line(peer_ip: IpAddr, name: &str, vlan: &str) -> String {
+    crate::layout::wrap_hanging(
+        &format!("Found the other host at {peer_ip} on \"{name}\" ({vlan})."),
+        2,
+        80,
+    )
+}
+
+/// A refusal of a client probe list, as the wizard prints it under the
+/// question, wrapped: an address's reason runs to several hundred columns.
+fn probe_refusal_line(text: &str, hint: &str) -> String {
+    format!(
+        "  {}",
+        crate::layout::wrap_hanging(&format!("{text}; {hint}"), 2, 80)
+    )
+}
+
 /// A numbered list entry, wrapped under its text so that a long network
 /// name does not push the line past the screen.
 fn list_entry(number: usize, text: &str) -> String {
@@ -3107,10 +3140,8 @@ fn ask_peer_network(
         }
     } else if let Some(n) = nets.first() {
         println!(
-            "Found the other host at {} on \"{}\" ({}).",
-            n.peer_ip,
-            n.name,
-            vlan_label(n.vlan)
+            "{}",
+            found_peer_line(n.peer_ip, &n.name, &vlan_label(n.vlan))
         );
         if ask_yes_no(only_network_question(mode), true)? {
             Ok((n.peer_ip, Some(n.local_ip), Some(0)))
@@ -3270,12 +3301,7 @@ pub async fn run() -> Result<Option<SetupParams>> {
     let peer_label = peer_host_name()
         .await
         .unwrap_or_else(|| "the other host".to_string());
-    println!(
-        "This wizard runs on both hosts: here, then on {peer_label}. It erases one disk on\n\
-         each host and creates a shared SR \"twinstor\", whose data DRBD (the Linux disk\n\
-         replication) keeps identical on both hosts. Nothing is changed until you\n\
-         confirm; Ctrl-C quits.\n"
-    );
+    println!("{}\n", wizard_intro(&peer_label));
 
     // 1. The other node and the network that carries replication + iSCSI.
     // TwinStor mirrors storage between the two hosts, so it needs the address of
@@ -4251,6 +4277,46 @@ mod tests {
                 text.lines().all(|l| l.len() <= 80 && l.starts_with("  ")),
                 "{text}"
             );
+        }
+    }
+
+    /// The texts whose length depends on a name or an address stay within
+    /// 80 columns, with the same words (seen at 82, 92 and 423 columns on a
+    /// test pool).
+    #[test]
+    fn the_wizard_texts_that_carry_names_fit_80_columns() {
+        let intro = wizard_intro("xcp-ng-demo-1");
+        assert!(
+            flat(&intro).starts_with(
+                "This wizard runs on both hosts: here, then on xcp-ng-demo-1. It erases one disk \
+                 on each host"
+            ),
+            "{intro}"
+        );
+        assert!(flat(&intro).ends_with("Nothing is changed until you confirm; Ctrl-C quits."));
+        let found = found_peer_line(
+            "192.168.1.49".parse().unwrap(),
+            "Pool-wide network associated with eth0",
+            "untagged",
+        );
+        assert_eq!(
+            flat(&found),
+            "Found the other host at 192.168.1.49 on \"Pool-wide network associated with \
+             eth0\" (untagged)."
+        );
+        let refusal = probe_refusal_line(
+            "192.168.1.47 cannot stand for the client network: it belongs to one of the two \
+             hosts or to the direct link, so it answers whenever that host or the cable is up, \
+             whatever the client network does",
+            "name an always-on address on the gateway's network instead",
+        );
+        assert!(
+            refusal.starts_with("  192.168.1.47 cannot stand"),
+            "{refusal}"
+        );
+        for text in [&intro, &found, &refusal] {
+            assert!(text.lines().count() > 1, "{text}");
+            assert!(text.lines().all(|l| l.chars().count() <= 80), "{text}");
         }
     }
 

@@ -903,7 +903,10 @@ pub async fn run(action: Action, peer: &str) -> anyhow::Result<()> {
                 );
             }
             if probes.len() == 1 {
-                println!("note:         {}", single_probe_cost(arbitrated));
+                println!(
+                    "{}",
+                    crate::render::wrap_after("note:         ", single_probe_cost(arbitrated))
+                );
             }
         }
         Action::Set { addresses, force } => {
@@ -920,7 +923,7 @@ pub async fn run(action: Action, peer: &str) -> anyhow::Result<()> {
             })?;
             println!("Client probe set on this host: {}", shown(&addresses));
             if addresses.len() == 1 {
-                println!("{}", single_probe_cost(arbitrated));
+                println!("{}", wrapped(single_probe_cost(arbitrated), 80));
             }
             let same = arbitrated && matches!(peer_agreement().await, Some(Agreement::Same));
             println!(
