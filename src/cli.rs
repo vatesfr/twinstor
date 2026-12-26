@@ -158,7 +158,8 @@ enum Command {
     /// the freeze of a disconnect by itself, and its next reconnect can call
     /// the copies identical without copying those writes). Needs the pair
     /// Connected with both copies UpToDate. It runs DRBD's online verify
-    /// (read-only, with progress); if blocks differ it resyncs them from this
+    /// (read-only, with progress, capped at --rate MiB/s; blocks a guest was
+    /// writing are compared again, a few times); if blocks differ it resyncs them from this
     /// copy to the peer (both hosts keep serving), then clears the record; if
     /// none differ it clears the record and says so. It refuses when the peer
     /// holds such a record too (see --keep-this-copy), or cannot say, and
@@ -188,6 +189,17 @@ enum Command {
         /// still apply).
         #[arg(long, default_value_t = false)]
         yes: bool,
+        /// Cap the verify at this many MiB/s (0: no cap, the configured
+        /// resync rates). An uncapped verify ran at about 150 MB/s on a test
+        /// pool and slowed the guests' writes from a 6 ms median latency to
+        /// about 200 ms for its whole duration; the cap is put back
+        /// afterwards.
+        #[arg(long = "rate", default_value_t = crate::repair::DEFAULT_RATE_MIB)]
+        rate: u64,
+        /// Compare the whole device, even when the record names the only
+        /// blocks an earlier run could not compare.
+        #[arg(long, default_value_t = false)]
+        full: bool,
         /// Stop waiting after this many minutes without verify or resync
         /// progress (DRBD carries on).
         #[arg(long, default_value_t = 10)]
@@ -607,6 +619,8 @@ impl Cli {
                         keep_this_copy,
                         guests_checked,
                         yes,
+                        rate,
+                        full,
                         stall_minutes,
                     } => {
                         let mode = crate::repair::Mode {
@@ -614,6 +628,8 @@ impl Cli {
                             keep_this_copy,
                             guests_checked,
                             yes,
+                            rate_mib: rate,
+                            full,
                         };
                         crate::repair::run(&config, mode, stall_minutes).await
                     }
@@ -1958,6 +1974,19 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
     // Identity: which host this is and its peer.
     let local_host = config.node.name.clone();
     let peer_host = config.node.peer.clone();
+    // A read-only online verify shows a progress like a resync's, but
+    // nothing is copied and both copies stay current: it is shown as a
+    // verify, never as a resync, and does not degrade the headline itself.
+    let (sync, verify) = match sync {
+        Some(SyncLine {
+            pct,
+            verify: Some(here),
+            ..
+        }) => (None, Some(VerifyRun { pct, here })),
+        Some(SyncLine { pct, eta, .. }) => (Some((pct, eta)), None),
+        None => (None, None),
+    };
+    let verify_text = verify.as_ref().map(|v| v.words(&local_host, &peer_host));
 
     if json {
         let drbd_obj = match &drbd_status {
@@ -1979,6 +2008,14 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
         };
         let sync_obj = match &sync {
             Some((pct, eta)) => format!(r#"{{"percent":{},"eta":"{}"}}"#, pct, eta),
+            None => "null".to_string(),
+        };
+        let verify_obj = match &verify {
+            Some(v) => format!(
+                r#"{{"percent":{},"started_on":"{}"}}"#,
+                v.pct,
+                fmt_field(if v.here { &local_host } else { &peer_host })
+            ),
             None => "null".to_string(),
         };
         let mpath_obj = match &mpath {
@@ -2044,7 +2081,7 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
             None => "null".to_string(),
         };
         println!(
-            r#"{{"version":"{}","peer_version":{},"reboot_guard":"{}","resource":"{}","topology":"{}","host":{},"daemon":{},"readiness":{},"drbd":{},"sync":{},"replication_path":{},"failback":{},"iscsi":{},"capacity_pct":{},"multipath":{},"path_health":{},"auto_heal":{},"config_version":{},"backing_disks":[{}]}}"#,
+            r#"{{"version":"{}","peer_version":{},"reboot_guard":"{}","resource":"{}","topology":"{}","host":{},"daemon":{},"readiness":{},"drbd":{},"sync":{},"verify":{},"replication_path":{},"failback":{},"iscsi":{},"capacity_pct":{},"multipath":{},"path_health":{},"auto_heal":{},"config_version":{},"backing_disks":[{}]}}"#,
             env!("CARGO_PKG_VERSION"),
             peer_version_obj,
             reboot_guard.tag(),
@@ -2059,6 +2096,7 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
             readiness_obj,
             drbd_obj,
             sync_obj,
+            verify_obj,
             repl_path_obj,
             failback_obj,
             iscsi_json(iscsi_active),
@@ -2404,7 +2442,14 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
         };
         (Sev::Warn, "degraded", reason)
     } else {
-        (Sev::Good, "healthy", "serving, peer redundant".to_string())
+        (
+            Sev::Good,
+            "healthy",
+            match &verify_text {
+                Some(v) => format!("serving, peer redundant; {v}"),
+                None => "serving, peer redundant".to_string(),
+            },
+        )
     };
 
     if plain {
@@ -2478,6 +2523,13 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
         if let Some((pct, eta)) = &sync {
             println!("sync_percent\t{pct:.1}");
             println!("sync_eta\t{eta}");
+        }
+        if let Some(v) = &verify {
+            println!("verify_percent\t{:.1}", v.pct);
+            println!(
+                "verify_started_on\t{}",
+                if v.here { &local_host } else { &peer_host }
+            );
         }
         if let Some((peer, on_direct)) = &repl_path {
             println!(
@@ -2745,6 +2797,9 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
                     "{sub}sync:       {}",
                     st.paint(Sev::Warn, &format!("{pct:.1}% done, ETA {eta}"))
                 );
+            }
+            if let Some(v) = &verify_text {
+                println!("{sub}verify:     {v}");
             }
             if let Some((peer, on_direct)) = &repl_path {
                 if *on_direct {
@@ -3130,35 +3185,61 @@ fn fmt_field(s: &str) -> String {
     s.to_lowercase()
 }
 
-async fn get_sync_progress(resource: &str) -> Option<(f64, String)> {
+async fn get_sync_progress(resource: &str) -> Option<SyncLine> {
     let out = probe_output("drbdadm", &["status", resource], 15).await?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.contains("done:") {
-            let pct = trimmed
-                .split("done:")
-                .nth(1)?
-                .split_whitespace()
-                .next()?
-                .parse::<f64>()
-                .ok()?;
-            let eta = if trimmed.contains("eta:") {
-                trimmed
-                    .split("eta:")
-                    .nth(1)
-                    .unwrap_or("unknown")
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("unknown")
-                    .to_string()
-            } else {
-                "unknown".to_string()
-            };
-            return Some((pct, eta));
-        }
+    parse_sync_line(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// The progress line of `drbdadm status` while DRBD copies or compares.
+#[derive(Debug, Clone, PartialEq)]
+struct SyncLine {
+    pct: f64,
+    eta: String,
+    /// An online verify, not a resync: `Some(true)` when this host started
+    /// it (`replication:VerifyS`, the side `drbdsetup verify` ran on),
+    /// `Some(false)` when the peer did (`VerifyT`).
+    verify: Option<bool>,
+}
+
+/// Parse the first `done:` line of `drbdadm status`. Pure.
+fn parse_sync_line(text: &str) -> Option<SyncLine> {
+    let line = text.lines().map(str::trim).find(|l| l.contains("done:"))?;
+    let field = |key: &str| {
+        line.split_whitespace()
+            .find_map(|w| w.strip_prefix(key))
+            .map(str::to_string)
+    };
+    let pct = field("done:")?.parse::<f64>().ok()?;
+    let verify = match field("replication:").as_deref() {
+        Some("VerifyS") => Some(true),
+        Some("VerifyT") => Some(false),
+        _ => None,
+    };
+    Some(SyncLine {
+        pct,
+        eta: field("eta:").unwrap_or_else(|| "unknown".to_string()),
+        verify,
+    })
+}
+
+/// A read-only online verify in progress.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct VerifyRun {
+    pct: f64,
+    /// Started on this host.
+    here: bool,
+}
+
+impl VerifyRun {
+    /// In words: what runs, who started it, how far. Pure.
+    fn words(&self, node: &str, peer: &str) -> String {
+        format!(
+            "online verify running (read-only: the copies are compared, nothing is copied), \
+             started on {}, {:.1}% done",
+            if self.here { node } else { peer },
+            self.pct
+        )
     }
-    None
 }
 
 /// Run a read-only status probe with a hard timeout, killing the child on expiry.
@@ -5491,5 +5572,53 @@ chap_password = "s3cr3t"
         // Missing root: nothing to report (fail open, this is advisory).
         assert!(kernels_missing_drbd(std::path::Path::new("/nonexistent-xyz")).is_empty());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A read-only verify is named a verify, with the host that started it
+    /// and its progress; a resync still reads as one.
+    #[test]
+    fn a_read_only_verify_is_named_a_verify_not_a_resync() {
+        use super::{SyncLine, VerifyRun, parse_sync_line};
+        let st = |repl: &str| {
+            format!(
+                "twinstor-data role:Primary\n  disk:UpToDate\n  twinstor-2 role:Primary\n    \
+                 replication:{repl} peer-disk:UpToDate done:42.30\n"
+            )
+        };
+        let source = parse_sync_line(&st("VerifyS")).unwrap();
+        assert_eq!(source.verify, Some(true));
+        assert_eq!(source.pct, 42.3);
+        assert_eq!(parse_sync_line(&st("VerifyT")).unwrap().verify, Some(false));
+        let resync = parse_sync_line(
+            "  twinstor-2 role:Primary\n    replication:SyncSource peer-disk:Inconsistent \
+             done:7.50 eta:120\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resync,
+            SyncLine {
+                pct: 7.5,
+                eta: "120".into(),
+                verify: None
+            }
+        );
+        assert_eq!(
+            parse_sync_line("twinstor-data role:Primary\n  disk:UpToDate\n"),
+            None
+        );
+        let words = VerifyRun {
+            pct: 42.3,
+            here: false,
+        }
+        .words("twinstor-1", "twinstor-2");
+        assert!(
+            words.starts_with("online verify running (read-only"),
+            "{words}"
+        );
+        assert!(
+            words.contains("started on twinstor-2, 42.3% done"),
+            "{words}"
+        );
+        assert!(!words.contains("resync"), "{words}");
     }
 }

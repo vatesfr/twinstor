@@ -1232,28 +1232,36 @@ pub async fn is_pool_master_resilient_sourced() -> (Option<bool>, bool) {
 /// the host still looks healthy: systemd only covers crashes, not a clean exit
 /// or a start-limit stop, and the data plane keeps serving without the daemon,
 /// so nothing else would notice.
-pub async fn stamp_daemon_alive(now_unix: u64, fs_freeze: bool) -> bool {
+///
+/// `identity` (whether this daemon runs fate-shared freeze mode) also
+/// writes this daemon's version and freeze-mode advertisement: the peer
+/// detects a mixed-version pair during a rolling upgrade from the one, and
+/// engages freeze mode only when both nodes run it from the other. The
+/// caller passes it only when those change or now and then, not every
+/// minute: XAPI runs `host-param-set other-config:K=V` as a remove then an
+/// add per key, so each rewrite leaves the key absent for a moment (seconds
+/// under load) to any reader, an older peer's included.
+pub async fn stamp_daemon_alive(now_unix: u64, identity: Option<bool>) -> bool {
     let Some(uuid) = local_host_uuid().await else {
         return false;
     };
-    // The same param-set advertises this daemon's version, so the peer can
-    // detect a mixed-version pair during a rolling upgrade, and whether it runs
-    // fate-shared freeze mode (engaged only when both nodes do).
-    xe_minimal(&[
-        "host-param-set",
-        &format!("uuid={uuid}"),
-        &format!("other-config:twinstor-alive={now_unix}"),
-        &format!(
+    let mut args = vec![
+        "host-param-set".to_string(),
+        format!("uuid={uuid}"),
+        format!("other-config:twinstor-alive={now_unix}"),
+    ];
+    if let Some(fs_freeze) = identity {
+        args.push(format!(
             "other-config:twinstor-version={}",
             env!("CARGO_PKG_VERSION")
-        ),
-        &format!(
+        ));
+        args.push(format!(
             "other-config:twinstor-fs-freeze={}",
             if fs_freeze { "on" } else { "off" }
-        ),
-    ])
-    .await
-    .is_some()
+        ));
+    }
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    xe_minimal(&refs).await.is_some()
 }
 
 /// Clear this node's `twinstor-alive` stamp so the peer reads it as not alive
@@ -1348,27 +1356,54 @@ pub async fn peer_daemon_alive(peer_hostname: &str) -> (Option<u64>, Option<bool
     (stamp, live, version)
 }
 
-/// Whether the peer daemon advertises fate-shared freeze mode on
-/// (`twinstor-fs-freeze` in its host `other_config`) from a release that has
-/// it (`twinstor-version`, read in the same call). `None` when XAPI cannot
-/// answer; a missing key (a release without freeze mode) reads as off.
-pub async fn peer_fs_freeze(peer_hostname: &str) -> Option<bool> {
-    let config = host_param(peer_hostname, "other-config").await?;
-    Some(fs_freeze_in_other_config(&config))
+/// One reading of the peer's freeze-mode advertisement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerFreeze {
+    /// `twinstor-fs-freeze: on` from a release that has freeze mode.
+    On,
+    /// A positive "off": `twinstor-fs-freeze: off` from a release that has
+    /// freeze mode, or a release without it (0.6.x writes no such key).
+    Off,
+    /// Nothing can be concluded, and why: XAPI did not answer, or a key is
+    /// missing or malformed. A missing key is what a reader sees while the
+    /// peer rewrites its keys: XAPI runs `host-param-set other-config:K=V`
+    /// as a remove then an add per key, and under load the gap between the
+    /// two lasted seconds on the test pool.
+    Unknown(&'static str),
 }
 
-/// `twinstor-fs-freeze: on` from a `twinstor-version` that carries freeze mode
-/// (0.7.0 or later), among the `key: value; ...` pairs xe prints for an
-/// `other_config` map. A downgraded peer leaves its stale `on` behind, but its
-/// older daemon rewrites the version.
-fn fs_freeze_in_other_config(config: &str) -> bool {
+/// Read the peer daemon's freeze-mode advertisement (`twinstor-fs-freeze`
+/// in its host `other_config`, with `twinstor-version` read in the same
+/// call).
+pub async fn peer_fs_freeze(peer_hostname: &str) -> PeerFreeze {
+    match host_param(peer_hostname, "other-config").await {
+        Some(config) => fs_freeze_reading(&config),
+        None => PeerFreeze::Unknown("XAPI did not answer"),
+    }
+}
+
+/// The freeze-mode reading of the `key: value; ...` pairs xe prints for an
+/// `other_config` map. Only a complete reading concludes: an absent
+/// version or an absent freeze key next to a version that has freeze mode
+/// is unknown, never off. A downgraded peer leaves its stale `on` behind,
+/// but its older daemon rewrites the version, which reads as off. Pure.
+pub(crate) fn fs_freeze_reading(config: &str) -> PeerFreeze {
     let value = |key: &str| {
         config
             .split(';')
             .find_map(|kv| kv.trim().strip_prefix(key)?.strip_prefix(": "))
+            .map(str::trim)
     };
-    value("twinstor-fs-freeze") == Some("on")
-        && value("twinstor-version").is_some_and(version_has_freeze)
+    match value("twinstor-version").filter(|v| !v.is_empty()) {
+        None => PeerFreeze::Unknown("its twinstor-version key is missing"),
+        Some(v) if !version_has_freeze(v) => PeerFreeze::Off,
+        Some(_) => match value("twinstor-fs-freeze") {
+            Some("on") => PeerFreeze::On,
+            Some("off") => PeerFreeze::Off,
+            None => PeerFreeze::Unknown("its twinstor-fs-freeze key is missing"),
+            Some(_) => PeerFreeze::Unknown("its twinstor-fs-freeze key holds neither on nor off"),
+        },
+    }
 }
 
 /// When the peer advertises a release without freeze mode (0.6.x) while this
@@ -4209,21 +4244,22 @@ mod tests {
         twinstor_sr_absent_confirmed,
     };
     use super::{
-        first_error_line, first_token, fs_freeze_in_other_config, parse_maintenance,
-        parse_pool_role,
+        first_error_line, first_token, fs_freeze_reading, parse_maintenance, parse_pool_role,
     };
 
     #[test]
     fn fs_freeze_is_read_from_the_other_config_map() {
-        assert!(fs_freeze_in_other_config(
-            "twinstor-version: 0.7.0; twinstor-fs-freeze: on; twinstor-schema: 1"
-        ));
-        assert!(fs_freeze_in_other_config(
-            "twinstor-fs-freeze: on; twinstor-version: 0.7.0-rc33"
-        ));
-        assert!(!fs_freeze_in_other_config(
-            "twinstor-version: 0.7.0; twinstor-fs-freeze: off"
-        ));
+        use super::PeerFreeze::{Off, On, Unknown};
+        let r = fs_freeze_reading;
+        assert_eq!(
+            r("twinstor-version: 0.7.0; twinstor-fs-freeze: on; twinstor-schema: 1"),
+            On
+        );
+        assert_eq!(
+            r("twinstor-fs-freeze: on; twinstor-version: 0.7.0-rc33"),
+            On
+        );
+        assert_eq!(r("twinstor-version: 0.7.0; twinstor-fs-freeze: off"), Off);
         assert!(
             super::mixed_release_note("0.7.0", "0.6.12")
                 .is_some_and(|n| n.contains("0.7.0 or later"))
@@ -4246,18 +4282,26 @@ mod tests {
             "both carry it: the generic skew note only"
         );
         assert_eq!(super::mixed_release_note("0.6.12", "0.7.0"), None);
-        assert!(!fs_freeze_in_other_config(
-            "twinstor-version: 0.6.12; twinstor-alive: 1"
-        ));
+        // A release without freeze mode: a positive off.
+        assert_eq!(r("twinstor-version: 0.6.12; twinstor-alive: 1"), Off);
         // A downgraded peer: the stale key stays, the version does not.
-        assert!(!fs_freeze_in_other_config(
-            "twinstor-fs-freeze: on; twinstor-version: 0.6.12"
+        assert_eq!(r("twinstor-fs-freeze: on; twinstor-version: 0.6.12"), Off);
+        // A read inside the peer's rewrite of its keys (remove, then add):
+        // a key is missing for a moment. Never off.
+        assert!(matches!(r("twinstor-fs-freeze: on"), Unknown(_)));
+        assert!(matches!(
+            r("twinstor-alive: 1798183910; twinstor-version: 0.7.8-rc.8"),
+            Unknown(_)
         ));
-        assert!(!fs_freeze_in_other_config("twinstor-fs-freeze: on"));
-        assert!(!fs_freeze_in_other_config(
-            "twinstor-version: 0.7.0; twinstor-fs-freeze: onward"
+        assert!(matches!(
+            r("twinstor-version: 0.7.0; twinstor-fs-freeze: onward"),
+            Unknown(_)
         ));
-        assert!(!fs_freeze_in_other_config(""));
+        assert!(matches!(r(""), Unknown(_)));
+        assert!(matches!(
+            r("twinstor-version: ; twinstor-fs-freeze: on"),
+            Unknown(_)
+        ));
     }
 
     #[test]

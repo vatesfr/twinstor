@@ -137,15 +137,34 @@ pub struct PeerBeacon {
     /// can end between two of its status reads.
     kept_path: Arc<std::sync::Mutex<String>>,
     /// The guests running here with a disk on the SR, as the daemon's local
-    /// scan last counted them, and when (`guests_on_sr=` line). The peer's
-    /// `--keep-this-copy` refuses unless this host runs none of them, since a
-    /// resync onto this copy changes blocks under any guest reading it.
-    guests_on_sr: Arc<std::sync::Mutex<Option<(u32, std::time::Instant)>>>,
+    /// scan last counted them, when, and for how long the count stands
+    /// (`guests_on_sr=` line). The peer's `--keep-this-copy` refuses unless
+    /// this host runs none of them, since a resync onto this copy changes
+    /// blocks under any guest reading it.
+    guests_on_sr: Arc<std::sync::Mutex<Option<(u32, std::time::Instant, Duration)>>>,
 }
 
-/// How long a guest count stays servable: the daemon recounts every few
-/// seconds while a record stands, and an older count is served as `?`.
+/// How long a guest count stays servable while a record stands here, which
+/// is when the peer's `--keep-this-copy` reads it: the daemon then recounts
+/// every 5 s, and an older count is served as `?`. Without a record a count
+/// stands for its own refresh period (`set_guests_on_sr`).
 const GUESTS_ON_SR_FRESH: Duration = Duration::from_secs(15);
+
+/// The `guests_on_sr=` value: the last count while it stands, else `?`
+/// (never counted, the last count failed, or it is older than its period;
+/// with a record here, older than `GUESTS_ON_SR_FRESH`). Pure.
+fn guests_token(stored: Option<(u32, std::time::Instant, Duration)>, record: bool) -> String {
+    stored
+        .filter(|(_, at, valid)| {
+            let bound = if record {
+                (*valid).min(GUESTS_ON_SR_FRESH)
+            } else {
+                *valid
+            };
+            at.elapsed() <= bound
+        })
+        .map_or_else(|| "?".to_string(), |(n, _, _)| n.to_string())
+}
 
 /// A split-brain claim this node attests about the current fork, bound to its
 /// own current generation UUID (bit 0 masked) so it cannot outlive the fork.
@@ -204,20 +223,22 @@ impl PeerBeacon {
     }
 
     /// The daemon's latest count of guests running here with a disk on the
-    /// SR; `None` when the scan failed (served as `?`).
-    pub fn set_guests_on_sr(&self, count: Option<u32>) {
+    /// SR, served for `valid_for` (the daemon's refresh period plus a
+    /// margin, so a reader between two counts gets a number, not `?`);
+    /// `None` when the scan failed (served as `?`).
+    pub fn set_guests_on_sr(&self, count: Option<u32>, valid_for: Duration) {
         if let Ok(mut g) = self.guests_on_sr.lock() {
-            *g = count.map(|n| (n, std::time::Instant::now()));
+            *g = count.map(|n| (n, std::time::Instant::now(), valid_for));
         }
     }
 
     fn guests_on_sr_token(&self) -> String {
-        self.guests_on_sr
+        let record = self
+            .acked_path
             .lock()
-            .ok()
-            .and_then(|g| *g)
-            .filter(|(_, t)| t.elapsed() <= GUESTS_ON_SR_FRESH)
-            .map_or_else(|| "?".to_string(), |(n, _)| n.to_string())
+            .map(|p| std::path::Path::new(p.as_str()).exists())
+            .unwrap_or(false);
+        guests_token(self.guests_on_sr.lock().ok().and_then(|g| *g), record)
     }
 
     /// The record line, and the line naming its time and origin while one
@@ -1154,7 +1175,7 @@ mod tests {
             crate::state_machine::kept_note_body(1_798_175_790, KeptOutcome::Resynced),
         )
         .unwrap();
-        b.set_guests_on_sr(Some(0));
+        b.set_guests_on_sr(Some(0), Duration::from_secs(15));
         let line = b.wire_line();
         assert!(
             line.ends_with(
@@ -1173,12 +1194,12 @@ mod tests {
                 guests_on_sr: PeerGuests::Count(0),
             }
         );
-        b.set_guests_on_sr(Some(3));
+        b.set_guests_on_sr(Some(3), Duration::from_secs(15));
         assert_eq!(
             parse_peer_record(b.wire_line().as_bytes()).guests_on_sr,
             PeerGuests::Count(3)
         );
-        b.set_guests_on_sr(None);
+        b.set_guests_on_sr(None, Duration::from_secs(15));
         assert_eq!(
             parse_peer_record(b.wire_line().as_bytes()).guests_on_sr,
             PeerGuests::Unknown
@@ -1345,7 +1366,7 @@ mod tests {
                 let b = test_beacon();
                 b.set_acked_path(rec.to_str().unwrap());
                 b.set_kept_path(kept.to_str().unwrap());
-                b.set_guests_on_sr(Some(2));
+                b.set_guests_on_sr(Some(2), Duration::from_secs(15));
                 if probe > 0 {
                     b.reset_list(&long_list[..probe]);
                 }
@@ -1759,5 +1780,28 @@ mod tests {
             parse_claim_reply(&got, "peer", "data"),
             PeerClaim::Claim(ForkClaim::Yielded(0xABCDEF))
         );
+    }
+
+    /// Without a record, a count stands for the daemon's whole refresh
+    /// period (30 s plus a margin), so a reader between two counts gets the
+    /// number; with a record here the 15 s bound of `--keep-this-copy`
+    /// holds; never counted or failed: `?`.
+    #[test]
+    fn the_guest_count_stands_for_its_refresh_period() {
+        let ago = |secs: u64| {
+            std::time::Instant::now()
+                .checked_sub(Duration::from_secs(secs))
+                .unwrap()
+        };
+        let period = Duration::from_secs(40);
+        assert_eq!(guests_token(Some((2, ago(25), period)), false), "2");
+        assert_eq!(guests_token(Some((2, ago(39), period)), false), "2");
+        assert_eq!(guests_token(Some((2, ago(45), period)), false), "?");
+        assert_eq!(guests_token(Some((2, ago(25), period)), true), "?");
+        assert_eq!(
+            guests_token(Some((0, ago(4), Duration::from_secs(15))), true),
+            "0"
+        );
+        assert_eq!(guests_token(None, false), "?");
     }
 }

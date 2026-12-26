@@ -1273,12 +1273,17 @@ pub(crate) async fn read_peer_record(config: &Config) -> crate::peer_signal::Pee
     .await
 }
 
+/// How long past its refresh period a guest count is still served: the
+/// local scan (xl and xenstore, each bounded) and the watch's 5 s pace.
+const GUESTS_COUNT_MARGIN: Duration = Duration::from_secs(10);
+
 /// Off the tick, for the records of writes acknowledged while disconnected:
 /// count the guests running here with a disk on the SR for the beacon
 /// (`guests_on_sr=`; every 5 s while a record stands here, which is when the
 /// peer's `--keep-this-copy` needs it, every 30 s otherwise), and read the
 /// peer's beacon once a minute while a record or a `--keep-this-copy` note
-/// stands here, for `check_acked_record`. A network read never runs on the
+/// stands here, for `check_acked_record` (or while `check_unfrozen_windows`
+/// asks for it). A network read never runs on the
 /// tick, and the local scan is bounded by its own commands.
 #[cfg_attr(test, allow(dead_code))]
 fn spawn_acked_watch(
@@ -1288,24 +1293,55 @@ fn spawn_acked_watch(
     record_path: String,
     kept_path: String,
     peer_seen: Arc<std::sync::Mutex<Option<crate::peer_signal::PeerRecord>>>,
+    peer_wanted: Arc<std::sync::atomic::AtomicBool>,
 ) {
     tokio::spawn(async move {
         let mut counted_at: Option<std::time::Instant> = None;
         let mut read_at: Option<std::time::Instant> = None;
+        let mut had_record = false;
         loop {
             let record = std::path::Path::new(&record_path).exists();
             let kept = std::path::Path::new(&kept_path).exists();
             let every = Duration::from_secs(if record { 5 } else { 30 });
-            if counted_at.is_none_or(|t| t.elapsed() >= every) {
-                let n = guests
-                    .local_scan()
-                    .await
-                    .ok()
+            // A record that just appeared is counted at once: the same scan
+            // gives its guest list, the guests running here as it was
+            // written.
+            let appeared = record && !had_record;
+            had_record = record;
+            if appeared || counted_at.is_none_or(|t| t.elapsed() >= every) {
+                let scan = guests.local_scan().await.ok();
+                let n = scan
+                    .as_ref()
                     .map(|s| u32::try_from(s.on_sr.len()).unwrap_or(u32::MAX));
-                beacon.set_guests_on_sr(n);
+                // Served until the next count is due plus the scan's own
+                // time, so a reader between two counts gets the number.
+                beacon.set_guests_on_sr(n, every + GUESTS_COUNT_MARGIN);
                 counted_at = Some(std::time::Instant::now());
+                if record && let Some(scan) = scan {
+                    let uuids: Vec<String> = scan.on_sr.into_iter().map(|(_, u)| u).collect();
+                    match list_guests_into_record(
+                        &record_path,
+                        &uuids,
+                        crate::heal_state::unix_now(),
+                    ) {
+                        Ok(true) => info!(
+                            heal_event = "acked_record_guests",
+                            guests = %uuids.join(","),
+                            "the guests running here with a disk on the SR were written into \
+                             the record of writes acknowledged while disconnected"
+                        ),
+                        Ok(false) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => warn!(
+                            heal_event = "acked_record_guests",
+                            error = %e,
+                            "could not write the guest list into the record; retried"
+                        ),
+                    }
+                }
             }
-            if record || kept {
+            let wanted = peer_wanted.load(std::sync::atomic::Ordering::Relaxed);
+            if record || kept || wanted {
                 if read_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
                     let r = read_peer_record(&config).await;
                     if let Ok(mut p) = peer_seen.lock() {
@@ -1424,6 +1460,112 @@ const SB_WEDGE_ALERT_AFTER: Duration = Duration::from_secs(300);
 /// How long after DRBD declared a split-brain the XAPI-bound tick watchdogs
 /// stay skipped (see the tick loop).
 const SB_FRESH_WINDOW: Duration = Duration::from_secs(120);
+
+/// How long the peer's freeze-mode advertisement may stay unreadable in a
+/// row before an alert: minutes, so that the peer's own once-a-minute
+/// rewrite of its keys (a gap of seconds under load) and an XAPI restart
+/// never raise it, while an advertisement that cannot be read at all is
+/// named well before an operator would find the disagreement otherwise.
+const PEER_FREEZE_UNREAD_ALERT: Duration = Duration::from_secs(600);
+const PEER_FREEZE_UNREAD_KEY: &str = "fs-freeze-peer-unread";
+
+/// How often the version and freeze-mode keys are written again although
+/// unchanged: they put back a key removed by hand. Rare, since each rewrite
+/// leaves the key absent for a moment to the peer's readers.
+const IDENTITY_REFRESH: Duration = Duration::from_secs(3600);
+
+/// Whether the liveness stamp also writes this daemon's version and
+/// freeze-mode keys: the first stamp of this daemon (a new version starts
+/// a new daemon), a changed freeze-mode wish, or `IDENTITY_REFRESH` since
+/// the last write. Pure.
+pub(crate) fn identity_due(
+    last: Option<(bool, std::time::Instant)>,
+    wanted: bool,
+    now: std::time::Instant,
+) -> bool {
+    !last.is_some_and(|(w, at)| w == wanted && now.saturating_duration_since(at) < IDENTITY_REFRESH)
+}
+
+/// Unreadable advertisements of the peer's freeze mode in a row: since
+/// when, why, and whether the alert went out.
+#[derive(Debug, Default)]
+pub(crate) struct PeerFreezeUnread {
+    since: Option<std::time::Instant>,
+    pub(crate) alerted: bool,
+}
+
+/// What one reading of the peer's freeze-mode advertisement calls for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnreadStep {
+    Nothing,
+    /// The first unreadable one in a row: logged once.
+    Started(&'static str),
+    /// Unreadable for `PEER_FREEZE_UNREAD_ALERT` (minutes given): alert.
+    Alert(&'static str, u64),
+    /// Readable again after this many seconds.
+    ReadAgain(u64),
+}
+
+impl PeerFreezeUnread {
+    pub(crate) fn counting(&self) -> bool {
+        self.since.is_some()
+    }
+
+    /// Fold one reading in. `healthy`: the pair is Connected with both
+    /// copies UpToDate; an unreadable advertisement starts a run only then.
+    /// Pure.
+    pub(crate) fn step(
+        &mut self,
+        reading: xapi::PeerFreeze,
+        healthy: bool,
+        now: std::time::Instant,
+    ) -> UnreadStep {
+        match reading {
+            xapi::PeerFreeze::Unknown(why) => match self.since {
+                None if healthy => {
+                    self.since = Some(now);
+                    UnreadStep::Started(why)
+                }
+                None => UnreadStep::Nothing,
+                Some(t)
+                    if !self.alerted
+                        && now.saturating_duration_since(t) >= PEER_FREEZE_UNREAD_ALERT =>
+                {
+                    UnreadStep::Alert(why, now.saturating_duration_since(t).as_secs() / 60)
+                }
+                Some(_) => UnreadStep::Nothing,
+            },
+            _ => {
+                self.alerted = false;
+                match self.since.take() {
+                    Some(t) => UnreadStep::ReadAgain(now.saturating_duration_since(t).as_secs()),
+                    None => UnreadStep::Nothing,
+                }
+            }
+        }
+    }
+}
+
+/// The alert for an advertisement unreadable for minutes. Pure.
+pub(crate) fn peer_freeze_unread_text(
+    node: &str,
+    peer: &str,
+    why: &str,
+    minutes: u64,
+    kept: &str,
+) -> String {
+    format!(
+        "TwinStor on {node}: the freeze-mode advertisement of {peer} (its host other-config keys \
+         twinstor-fs-freeze and twinstor-version) has not been readable for {minutes} minutes \
+         (last: {why}). Freeze mode stays as last read ({kept}): TwinStor does not change it on \
+         an advertisement it cannot read. If {peer} really turned freeze mode off meanwhile (its \
+         opt-out, or a downgrade), the two hosts disagree on it until the advertisement is read \
+         again. Check that XAPI answers on {node} (`xe host-param-get uuid=<{peer}'s host uuid> \
+         param-name=other-config`) and that the twinstor daemon runs on {peer} (`twinstor \
+         status` there)."
+    )
+}
+
 /// How long a Primary waits, Connected, before logging back into the peer's
 /// portal fenced at a split.
 const PEER_PORTAL_PRIMARY_DELAY: Duration = Duration::from_secs(120);
@@ -3190,6 +3332,11 @@ pub(crate) struct AckedRecord {
     /// daemon first saw the record (`guests=` line, see
     /// `record_guests_line`).
     pub guests: RecordGuests,
+    /// The ranges a `twinstor verify-and-repair` run could not compare (a
+    /// guest wrote them at every attempt), as that run wrote them
+    /// (`<unix time>:<start>+<sectors>,...`, see `repair::unverified_line`):
+    /// the next run compares only those.
+    pub unverified: Option<String>,
 }
 
 /// The guests a record lists: those whose writes the interval may hold, so
@@ -3219,6 +3366,7 @@ pub(crate) fn parse_acked_record(text: &str) -> AckedRecord {
             "at" => r.at = v.parse().unwrap_or(0),
             "why" => r.why = Some(v.to_string()).filter(|w| !w.is_empty()),
             "interval" => r.interval = Some(v.to_string()).filter(|w| !w.is_empty()),
+            "unverified" => r.unverified = Some(v.to_string()).filter(|w| !w.is_empty()),
             "guests" if v == "?" => r.guests = RecordGuests::Unknown,
             "guests" => {
                 r.guests = RecordGuests::Known(
@@ -3248,15 +3396,22 @@ pub(crate) fn record_guests_line(guests: Option<&[String]>) -> String {
 /// is never written again, and checked against `at` through the same open
 /// file, so a newer record the handler renamed into place is left for the
 /// next pass. Synced, since the repair command reads it.
+/// One `guests=` line per record: the off-tick watch and the tick may both
+/// list the guests of a new record, and a second line is refused.
 pub(crate) fn append_to_record(path: &str, at: u64, line: &str) -> std::io::Result<bool> {
     use std::io::{Read, Write};
+    // The watch and the tick run in this one process: serialised here, so
+    // neither appends between the other's read and write.
+    static APPEND: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = APPEND.lock().unwrap_or_else(|e| e.into_inner());
     let mut f = std::fs::OpenOptions::new()
         .read(true)
         .append(true)
         .open(path)?;
     let mut text = String::new();
     f.read_to_string(&mut text)?;
-    if parse_acked_record(&text).at != at {
+    let r = parse_acked_record(&text);
+    if r.at != at || (line.starts_with("guests=") && r.guests != RecordGuests::NotWritten) {
         return Ok(false);
     }
     let sep = if text.ends_with('\n') || text.is_empty() {
@@ -3267,6 +3422,28 @@ pub(crate) fn append_to_record(path: &str, at: u64, line: &str) -> std::io::Resu
     f.write_all(format!("{sep}{line}").as_bytes())?;
     f.sync_all()?;
     Ok(true)
+}
+
+/// From the off-tick watch: write into a record that has no guest list yet,
+/// while it is fresh (`ACKED_GUESTS_FRESH_SECS`), the guests the local scan
+/// just found running here with a disk on the SR. The watch passes every
+/// 5 s and needs no XAPI, so the list is taken within seconds of the
+/// handler writing the record, not when the tick, quiet for the first two
+/// minutes of a disconnect or freeze episode, gets to it. An older record is
+/// left to the tick (`record_acked_guests`), which marks it `guests=?`.
+pub(crate) fn list_guests_into_record(
+    path: &str,
+    uuids: &[String],
+    now: u64,
+) -> std::io::Result<bool> {
+    let r = parse_acked_record(&std::fs::read_to_string(path)?);
+    if r.guests != RecordGuests::NotWritten
+        || r.at == 0
+        || now.saturating_sub(r.at) > ACKED_GUESTS_FRESH_SECS
+    {
+        return Ok(false);
+    }
+    append_to_record(path, r.at, &record_guests_line(Some(uuids)))
 }
 
 /// A record's origin as the fixed token the beacon serves (`acked_at=...
@@ -3667,24 +3844,83 @@ pub(crate) fn unfrozen_window_what(
     }
 }
 
+/// How far the peer's record time may lie outside this host's view of an
+/// unfrozen window and still be that disconnect: the peer's handler writes
+/// its record seconds after its own window, and this host's interval runs
+/// from its own drop (up to a ping timeout later) to the reconnect.
+const PEER_RECORD_NEAR_SECS: f64 = 60.0;
+
+/// Whether the peer's beacon names a record of the disconnect this host's
+/// kernel log shows as `w`: a record whose time lies inside the interval or
+/// within `PEER_RECORD_NEAR_SECS` of it. Unknown times: no. Pure.
+pub(crate) fn peer_recorded_window(
+    w: &crate::drbd::UnfrozenWindow,
+    boot: Option<f64>,
+    peer: &crate::peer_signal::PeerRecord,
+) -> bool {
+    let (Some(boot), Some(at), crate::peer_signal::PeerAcked::Record) = (boot, peer.at, peer.acked)
+    else {
+        return false;
+    };
+    let Some(start) = w.lost_at.or(w.reconnected_at) else {
+        return false;
+    };
+    let end = w.reconnected_at.unwrap_or(start);
+    let at = at as f64;
+    at >= boot + start - PEER_RECORD_NEAR_SECS && at <= boot + end + PEER_RECORD_NEAR_SECS
+}
+
 /// The alert for an unfrozen window whose writes were taken by the peer's
 /// copy, not this one (a window this copy took becomes this host's record,
-/// see `check_unfrozen_windows`): the repair runs on the peer.
+/// see `check_unfrozen_windows`): the repair runs on the peer. `peer` is
+/// what its beacon said of its own record (`None`: no reading). A record
+/// there of this disconnect is said as such, so the alert does not read as
+/// a second, unrecorded event; the claim that no handler run recorded the
+/// interval is made only when the peer says it holds no record.
 pub(crate) fn unfrozen_window_alert_text(
     node: &str,
     peer: &str,
     w: &crate::drbd::UnfrozenWindow,
     boot: Option<f64>,
+    peer_rec: Option<&crate::peer_signal::PeerRecord>,
 ) -> String {
-    format!(
-        "TwinStor on {node}: {}, {}. No TwinStor handler run recorded that interval. The copy \
-         that took those writes is the one on {peer}, and the copy on {node} may lack them; \
-         nothing was changed automatically. Run `twinstor verify-and-repair` on {peer} once the \
-         pair is Connected and both copies are UpToDate (TwinStor 0.7.8 or later on {peer} \
-         records the interval itself): it compares the copies (read-only) and resyncs what \
-         differs from {peer} to {node}.",
+    use crate::peer_signal::PeerAcked;
+    let head = format!(
+        "TwinStor on {node}: {}, {}.",
         unfrozen_window_interval(w, boot),
         unfrozen_window_what(node, peer, w)
+    );
+    let run = format!(
+        "Run `twinstor verify-and-repair` on {peer} once the pair is Connected and both copies \
+         are UpToDate"
+    );
+    let does = format!(
+        "it compares the copies (read-only) and resyncs what differs from {peer} to {node}."
+    );
+    if let Some(p) = peer_rec.filter(|p| peer_recorded_window(w, boot, p)) {
+        let when = peer_record_when(p).unwrap_or_else(|| "a time it did not report".to_string());
+        return format!(
+            "{head} {peer} recorded this disconnect itself (its record from {when}): this is the \
+             same event seen from {node}, whose interval runs from its own drop to the \
+             reconnect, so its times differ from {peer}'s. The copy that took those writes is \
+             the one on {peer}, and the copy on {node} may lack them; nothing was changed \
+             automatically. {run}, as {peer}'s own alert and `twinstor status` there say: {does}"
+        );
+    }
+    let said = match peer_rec {
+        Some(p) if p.acked == PeerAcked::NoRecord => {
+            " No TwinStor handler run recorded that interval.".to_string()
+        }
+        Some(p) if p.acked == PeerAcked::Record => format!(
+            " {peer} reports a record of its own from {}; see `twinstor status` on {peer}.",
+            peer_record_when(p).unwrap_or_else(|| "a time it did not report".to_string())
+        ),
+        _ => String::new(),
+    };
+    format!(
+        "{head}{said} The copy that took those writes is the one on {peer}, and the copy on \
+         {node} may lack them; nothing was changed automatically. {run} (TwinStor 0.7.8 or later \
+         on {peer} records the interval itself): {does}"
     )
 }
 
@@ -13303,11 +13539,17 @@ pub struct StateMachine {
     // the peer-daemon-down alert was last delivered (cleared when the stamp
     // freshens; re-raised daily while stale).
     last_alive_stamp: Option<std::time::Instant>,
+    /// The freeze-mode advertisement this daemon last wrote with its
+    /// version, and when (`identity_due`).
+    advertised_identity: Option<(bool, std::time::Instant)>,
     last_peer_daemon_check: Option<std::time::Instant>,
     /// When the peer's management address last started answering (unix),
     /// for the peer-daemon staleness (see `peer_daemon_p_clock`).
     peer_daemon_p_back_at: Option<u64>,
     last_peer_freeze_check: Option<std::time::Instant>,
+    /// Unreadable advertisements of the peer's freeze mode, in a row
+    /// (`check_peer_freeze`).
+    peer_freeze_unread: PeerFreezeUnread,
     io_frozen_read: Option<(std::time::Instant, bool, bool)>,
     serving_claim_check_at: Option<std::time::Instant>,
     fs_freeze_flag_path: String,
@@ -13605,6 +13847,12 @@ pub struct StateMachine {
     /// The latest reading of the peer's beacon by the paced reader (once a
     /// minute while a record or a `--keep-this-copy` note stands here).
     acked_peer_seen: Arc<std::sync::Mutex<Option<crate::peer_signal::PeerRecord>>>,
+    /// Asks the paced reader for a reading without a record here: an
+    /// unfrozen window the peer's copy took (`check_unfrozen_windows`)
+    /// says whether the peer recorded it.
+    acked_peer_wanted: Arc<std::sync::atomic::AtomicBool>,
+    /// When `check_unfrozen_windows` first waited for that reading.
+    unfrozen_peer_wait: Option<std::time::Instant>,
     /// The last known view of the peer's record: an unanswered read keeps
     /// it, so a flapping link does not raise the alert again and again.
     acked_peer_view: Option<PeerRecordView>,
@@ -14439,9 +14687,11 @@ impl StateMachine {
             init_last_err: None,
             cannot_online_alert_at: None,
             last_alive_stamp: None,
+            advertised_identity: None,
             last_peer_daemon_check: None,
             peer_daemon_p_back_at: None,
             last_peer_freeze_check: None,
+            peer_freeze_unread: PeerFreezeUnread::default(),
             io_frozen_read: None,
             serving_claim_check_at: None,
             fs_freeze_flag_path: test_private_path(
@@ -14616,6 +14866,8 @@ impl StateMachine {
             acked_record_alerted: None,
             acked_first_seen: None,
             acked_peer_seen: Arc::new(std::sync::Mutex::new(None)),
+            acked_peer_wanted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            unfrozen_peer_wait: None,
             acked_peer_view: None,
             acked_kept_path: test_private_path("acked-kept", acked_kept_note()),
             acked_lost_check_at: None,
@@ -15233,6 +15485,7 @@ impl StateMachine {
                 self.acked_record_path.clone(),
                 self.acked_kept_path.clone(),
                 self.acked_peer_seen.clone(),
+                self.acked_peer_wanted.clone(),
             );
         }
         // Peer management reachability (P): a TCP connect to the peer's
@@ -20020,8 +20273,12 @@ impl StateMachine {
 
     /// Refresh the peer freeze record from the peer's advertisement (once a
     /// minute), only while the pair is healthy: an episode keeps the verdict
-    /// the pair had going into it, and an unanswered read keeps the record as
-    /// it is.
+    /// the pair had going into it. Only a complete reading changes the
+    /// record: an unanswered, slow or incomplete read (a key missing while
+    /// the peer rewrites it) keeps it as it is, is logged once, and is
+    /// alerted on after `PEER_FREEZE_UNREAD_ALERT` in a row. Since 0.7.0 a
+    /// missing key read as off, and a pool under heavy XAPI load dropped out
+    /// of freeze mode for a minute at a time.
     async fn check_peer_freeze(&mut self) {
         if self.arbitrated
             || self
@@ -20031,10 +20288,66 @@ impl StateMachine {
             return;
         }
         self.last_peer_freeze_check = Some(std::time::Instant::now());
-        let Some(on) = xapi::peer_fs_freeze(&self.config.node.peer).await else {
-            return;
+        let reading = xapi::peer_fs_freeze(&self.config.node.peer).await;
+        let path = std::path::Path::new(&self.peer_fs_freeze_path).to_path_buf();
+        let kept = if path.exists() && self.fs_freeze_wanted() {
+            "engaged on the pair"
+        } else {
+            "off"
         };
-        let path = std::path::Path::new(&self.peer_fs_freeze_path);
+        // An unreadable advertisement counts only while the pair is healthy,
+        // as a change would: a peer not set up yet, or an episode, is not
+        // "unreadable for minutes".
+        let healthy = match reading {
+            xapi::PeerFreeze::Unknown(_) if !self.peer_freeze_unread.counting() => {
+                self.pair_still_healthy().await
+            }
+            _ => true,
+        };
+        match self
+            .peer_freeze_unread
+            .step(reading, healthy, std::time::Instant::now())
+        {
+            UnreadStep::Started(why) => warn!(
+                heal_event = "fs_freeze_peer_unread",
+                why,
+                kept,
+                "fate-shared freeze mode: the peer's advertisement could not be read ({why}); \
+                 freeze mode stays as last read ({kept}) until a complete reading says otherwise"
+            ),
+            UnreadStep::Alert(why, minutes) => {
+                warn!(
+                    heal_event = "fs_freeze_peer_unread",
+                    why,
+                    kept,
+                    minutes,
+                    alert = true,
+                    "fate-shared freeze mode: the peer's advertisement has stayed unreadable; \
+                     alerting"
+                );
+                let body = peer_freeze_unread_text(
+                    &self.config.node.name,
+                    &self.config.node.peer,
+                    why,
+                    minutes,
+                    kept,
+                );
+                if xapi::send_xapi_alert_keyed(PEER_FREEZE_UNREAD_KEY, &body).await {
+                    self.peer_freeze_unread.alerted = true;
+                }
+            }
+            UnreadStep::ReadAgain(secs) => info!(
+                heal_event = "fs_freeze_peer_read_again",
+                unread_secs = secs,
+                "fate-shared freeze mode: the peer's advertisement is readable again"
+            ),
+            UnreadStep::Nothing => {}
+        }
+        let on = match reading {
+            xapi::PeerFreeze::On => true,
+            xapi::PeerFreeze::Off => false,
+            xapi::PeerFreeze::Unknown(_) => return,
+        };
         if on == path.exists() || !self.pair_still_healthy().await {
             return;
         }
@@ -20042,10 +20355,10 @@ impl StateMachine {
             if let Some(dir) = path.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
-            if std::fs::write(path, "").is_err() {
+            if std::fs::write(&path, "").is_err() {
                 return;
             }
-        } else if std::fs::remove_file(path).is_err() {
+        } else if std::fs::remove_file(&path).is_err() {
             return;
         }
         info!(
@@ -23951,8 +24264,13 @@ impl StateMachine {
         // retries next tick instead of waiting a full interval; otherwise two
         // misses in a row age the stamp past the peer-alive threshold and
         // make `upgrade-apply` wrongly refuse on a healthy peer.
-        if xapi::stamp_daemon_alive(unix_now_secs(), self.fs_freeze_wanted()).await {
+        let wanted = self.fs_freeze_wanted();
+        let identity = identity_due(self.advertised_identity, wanted, now).then_some(wanted);
+        if xapi::stamp_daemon_alive(unix_now_secs(), identity).await {
             self.last_alive_stamp = Some(now);
+            if identity.is_some() {
+                self.advertised_identity = Some((wanted, now));
+            }
         }
     }
 
@@ -34153,6 +34471,19 @@ impl StateMachine {
     /// this very record clears it too, with its own alert: the resync it
     /// made onto this copy can be too short for any status read here.
     async fn check_acked_record(&mut self) {
+        // A verify rate cap that `twinstor verify-and-repair` could not put
+        // back itself (killed, or interrupted while the kernel's verify ran
+        // on): put back once that verify has ended. Only a stat while none.
+        if !cfg!(test)
+            && std::path::Path::new(&crate::repair::rate_override_marker()).exists()
+            && let Some(ok) = crate::repair::restore_stale_rate_override().await
+        {
+            info!(
+                heal_event = "verify_rate_restored",
+                ok,
+                "the resync rates twinstor verify-and-repair capped for its verify were put back"
+            );
+        }
         let peer = self.acked_peer_seen.lock().ok().and_then(|p| p.clone());
         self.retire_kept_note(peer.as_ref());
         let Some(rec) = self.acked_record() else {
@@ -34364,9 +34695,26 @@ impl StateMachine {
         }
         let mut alerted = std::fs::read_to_string(&self.unfrozen_alerted_path).unwrap_or_default();
         let clock = kernel_wall_clock();
+        let mut waiting = false;
         for w in windows {
             if alerted.lines().any(|l| l == w.key) {
                 continue;
+            }
+            // A window the peer's copy took: its alert says whether the peer
+            // recorded that disconnect itself, from the peer's beacon read
+            // off the tick. It waits for a reading up to
+            // `ACKED_PEER_READ_GRACE`, then goes without one.
+            let peer = self.acked_peer_seen.lock().ok().and_then(|p| p.clone());
+            if !w.took_writes_here() && peer.is_none() {
+                self.acked_peer_wanted
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                let since = *self
+                    .unfrozen_peer_wait
+                    .get_or_insert_with(std::time::Instant::now);
+                if since.elapsed() < ACKED_PEER_READ_GRACE {
+                    waiting = true;
+                    continue;
+                }
             }
             let interval = unfrozen_window_interval(&w, clock);
             let what = unfrozen_window_what(&self.config.node.name, &self.config.node.peer, &w);
@@ -34378,7 +34726,7 @@ impl StateMachine {
                 no_sync_bits = ?w.no_sync_bits,
                 here = w.took_writes_here(),
                 "a copy may have taken writes while disconnected and unfrozen that the reconnect \
-                 did not resync (no handler run recorded it): the copies may differ (nothing is \
+                 did not resync (no handler run on this host recorded it): the copies may differ (nothing is \
                  changed automatically)"
             );
             let done = if w.took_writes_here() {
@@ -34411,6 +34759,7 @@ impl StateMachine {
                     &self.config.node.peer,
                     &w,
                     clock,
+                    peer.as_ref(),
                 );
                 let key = format!(
                     "unfrozen-{}",
@@ -34423,6 +34772,14 @@ impl StateMachine {
                 alerted.push('\n');
                 let _ = write_file_durably(&self.unfrozen_alerted_path, &alerted);
             }
+        }
+        if waiting {
+            // Look again in a few seconds, not in a minute.
+            self.unfrozen_check_at = std::time::Instant::now().checked_sub(Duration::from_secs(55));
+        } else {
+            self.unfrozen_peer_wait = None;
+            self.acked_peer_wanted
+                .store(false, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -55102,6 +55459,43 @@ poll_interval_ms = 10
             parse_acked_record("at=1\nguests=\n").guests,
             RecordGuests::Known(vec![])
         );
+        // A second list is refused: the watch and the tick may both try.
+        assert!(!append_to_record(path, 5, &record_guests_line(None)).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The off-tick watch lists the guests into a fresh record at once, once;
+    /// an old record is left to the tick (`guests=?`), a missing one is
+    /// never created.
+    #[test]
+    fn the_watch_lists_the_guests_of_a_fresh_record_once() {
+        let dir = crate::heal_state::test_tmp_dir().join(format!(
+            "twinstor-test-acked-watch-guests-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let rec = dir.join("acked-while-disconnected");
+        let path = rec.to_str().unwrap();
+        let _ = std::fs::remove_file(&rec);
+        let uuids = vec!["6b395da0-0000-0000-0000-000000000001".to_string()];
+        assert!(list_guests_into_record(path, &uuids, 1_000).is_err());
+        assert!(!rec.exists());
+        std::fs::write(&rec, acked_record_body(None, 1_000, "x", None)).unwrap();
+        assert!(list_guests_into_record(path, &uuids, 1_004).unwrap());
+        assert_eq!(
+            parse_acked_record(&std::fs::read_to_string(&rec).unwrap()).guests,
+            RecordGuests::Known(uuids.clone())
+        );
+        assert!(!list_guests_into_record(path, &[], 1_009).unwrap(), "once");
+        std::fs::write(&rec, acked_record_body(None, 1_000, "x", None)).unwrap();
+        assert!(
+            !list_guests_into_record(path, &uuids, 1_000 + ACKED_GUESTS_FRESH_SECS + 1).unwrap(),
+            "too old: the tick marks it unknown"
+        );
+        assert_eq!(
+            parse_acked_record(&std::fs::read_to_string(&rec).unwrap()).guests,
+            RecordGuests::NotWritten
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -55519,6 +55913,7 @@ poll_interval_ms = 10
 
     #[test]
     fn the_unfrozen_window_texts_name_the_time_the_copy_and_the_repair() {
+        use crate::peer_signal::PeerAcked;
         let w = crate::drbd::UnfrozenWindow {
             key:
                 "[  947.200201] drbd twinstor-data twinstor-2: conn( Connected -> NetworkFailure )"
@@ -55551,7 +55946,7 @@ poll_interval_ms = 10
             ..w.clone()
         };
         assert!(!peer.took_writes_here());
-        let text = unfrozen_window_alert_text("demo-1", "demo-2", &peer, None);
+        let text = unfrozen_window_alert_text("demo-1", "demo-2", &peer, None, None);
         assert!(text.contains("kernel time 947.200"), "{text}");
         assert!(text.contains("the one on demo-2"), "{text}");
         assert!(
@@ -55560,6 +55955,63 @@ poll_interval_ms = 10
         );
         assert!(text.contains("nothing was changed automatically"), "{text}");
         assert!(!text.contains("invalidate-remote"), "{text}");
+        // No reading of the peer's beacon: no claim about handler runs.
+        assert!(!text.contains("No TwinStor handler run"), "{text}");
+        // The rig's RACE8a shape: demo-2 sees its own drop to the reconnect
+        // (07:25:53 to 07:25:58 UTC), demo-1's handler recorded the window
+        // at 07:25:50 (acked_at=1798183550) and serves acked=1.
+        let boot2 = 1_798_183_553.0 - 947.200201;
+        let rec = |acked, at| crate::peer_signal::PeerRecord {
+            acked,
+            at,
+            why: Some("drbd_cleared_freeze".into()),
+            kept: None,
+            guests_on_sr: crate::peer_signal::PeerGuests::Count(2),
+        };
+        let theirs = rec(PeerAcked::Record, Some(1_798_183_550));
+        assert!(peer_recorded_window(&peer, Some(boot2), &theirs));
+        let t = unfrozen_window_alert_text("demo-1", "demo-2", &peer, Some(boot2), Some(&theirs));
+        assert!(t.contains("demo-2 recorded this disconnect itself"), "{t}");
+        assert!(
+            t.contains("its record from about 2026-12-25 07:25:50"),
+            "{t}"
+        );
+        assert!(t.contains("same event seen from demo-1"), "{t}");
+        assert!(!t.contains("No TwinStor handler run"), "{t}");
+        assert!(
+            t.contains("Run `twinstor verify-and-repair` on demo-2"),
+            "{t}"
+        );
+        // A record of another time: named, not taken for this one.
+        let other = rec(PeerAcked::Record, Some(1_798_183_550 - 3600));
+        assert!(!peer_recorded_window(&peer, Some(boot2), &other));
+        let t = unfrozen_window_alert_text("demo-1", "demo-2", &peer, Some(boot2), Some(&other));
+        assert!(
+            t.contains("demo-2 reports a record of its own from about"),
+            "{t}"
+        );
+        assert!(!t.contains("No TwinStor handler run"), "{t}");
+        // The peer says it holds none: the claim stands.
+        let none = rec(PeerAcked::NoRecord, None);
+        let t = unfrozen_window_alert_text("demo-1", "demo-2", &peer, Some(boot2), Some(&none));
+        assert!(
+            t.contains("No TwinStor handler run recorded that interval"),
+            "{t}"
+        );
+        // An older or silent peer: no claim either way.
+        for acked in [PeerAcked::Absent, PeerAcked::Unreachable] {
+            let t = unfrozen_window_alert_text(
+                "demo-1",
+                "demo-2",
+                &peer,
+                Some(boot2),
+                Some(&rec(acked, None)),
+            );
+            assert!(!t.contains("No TwinStor handler run"), "{t}");
+            assert!(!t.contains("recorded this disconnect"), "{t}");
+        }
+        // Without the boot clock the times cannot be compared.
+        assert!(!peer_recorded_window(&peer, None, &theirs));
         // A lift after a clear under a hold: this copy took them.
         let held = crate::drbd::UnfrozenWindow {
             stale_clear: false,
@@ -70599,5 +71051,82 @@ poll_interval_ms = 10
             "{:?}",
             t.actions
         );
+    }
+
+    /// The rig's RACE8a reads: a key missing for a moment while the peer
+    /// rewrites it never turns freeze mode off; a run of unreadable reads
+    /// is logged once and alerted on after ten minutes, once; a complete
+    /// reading ends the run.
+    #[test]
+    fn an_unreadable_freeze_advertisement_keeps_the_last_reading() {
+        use crate::xapi::PeerFreeze;
+        let t0 = std::time::Instant::now();
+        let min = |m: u64| t0 + Duration::from_secs(60 * m);
+        let mut u = PeerFreezeUnread::default();
+        assert_eq!(u.step(PeerFreeze::On, true, t0), UnreadStep::Nothing);
+        let gap = crate::xapi::fs_freeze_reading(
+            "twinstor-alive: 1798183910; twinstor-version: 0.7.8-rc.8",
+        );
+        assert!(matches!(gap, PeerFreeze::Unknown(_)));
+        assert!(matches!(u.step(gap, true, min(1)), UnreadStep::Started(_)));
+        assert_eq!(
+            u.step(gap, true, min(2)),
+            UnreadStep::Nothing,
+            "logged once"
+        );
+        assert_eq!(
+            u.step(PeerFreeze::On, true, min(3)),
+            UnreadStep::ReadAgain(120)
+        );
+        // XAPI silent for ten minutes and more: one alert.
+        let silent = PeerFreeze::Unknown("XAPI did not answer");
+        assert!(matches!(
+            u.step(silent, true, min(10)),
+            UnreadStep::Started(_)
+        ));
+        assert_eq!(u.step(silent, true, min(15)), UnreadStep::Nothing);
+        assert_eq!(
+            u.step(silent, true, min(20)),
+            UnreadStep::Alert("XAPI did not answer", 10)
+        );
+        u.alerted = true;
+        assert_eq!(u.step(silent, false, min(30)), UnreadStep::Nothing, "once");
+        assert_eq!(
+            u.step(PeerFreeze::Off, true, min(31)),
+            UnreadStep::ReadAgain(1260)
+        );
+        assert!(!u.alerted);
+        // A pair not healthy (a peer not set up yet, an episode) starts no
+        // run.
+        assert_eq!(u.step(silent, false, min(40)), UnreadStep::Nothing);
+        assert!(!u.counting());
+        let text = peer_freeze_unread_text(
+            "demo-1",
+            "demo-2",
+            "XAPI did not answer",
+            10,
+            "engaged on the pair",
+        );
+        assert!(text.contains("not been readable for 10 minutes"), "{text}");
+        assert!(
+            text.contains("stays as last read (engaged on the pair)"),
+            "{text}"
+        );
+        assert!(!text.contains('\u{2014}'), "{text}");
+    }
+
+    /// The minute stamp writes the version and freeze-mode keys only at
+    /// the daemon's first stamp, on a change of the freeze-mode wish, and
+    /// once an hour; every other minute only `twinstor-alive`.
+    #[test]
+    fn the_minute_stamp_rewrites_the_version_and_freeze_keys_only_when_due() {
+        let t0 = std::time::Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        assert!(identity_due(None, true, t0), "first stamp");
+        assert!(!identity_due(Some((true, t0)), true, at(60)));
+        assert!(!identity_due(Some((true, t0)), true, at(3599)));
+        assert!(identity_due(Some((true, t0)), true, at(3600)), "hourly");
+        assert!(identity_due(Some((true, t0)), false, at(60)), "opt-out");
+        assert!(identity_due(Some((false, t0)), true, at(60)), "opt-in");
     }
 }

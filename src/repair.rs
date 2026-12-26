@@ -57,6 +57,11 @@ pub struct Mode {
     pub keep_this_copy: bool,
     pub guests_checked: bool,
     pub yes: bool,
+    /// The verify rate cap in MiB/s (0: the configured rates).
+    pub rate_mib: u64,
+    /// Compare the whole device even when the record names the only
+    /// ranges left to compare.
+    pub full: bool,
 }
 
 /// The plan, or why the command refuses (what, next). Pure.
@@ -212,10 +217,15 @@ pub fn keep_guest_refusal(
         PeerGuests::Unreachable => Some(unreachable_peer(peer)),
         PeerGuests::Unknown => Some((
             format!(
-                "{peer} could not count its guests on the SR lately (its beacon serves \
-                 `guests_on_sr=?`): nothing was changed"
+                "{peer} has no current count of its guests on the SR (its beacon serves \
+                 `guests_on_sr=?`: its daemon has not counted them since it started, or its last \
+                 count failed): nothing was changed"
             ),
-            format!("check `twinstor status` on {peer} (its daemon must run), then run this again"),
+            format!(
+                "retry in a moment ({peer}'s daemon counts them every 5 s while it holds a \
+                 record); if it keeps refusing, check `twinstor status` on {peer} (its daemon \
+                 must run)"
+            ),
         )),
         PeerGuests::Count(n) if n > 0 => Some((
             format!(
@@ -443,6 +453,74 @@ pub fn read_verify_log(dmesg: &str, resource: &str, mark: &str) -> VerifyLog {
     v
 }
 
+/// A range of the device, in 512-byte sectors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Range {
+    pub start: u64,
+    pub size: u64,
+}
+
+impl Range {
+    /// `<start>+<size>` sectors, as the record keeps it.
+    pub fn token(&self) -> String {
+        format!("{}+{}", self.start, self.size)
+    }
+
+    pub fn parse(t: &str) -> Option<Self> {
+        let (a, b) = t.trim().split_once('+')?;
+        Some(Range {
+            start: a.parse().ok()?,
+            size: b.parse().ok().filter(|n| *n > 0)?,
+        })
+    }
+
+    /// In words: the sector range and its byte offset on the device.
+    pub fn words(&self) -> String {
+        format!(
+            "sectors {}-{} (bytes {} to {} of the device)",
+            self.start,
+            self.start + self.size - 1,
+            self.start * 512,
+            (self.start + self.size) * 512 - 1
+        )
+    }
+}
+
+/// The ranges this host's kernel log names as skipped by the verify after
+/// `mark` ("Skipped verify, too busy: start=S, size=N (sectors)", printed by
+/// DRBD for each run of consecutive skipped blocks): blocks a request of a
+/// guest overlapped while they were compared (an application request in
+/// flight in DRBD's interval tree on either host, drbd_sender.c
+/// `w_e_end_ov_reply`, drbd_receiver.c). Without the mark, nothing: ranges
+/// from an earlier verify must not be taken for this one's. Pure.
+pub fn read_skipped_ranges(dmesg: &str, resource: &str, mark: &str) -> Vec<Range> {
+    let volume = format!("drbd {resource}/");
+    if mark.is_empty() || !dmesg.contains(mark) {
+        return Vec::new();
+    }
+    let start = dmesg.rfind(mark).unwrap_or(0);
+    let mut out = Vec::new();
+    for line in dmesg[start..].lines() {
+        if !line.contains(&volume) {
+            continue;
+        }
+        let Some(rest) = line.split("Skipped verify, too busy: ").nth(1) else {
+            continue;
+        };
+        let field = |k: &str| {
+            rest.split(|c: char| c == ',' || c.is_whitespace())
+                .find_map(|w| w.strip_prefix(k))
+                .and_then(|v| v.parse::<u64>().ok())
+        };
+        if let (Some(start), Some(size)) = (field("start="), field("size="))
+            && size > 0
+        {
+            out.push(Range { start, size });
+        }
+    }
+    out
+}
+
 /// One drop or stop while the command waited, in words: the record stays.
 fn interrupted(what: &str) -> CliError {
     CliError::new(
@@ -472,19 +550,23 @@ async fn kernel_log() -> Option<String> {
     crate::cmd::cmd_output_for("dmesg", &[], 10).await.ok()
 }
 
-/// Wait while `busy` holds (polling every 2 s), printing progress when it
-/// moves; `Err` on a lost link or when nothing moved for `stall`.
+/// Wait while `busy` holds, polling every `poll`, printing progress at each
+/// whole percent when `report`; `Err` on a lost link or when nothing moved
+/// for `stall`.
 async fn wait_while(
     res: &str,
     what: &str,
     stall: Duration,
+    poll: Duration,
+    report: bool,
     busy: impl Fn(&Progress) -> bool,
 ) -> std::result::Result<Progress, CliError> {
     let mut last_done: Option<f64> = None;
+    let mut last_shown: Option<u64> = None;
     let mut moved_at = std::time::Instant::now();
     loop {
         let Some(p) = progress(res).await else {
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::time::sleep(poll).await;
             if moved_at.elapsed() >= stall {
                 return Err(interrupted(&format!(
                     "the DRBD status stayed unreadable during the {what}"
@@ -502,8 +584,12 @@ async fn wait_while(
             return Ok(p);
         }
         if p.done != last_done {
-            if let Some(d) = p.done {
-                println!("  {what}: {d:.2}% done");
+            if let Some(d) = p.done
+                && report
+                && last_shown != Some(d as u64)
+            {
+                println!("  {what}: {d:.0}% done");
+                last_shown = Some(d as u64);
             }
             last_done = p.done;
             moved_at = std::time::Instant::now();
@@ -518,7 +604,368 @@ async fn wait_while(
                  verify-and-repair` again once it has ended",
             ));
         }
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::sleep(poll).await;
+    }
+}
+
+/// The verify rate this command uses unless told otherwise, in MiB/s. A
+/// whole-device verify on the fate-shared test pool ran at about 150 MB/s,
+/// DRBD's controller left uncapped (c-max-rate 800M), and the guests' write
+/// latency went from a 6 ms median to 157 to 234 ms for all 23 minutes (they
+/// completed about 15 % of their usual writes): the verify reads the whole
+/// device on both hosts, and its read queue starves the guests' writes.
+/// DRBD's own yield to application I/O (c-min-rate, 62M there) did not hold
+/// it near that rate either; why is not proven (the yield engages only when
+/// the backing disk shows more than 64 sectors of other I/O since its last
+/// check, and starved guests may not). A fifth of that rate leaves most of
+/// the disks to the guests; its impact has not been measured yet.
+pub const DEFAULT_RATE_MIB: u64 = 30;
+
+/// Where the command keeps the rates it replaced for the run, so that a
+/// command killed before it restored them is undone: by the next run, or by
+/// the daemon (`restore_stale_rate_override`).
+pub(crate) fn rate_override_marker() -> String {
+    crate::heal_state::state_path("/run/twinstor/verify-rate-override")
+}
+
+/// The rates that bound an online verify on the peer device, in KiB/s,
+/// from `drbdsetup show --show-defaults <res>` (the connection's volume).
+/// They bound a verify as they bound a resync: `make_ov_request` takes its
+/// request count from the resync controller (`drbd_rs_number_requests`),
+/// which with `c-plan-ahead` > 0 caps each 100 ms turn at `c-max-rate` and
+/// with `c-plan-ahead` 0 uses `resync-rate`; and `c-min-rate` is the rate
+/// below which it no longer yields to application I/O
+/// (`drbd_rs_c_min_rate_throttle`) (drbd_sender.c, drbd_receiver.c, 9.2.16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifyRates {
+    pub c_max_k: u64,
+    pub resync_k: u64,
+    pub plan_ahead: u64,
+    /// `None` when the dump does not show it.
+    pub c_min_k: Option<u64>,
+}
+
+/// Parse the peer device's rates (see `VerifyRates`). Pure.
+pub fn parse_peer_device_rates(show: &str) -> Option<VerifyRates> {
+    let conn = show.find("connection {")?;
+    let tail = &show[conn..];
+    let word = |key: &str| -> Option<&str> {
+        let line = tail
+            .lines()
+            .map(str::trim)
+            .find(|l| l.split_whitespace().next() == Some(key))?;
+        Some(line.split_whitespace().nth(1)?.trim_end_matches(';'))
+    };
+    Some(VerifyRates {
+        c_max_k: word("c-max-rate").and_then(parse_kib)?,
+        resync_k: word("resync-rate").and_then(parse_kib)?,
+        plan_ahead: word("c-plan-ahead")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(20),
+        c_min_k: word("c-min-rate").and_then(parse_kib),
+    })
+}
+
+/// The rates in force on the peer device now, `None` when unreadable.
+async fn read_rates(res: &str) -> Option<VerifyRates> {
+    let show = crate::cmd::cmd_output_for("drbdsetup", &["show", "--show-defaults", res], 15)
+        .await
+        .ok()?;
+    parse_peer_device_rates(&show)
+}
+
+/// What bounds this run's verify, for the plan text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifySpeed {
+    /// This command's cap, in KiB/s.
+    Capped(u64),
+    /// The configured rates (`--rate 0`, or already at or below the cap).
+    Configured(VerifyRates),
+    /// The configured rates, unread.
+    Unknown,
+}
+
+/// The speed that applies to a run asking for `rate_mib` (0: the
+/// configured rates), as `cap_rate` decides it. Pure.
+pub fn verify_speed(rates: Option<VerifyRates>, rate_mib: u64) -> VerifySpeed {
+    let cap = rate_mib * 1024;
+    match rates {
+        Some(r) if rate_mib == 0 || (r.c_max_k != 0 && r.c_max_k <= cap && r.resync_k <= cap) => {
+            VerifySpeed::Configured(r)
+        }
+        _ if rate_mib > 0 => VerifySpeed::Capped(cap),
+        _ => VerifySpeed::Unknown,
+    }
+}
+
+/// A DRBD rate as `drbdsetup show` prints it (`819200k`, `800M`, a bare
+/// number in KiB), in KiB. Pure.
+fn parse_kib(v: &str) -> Option<u64> {
+    let (num, mult) = match v.chars().last()? {
+        'k' | 'K' => (&v[..v.len() - 1], 1),
+        'M' | 'm' => (&v[..v.len() - 1], 1024),
+        'G' | 'g' => (&v[..v.len() - 1], 1024 * 1024),
+        c if c.is_ascii_digit() => (v, 1),
+        _ => return None,
+    };
+    num.parse::<u64>().ok().map(|n| n * mult)
+}
+
+/// The rates a run replaced, and how to put them back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateOverride {
+    pub res: String,
+    pub node_id: String,
+    pub c_max_rate_k: u64,
+    pub resync_rate_k: u64,
+}
+
+impl RateOverride {
+    fn body(&self) -> String {
+        format!(
+            "pid={}\nres={}\nnode_id={}\nc_max_rate={}\nresync_rate={}\n",
+            std::process::id(),
+            self.res,
+            self.node_id,
+            self.c_max_rate_k,
+            self.resync_rate_k
+        )
+    }
+}
+
+/// Parse the marker: its owner's pid and the rates to restore. Pure.
+pub fn parse_rate_override(text: &str) -> Option<(u32, RateOverride)> {
+    let get = |k: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(k).and_then(|v| v.strip_prefix('=')))
+            .map(str::trim)
+    };
+    Some((
+        get("pid")?.parse().ok()?,
+        RateOverride {
+            res: get("res")?.to_string(),
+            node_id: get("node_id")?.to_string(),
+            c_max_rate_k: get("c_max_rate")?.parse().ok()?,
+            resync_rate_k: get("resync_rate")?.parse().ok()?,
+        },
+    ))
+}
+
+async fn set_rates(res: &str, node_id: &str, c_max_k: u64, resync_k: u64) -> bool {
+    crate::cmd::run_cmd_for(
+        "drbdsetup",
+        &[
+            "peer-device-options",
+            res,
+            node_id,
+            "0",
+            &format!("--c-max-rate={c_max_k}k"),
+            &format!("--resync-rate={resync_k}k"),
+        ],
+        15,
+    )
+    .await
+    .is_ok()
+}
+
+/// Cap the verify (and the resync that may follow) at `rate_mib` MiB/s on
+/// this peer device for the run, after recording what to restore. Only
+/// these two options change (`drbdsetup peer-device-options` without
+/// `--set-defaults` leaves the others as they are, drbd_nl.c
+/// `drbd_adm_peer_device_opts`); the verify's target side only answers this
+/// host's requests, so this host's cap bounds both. `Ok(None)`: no cap
+/// asked (`--rate 0`), or the configured ceiling is already lower.
+async fn cap_rate(
+    res: &str,
+    node_id: &str,
+    rate_mib: u64,
+    rates: Option<VerifyRates>,
+) -> std::result::Result<Option<RateOverride>, CliError> {
+    if rate_mib == 0 {
+        return Ok(None);
+    }
+    let Some(VerifyRates {
+        c_max_k: c_max,
+        resync_k: resync,
+        ..
+    }) = rates
+    else {
+        return Err(CliError::new(
+            "the current resync rates could not be read (drbdsetup show --show-defaults), so a \
+             cap could not be restored afterwards: nothing was changed",
+            "run this again; `--rate 0` runs the verify at the configured rates (see the \
+             impact in `twinstor verify-and-repair --help`)",
+        ));
+    };
+    let cap = rate_mib * 1024;
+    if c_max != 0 && c_max <= cap && resync <= cap {
+        return Ok(None);
+    }
+    let o = RateOverride {
+        res: res.to_string(),
+        node_id: node_id.to_string(),
+        c_max_rate_k: c_max,
+        resync_rate_k: resync,
+    };
+    crate::state_machine::write_file_durably(&rate_override_marker(), &o.body()).map_err(|e| {
+        CliError::new(
+            format!("could not record the rates to restore ({e}): nothing was changed"),
+            "check /run/twinstor, then run this again",
+        )
+    })?;
+    if !set_rates(res, node_id, cap, cap).await {
+        let _ = std::fs::remove_file(rate_override_marker());
+        return Err(CliError::new(
+            "DRBD refused the verify rate cap (drbdsetup peer-device-options): nothing was \
+             changed",
+            "run this again, or with `--rate 0` at the configured rates",
+        ));
+    }
+    Ok(Some(o))
+}
+
+/// Put back the rates a run replaced, and remove its marker.
+async fn restore_rates(o: &RateOverride) -> bool {
+    let ok = set_rates(&o.res, &o.node_id, o.c_max_rate_k, o.resync_rate_k).await;
+    if ok {
+        let _ = std::fs::remove_file(rate_override_marker());
+    }
+    ok
+}
+
+/// A marker left by a run that did not restore its rates (killed, or the
+/// host's command died): restore them once its process is gone. Called by
+/// the next run and by the daemon. A marker whose process still runs is
+/// that run's own. `Some(true)` when restored now.
+pub(crate) async fn restore_stale_rate_override() -> Option<bool> {
+    let text = std::fs::read_to_string(rate_override_marker()).ok()?;
+    let Some((pid, o)) = parse_rate_override(&text) else {
+        let _ = std::fs::remove_file(rate_override_marker());
+        return Some(false);
+    };
+    if std::path::Path::new(&format!("/proc/{pid}")).exists() {
+        return None;
+    }
+    // The verify it started may still run in the kernel: put the rates back
+    // only once it has ended, or it would go on uncapped.
+    if progress(&o.res)
+        .await
+        .is_none_or(|p| p.replication.starts_with("Verify"))
+    {
+        return None;
+    }
+    Some(restore_rates(&o).await)
+}
+
+/// The device size in bytes (`blockdev --getsize64`), for the duration.
+async fn device_bytes(dev: &std::path::Path) -> Option<u64> {
+    crate::cmd::cmd_output_for("blockdev", &["--getsize64", &dev.to_string_lossy()], 10)
+        .await
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// What the verify costs, said before it starts: its rate, its expected
+/// duration from the device size and the rate that will apply, and its
+/// expected impact on the guests, measured where it was. Uncapped, the real
+/// speed depends on the disks (a verify reads both copies; it sends digests,
+/// not data, so the link matters less): a range from the configured
+/// ceiling to the floor DRBD keeps while yielding to the guests. Pure.
+pub fn verify_cost_text(bytes: Option<u64>, speed: VerifySpeed, ranges: Option<usize>) -> String {
+    if let Some(n) = ranges {
+        return format!(
+            "comparing only the {n} block range{} the last run could not compare (read-only, \
+             seconds)...",
+            if n == 1 { "" } else { "s" }
+        );
+    }
+    let size = bytes.map_or("the whole device".to_string(), |b| {
+        format!(
+            "the whole device ({:.0} GiB)",
+            b as f64 / (1u64 << 30) as f64
+        )
+    });
+    let at = |k: u64| bytes.map(|b| duration_text(b / (k * 1024)));
+    let mib = |k: u64| k / 1024;
+    let impact_uncapped = "Expect the guests to slow down sharply meanwhile: on the \
+                           fate-shared test pool an uncapped verify ran at about 150 MB/s and \
+                           raised the guests' write latency from a 6 ms median to 157 to 234 ms \
+                           for its whole 23 minutes, with stalls up to 9.6 s in its first \
+                           minute...";
+    match speed {
+        VerifySpeed::Capped(cap) => {
+            let dur = at(cap).map_or(String::new(), |d| {
+                format!(", about {d} (longer if the disks cannot keep up)")
+            });
+            format!(
+                "comparing {size} with DRBD's online verify (read-only) at most {} MiB/s{dur} \
+                 (`--rate <MiB/s>` goes faster; the previous rates are put back afterwards). The \
+                 verify reads the whole device on both hosts while the guests run: expect them to \
+                 be slower meanwhile. At this rate the impact has not been measured yet; \
+                 uncapped (about 150 MB/s on the fate-shared test pool) it raised the guests' \
+                 write latency from a 6 ms median to 157 to 234 ms for the whole verify...",
+                mib(cap)
+            )
+        }
+        VerifySpeed::Configured(r) if r.plan_ahead == 0 && r.resync_k > 0 => {
+            let dur = at(r.resync_k).map_or(String::new(), |d| {
+                format!(", about {d} (longer if the disks cannot keep up)")
+            });
+            format!(
+                "comparing {size} with DRBD's online verify (read-only) at the configured fixed \
+                 rate (resync-rate {} MiB/s, c-plan-ahead 0){dur}. {impact_uncapped}",
+                mib(r.resync_k)
+            )
+        }
+        VerifySpeed::Configured(r) => {
+            let fast = (r.c_max_k > 0).then(|| at(r.c_max_k)).flatten().map(|d| {
+                format!(
+                    "about {d} at the configured ceiling (c-max-rate {} MiB/s)",
+                    mib(r.c_max_k)
+                )
+            });
+            let slow = r
+                .c_min_k
+                .filter(|k| *k > 0 && (r.c_max_k == 0 || *k < r.c_max_k))
+                .and_then(|k| {
+                    at(k).map(|d| {
+                        format!(
+                            "about {d} if the guests keep the disks busy and DRBD slows it down to \
+                             c-min-rate {} MiB/s",
+                            mib(k)
+                        )
+                    })
+                });
+            let dur = match (fast, slow) {
+                (Some(f), Some(s)) => format!(": between {f} and {s}"),
+                (Some(f), None) => format!(": at least {f}"),
+                (None, Some(s)) => format!(": at most {s}"),
+                (None, None) => String::new(),
+            };
+            format!(
+                "comparing {size} with DRBD's online verify (read-only) at the configured resync \
+                 rates (--rate 0){dur}; the real speed depends on the disks and the link (on the \
+                 test pools, with c-max-rate 800 MiB/s, it ran at about 150 MB/s on one and 525 \
+                 MB/s on the other). {impact_uncapped}"
+            )
+        }
+        VerifySpeed::Unknown => format!(
+            "comparing {size} with DRBD's online verify (read-only) at the configured resync \
+             rates (--rate 0; they could not be read, so no duration is given). \
+             {impact_uncapped}"
+        ),
+    }
+}
+
+/// Seconds in words (minutes, or hours and minutes). Pure.
+pub fn duration_text(secs: u64) -> String {
+    let mins = secs.div_ceil(60).max(1);
+    if mins < 60 {
+        format!("{mins} min")
+    } else {
+        format!("{} h {:02} min", mins / 60, mins % 60)
     }
 }
 
@@ -649,7 +1096,298 @@ fn confirm_keep() -> std::result::Result<(), CliError> {
     Ok(())
 }
 
+/// How many more times, within one run, the blocks the verify skipped are
+/// compared again, and the pause before each pass: a guest rewriting a
+/// block now and then lets a later pass through; one rewriting it all the
+/// time does not, and the run ends rather than loop.
+pub const SKIP_PASSES: u32 = 3;
+const SKIP_PASS_PAUSE: Duration = Duration::from_secs(5);
+
+/// Write a kernel mark that bounds the next reads of the log to what
+/// follows it (empty when the log cannot be written to).
+fn kernel_mark(res: &str, what: &str) -> String {
+    let mark = format!(
+        "twinstor verify-and-repair {res} {} {what}",
+        std::process::id()
+    );
+    if std::fs::write("/dev/kmsg", format!("{mark}\n")).is_ok() {
+        mark
+    } else {
+        String::new()
+    }
+}
+
+/// One verify, of the whole device (`range` None: from sector 0, or the one
+/// already running) or of one range, waited for: its outcome from the
+/// kernel log and the ranges it skipped.
+async fn verify_once(
+    res: &str,
+    node_id: &str,
+    range: Option<Range>,
+    stall: Duration,
+) -> std::result::Result<(VerifyLog, Vec<Range>), CliError> {
+    let mark = kernel_mark(
+        res,
+        &range.map_or("start".to_string(), |r| format!("range {}", r.token())),
+    );
+    let running = range.is_none()
+        && progress(res)
+            .await
+            .is_some_and(|p| p.replication.starts_with("Verify"));
+    if running {
+        say("an online verify is already running on this pair: following it.");
+    } else {
+        let (start, stop) = match range {
+            Some(r) => (r.start.to_string(), Some((r.start + r.size).to_string())),
+            None => ("0".to_string(), None),
+        };
+        let mut args = vec!["verify", res, node_id, "0", "--start", &start];
+        if let Some(stop) = &stop {
+            args.extend(["--stop", stop.as_str()]);
+        }
+        crate::cmd::run_cmd_for("drbdsetup", &args, 30)
+            .await
+            .map_err(|e| {
+                CliError::new(
+                    format!("DRBD refused to start the online verify ({e})"),
+                    "check `drbdadm status` (a resync or verify in progress, a verify-alg \
+                     missing) and run this again",
+                )
+            })?;
+    }
+    // A verify that starts goes through VerifyS; wait for it to end. A range
+    // of a few blocks ends within moments.
+    let (pause, poll) = if range.is_some() {
+        (Duration::from_millis(300), Duration::from_millis(300))
+    } else {
+        (Duration::from_secs(2), Duration::from_secs(2))
+    };
+    tokio::time::sleep(pause).await;
+    wait_while(res, "verify", stall, poll, range.is_none(), |p| {
+        p.replication.starts_with("Verify")
+    })
+    .await?;
+    let klog = kernel_log().await.unwrap_or_default();
+    let v = read_verify_log(&klog, res, &mark);
+    if v.dropped {
+        return Err(interrupted("the link dropped during the verify"));
+    }
+    Ok((v.clone(), read_skipped_ranges(&klog, res, &mark)))
+}
+
+/// What a comparison concluded: blocks found differing (and marked by DRBD
+/// on both hosts), the ranges still skipped after the passes, blocks
+/// skipped that the kernel log did not locate, the attempts made, and the
+/// blocks the whole-device pass skipped that later passes compared again.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Compared {
+    pub found: u64,
+    pub unverified: Vec<Range>,
+    pub unlocated: u64,
+    pub attempts: u32,
+    pub rechecked: u64,
+}
+
+impl Compared {
+    /// Take one verify's "found" count. DRBD 9.2.16 prints, at the end of
+    /// every verify, whole-device or ranged, the weight of the peer's whole
+    /// out-of-sync bitmap (`drbd_resync_finished`, drbd_sender.c:
+    /// `n_oos = drbd_bm_total_weight(peer_device)`), not what that verify
+    /// marked: a ranged pass after a whole-device pass that marked 68 blocks
+    /// prints 68 again. Nothing clears a bit between the passes (no resync
+    /// runs meanwhile), so the distinct count is the largest weight seen:
+    /// the whole-device count plus what the ranged passes newly marked.
+    /// Summing counted the same blocks once per pass.
+    pub fn took(&mut self, v: &VerifyLog) {
+        self.found = self.found.max(v.found);
+    }
+}
+
+/// The clause naming the blocks the whole-device pass skipped and the later
+/// passes compared again (empty when none), so the outcome line does not
+/// read as if every block had been compared at the first go. Pure.
+pub fn recheck_clause(rechecked: u64, matched: bool) -> String {
+    if rechecked == 0 {
+        return String::new();
+    }
+    let one = rechecked == 1;
+    format!(
+        "; the {rechecked} block{} the first pass skipped (a guest was writing {}) {} compared \
+         again{}",
+        if one { "" } else { "s" },
+        if one { "it" } else { "them" },
+        if one { "was" } else { "were" },
+        match (matched, one) {
+            (false, _) => "",
+            (true, true) => " and matches",
+            (true, false) => " and match",
+        }
+    )
+}
+
+/// Compare the copies: the whole device, then the skipped ranges again up
+/// to `SKIP_PASSES` times; or (`ranges`) only those ranges, the same way.
+async fn compare(
+    res: &str,
+    node_id: &str,
+    ranges: Option<Vec<Range>>,
+    stall: Duration,
+) -> std::result::Result<Compared, CliError> {
+    let mut c = Compared::default();
+    let mut remaining = match ranges {
+        Some(r) => r,
+        None => {
+            let (v, skipped) = verify_once(res, node_id, None, stall).await?;
+            c.took(&v);
+            c.attempts = 1;
+            let located: u64 = skipped.iter().map(|r| r.size.div_ceil(8)).sum();
+            c.unlocated = v.skipped.saturating_sub(located);
+            c.rechecked = located;
+            skipped
+        }
+    };
+    for pass in 1..=SKIP_PASSES {
+        if remaining.is_empty() {
+            break;
+        }
+        let blocks: u64 = remaining.iter().map(|r| r.size.div_ceil(8)).sum();
+        say(&format!(
+            "comparing again the {blocks} block{} a guest was writing while they were compared \
+             (pass {pass} of at most {SKIP_PASSES})...",
+            if blocks == 1 { "" } else { "s" }
+        ));
+        tokio::time::sleep(SKIP_PASS_PAUSE).await;
+        let mut next = Vec::new();
+        for r in &remaining {
+            let (v, skipped) = verify_once(res, node_id, Some(*r), stall).await?;
+            c.took(&v);
+            next.extend(skipped);
+        }
+        c.attempts += 1;
+        remaining = next;
+    }
+    c.unverified = remaining;
+    Ok(c)
+}
+
+/// The blocks a run could not compare, in words: what is known and what is
+/// not, and what to do (what, next). Pure.
+pub fn unverified_text(c: &Compared, resynced: u64) -> (String, String) {
+    let blocks: u64 = c.unverified.iter().map(|r| r.size.div_ceil(8)).sum();
+    let rest = if resynced > 0 {
+        format!(
+            "Every other block was compared: {resynced} differed and were resynced, the rest \
+             match."
+        )
+    } else {
+        "Every other block was compared and matches.".to_string()
+    };
+    if c.unverified.is_empty() {
+        return (
+            format!(
+                "{} blocks were skipped by the verify (a guest was writing them), and the kernel \
+                 log does not say which. {rest} The record was not cleared",
+                c.unlocated
+            ),
+            "run `twinstor verify-and-repair` again (it compares the whole device again)".into(),
+        );
+    }
+    let list: Vec<String> = c.unverified.iter().map(Range::words).collect();
+    (
+        format!(
+            "{blocks} block{} of 4 KiB could not be compared: a guest's request to each was in \
+             flight at every one of {} attempts in this run ({}). {rest} For those blocks, what \
+             the writes in flight covered is the same on both copies once they complete; the \
+             rest of each 4 KiB block was not compared and may still lack a write of the \
+             interval. The record was not cleared",
+            if blocks == 1 { "" } else { "s" },
+            c.attempts,
+            list.join("; ")
+        ),
+        "run `twinstor verify-and-repair` again later, when those guests write less: it compares \
+         only these blocks (seconds), and clears the record once they match or have been \
+         resynced (`--full` compares the whole device again)"
+            .into(),
+    )
+}
+
+/// The record line naming the ranges a run could not compare, with when:
+/// a later run compares only those (the rest was compared after the
+/// record's interval, and every write since was mirrored).
+pub fn unverified_line(at: u64, ranges: &[Range]) -> String {
+    let toks: Vec<String> = ranges.iter().map(Range::token).collect();
+    format!("unverified={at}:{}\n", toks.join(","))
+}
+
+/// The ranges of a record's `unverified=` value (`None`: none, or not
+/// readable). Pure.
+pub fn parse_unverified(v: &str) -> Option<(u64, Vec<Range>)> {
+    let (at, list) = v.split_once(':')?;
+    let ranges: Option<Vec<Range>> = list.split(',').map(Range::parse).collect();
+    let ranges = ranges?;
+    (!ranges.is_empty()).then_some((at.parse().ok()?, ranges))
+}
+
 pub async fn run(config: &Config, mode: Mode, stall_minutes: u64) -> Result<()> {
+    // A cap left by a run that did not put the rates back: undone first.
+    if restore_stale_rate_override().await == Some(true) {
+        say("the resync rates an earlier run of this command capped were put back.");
+    }
+    let slot: std::sync::Arc<std::sync::Mutex<Option<RateOverride>>> = Default::default();
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    let stopped = |how: &str| -> anyhow::Error {
+        CliError::new(
+            format!("{how}: the record was not cleared"),
+            "a verify DRBD started keeps running in the kernel (read-only; 9.2.16 has no \
+             operation to stop it); a run after it ends starts over",
+        )
+        .into()
+    };
+    let r = tokio::select! {
+        r = run_inner(config, mode, stall_minutes, slot.clone()) => r,
+        _ = tokio::signal::ctrl_c() => Err(stopped("interrupted")),
+        _ = term.recv() => Err(stopped("terminated")),
+        _ = hup.recv() => Err(stopped("hung up")),
+    };
+    let taken = slot.lock().ok().and_then(|mut s| s.take());
+    if let Some(o) = taken {
+        finish_rates(&o, &format!("twinstor-{}", config.storage.drbd_resource)).await;
+    }
+    r
+}
+
+/// Put the rates back at the end of a run, unless a verify still runs in
+/// the kernel (the run was interrupted, or stopped waiting): putting them
+/// back then would let it run uncapped. Its marker stays, and the daemon
+/// (or the next run) puts them back once it has ended.
+async fn finish_rates(o: &RateOverride, res: &str) {
+    let verifying = progress(res)
+        .await
+        .is_some_and(|p| p.replication.starts_with("Verify"));
+    if verifying {
+        eprintln!(
+            "the verify still runs in the kernel at the capped rate; the twinstor daemon puts the \
+             previous resync rates back once it has ended"
+        );
+    } else if restore_rates(o).await {
+        say("the previous resync rates were put back.");
+    } else {
+        eprintln!(
+            "warning: the previous resync rates could not be put back; the twinstor daemon \
+             retries, or run `drbdsetup peer-device-options {} {} 0 --c-max-rate={}k \
+             --resync-rate={}k`",
+            o.res, o.node_id, o.c_max_rate_k, o.resync_rate_k
+        );
+    }
+}
+
+async fn run_inner(
+    config: &Config,
+    mode: Mode,
+    stall_minutes: u64,
+    slot: std::sync::Arc<std::sync::Mutex<Option<RateOverride>>>,
+) -> Result<()> {
     use crate::drbd::DrbdControl;
     let node = config.node.name.as_str();
     let peer = config.node.peer.as_str();
@@ -675,6 +1413,16 @@ pub async fn run(config: &Config, mode: Mode, stall_minutes: u64) -> Result<()> 
     // The peer record this run keeps over, bound by its time: a newer record
     // there since is another interval, which this run did not state.
     let peer_at = peer_rec.at;
+    // Only the ranges an earlier run of this plan could not compare, unless
+    // --full: the rest was compared after the record's interval.
+    let ranges_only = match (&plan, &record) {
+        (Plan::Repair | Plan::KeepThisCopy, Some(r)) if !mode.full => r
+            .unverified
+            .as_deref()
+            .and_then(parse_unverified)
+            .map(|(_, ranges)| ranges),
+        _ => None,
+    };
     match (&plan, &record) {
         (Plan::Repair, Some(r)) => {
             check_moved_guests(node, peer, r, mode.guests_checked).await?;
@@ -702,60 +1450,41 @@ pub async fn run(config: &Config, mode: Mode, stall_minutes: u64) -> Result<()> 
     let node_id = node_id.to_string();
 
     // The kernel mark bounds every later read of the log to this run.
-    let mark = format!(
-        "twinstor verify-and-repair {res} {} start",
-        std::process::id()
-    );
-    let mark = if std::fs::write("/dev/kmsg", format!("{mark}\n")).is_ok() {
-        mark
-    } else {
-        String::new()
-    };
-    let running = progress(&res)
-        .await
-        .is_some_and(|p| p.replication.starts_with("Verify"));
-    if running {
-        say("an online verify is already running on this pair: following it.");
-    } else {
-        say(
-            "comparing the two copies (DRBD online verify, read-only, from sector 0; on the test \
-             pools a full verify ran at about 160 MB/s while the guests kept running)...",
-        );
-        crate::cmd::run_cmd_for(
-            "drbdsetup",
-            &["verify", &res, &node_id, "0", "--start", "0"],
-            30,
-        )
-        .await
-        .map_err(|e| {
-            CliError::new(
-                format!("DRBD refused to start the online verify ({e})"),
-                "check `drbdadm status` (a resync or verify in progress, a verify-alg missing) \
-                 and run this again",
-            )
-        })?;
+    let mark = kernel_mark(&res, "start");
+    let rates = read_rates(&res).await;
+    say(&verify_cost_text(
+        device_bytes(&config.storage.drbd_device).await,
+        verify_speed(rates, mode.rate_mib),
+        ranges_only.as_ref().map(Vec::len),
+    ));
+    if ranges_only.is_none()
+        && let Some(o) = cap_rate(&res, &node_id, mode.rate_mib, rates).await?
+        && let Ok(mut s) = slot.lock()
+    {
+        *s = Some(o);
     }
-    // A verify that starts goes through VerifyS; wait for it to appear, then
-    // to end.
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let after = wait_while(&res, "verify", stall, |p| {
-        p.replication.starts_with("Verify")
-    })
-    .await?;
-    let klog = kernel_log().await.unwrap_or_default();
-    let v = read_verify_log(&klog, &res, &mark);
-    if v.dropped {
-        return Err(interrupted("the link dropped during the verify").into());
-    }
+    let c = compare(&res, &node_id, ranges_only.clone(), stall).await?;
+    let after = progress(&res).await.unwrap_or_default();
     let oos_kib = after.out_of_sync_kib.unwrap_or(0);
-    let blocks = v.found.max(oos_kib / 4);
-    if blocks == 0 && v.skipped == 0 {
+    let blocks = c.found.max(oos_kib / 4);
+    let doubt = !c.unverified.is_empty() || c.unlocated > 0;
+    let previous = ranges_only.as_ref().map_or(String::new(), |r| {
+        format!(
+            " (this run compared only the {} range{} the last run could not; it had compared \
+             the rest)",
+            r.len(),
+            if r.len() == 1 { "" } else { "s" }
+        )
+    });
+    let rechecked = recheck_clause(c.rechecked, blocks == 0);
+    if blocks == 0 && !doubt {
         match (&plan, &record) {
             (Plan::Repair, Some(r)) => {
                 let outcome = format!(
                     "twinstor verify-and-repair on {node}: the copies on {node} and {peer} match \
-                     (online verify, 0 blocks differ), so {peer} holds the writes of the interval \
-                     at {} too; the record is cleared, nothing was resynced",
+                     (online verify, 0 blocks differ{previous}{rechecked}), so {peer} holds the \
+                     writes of the interval at {} too; the record is cleared, nothing was \
+                     resynced",
                     crate::state_machine::acked_record_when(r)
                 );
                 clear_record(&outcome);
@@ -764,9 +1493,10 @@ pub async fn run(config: &Config, mode: Mode, stall_minutes: u64) -> Result<()> 
             (Plan::KeepThisCopy, Some(r)) => {
                 let outcome = format!(
                     "twinstor verify-and-repair --keep-this-copy on {node}: the copies on {node} \
-                     and {peer} match (online verify, 0 blocks differ), so the writes of both \
-                     intervals (this host's at {}) are on both copies; nothing was resynced, and \
-                     this record is cleared ({peer}'s daemon clears its own on this host's note)",
+                     and {peer} match (online verify, 0 blocks differ{previous}{rechecked}), so \
+                     the writes of both intervals (this host's at {}) are on both copies; \
+                     nothing was resynced, and this record is cleared ({peer}'s daemon clears its \
+                     own on this host's note)",
                     crate::state_machine::acked_record_when(r)
                 );
                 write_kept_note(peer_at, KeptOutcome::Match);
@@ -775,39 +1505,47 @@ pub async fn run(config: &Config, mode: Mode, stall_minutes: u64) -> Result<()> 
                 wait_for_peer_clear(config, peer, peer_at).await;
             }
             _ => say(&format!(
-                "the copies on {node} and {peer} match (online verify, 0 blocks differ)."
+                "the copies on {node} and {peer} match (online verify, 0 blocks \
+                 differ{rechecked})."
             )),
         }
         return Ok(());
     }
-    if blocks == 0 {
-        return Err(CliError::new(
-            format!(
-                "the verify found no differing block, but skipped {} blocks that were being \
-                 written meanwhile: the record was not cleared",
-                v.skipped
-            ),
-            "run `twinstor verify-and-repair` again (at a quieter time if the skipped count \
-             stays above 0)",
-        )
-        .into());
-    }
     if let Plan::VerifyOnly(_) = plan {
-        say(&format!(
-            "{blocks} blocks of 4 KiB differ between the copies on {node} and {peer}{}. DRBD \
-             marked them on both hosts; nothing was resynced, and the marks go at the next \
-             reconnect. Which copy holds the writes to keep is not known from here: see \
-             `twinstor status` on both hosts. With a record on one host, `twinstor \
-             verify-and-repair` there resyncs from it; with a record on both, `twinstor \
-             verify-and-repair --keep-this-copy` on the host whose copy is kept, once the \
-             other host runs no guest with a disk on the TwinStor SR.",
-            if v.skipped > 0 {
-                format!(" (and {} were skipped, being written meanwhile)", v.skipped)
-            } else {
-                String::new()
-            }
-        ));
+        if blocks > 0 {
+            say(&format!(
+                "{blocks} blocks of 4 KiB differ between the copies on {node} and {peer}. DRBD \
+                 marked them on both hosts; nothing was resynced, and the marks go at the next \
+                 reconnect. Which copy holds the writes to keep is not known from here: see \
+                 `twinstor status` on both hosts. With a record on one host, `twinstor \
+                 verify-and-repair` there resyncs from it; with a record on both, `twinstor \
+                 verify-and-repair --keep-this-copy` on the host whose copy is kept, once the \
+                 other host runs no guest with a disk on the TwinStor SR."
+            ));
+        }
+        if doubt {
+            say(&unverified_text(&c, 0)
+                .0
+                .replace(" The record was not cleared", ""));
+        }
         return Ok(());
+    }
+    // Remember what could not be compared: the next run compares only that.
+    let note_unverified = |r: &crate::state_machine::AckedRecord| {
+        if !c.unverified.is_empty() {
+            let _ = crate::state_machine::append_to_record(
+                &crate::state_machine::acked_record_marker(),
+                r.at,
+                &unverified_line(crate::heal_state::unix_now(), &c.unverified),
+            );
+        }
+    };
+    if blocks == 0 {
+        if let Some(r) = &record {
+            note_unverified(r);
+        }
+        let (what, next) = unverified_text(&c, 0);
+        return Err(CliError::new(what, next).into());
     }
     // Repair: check again what the decision rests on, right before it.
     let st = drbd.status().await.ok();
@@ -878,7 +1616,7 @@ pub async fn run(config: &Config, mode: Mode, stall_minutes: u64) -> Result<()> 
         ))
     })?;
     tokio::time::sleep(Duration::from_secs(2)).await;
-    let done = wait_while(&res, "resync", stall, |p| {
+    let done = wait_while(&res, "resync", stall, Duration::from_secs(2), true, |p| {
         p.replication != "Established" || p.peer_disk != "UpToDate"
     })
     .await?;
@@ -892,27 +1630,28 @@ pub async fn run(config: &Config, mode: Mode, stall_minutes: u64) -> Result<()> 
         ))
         .into());
     }
+    if doubt {
+        // What differed is resynced; what could not be compared keeps the
+        // record, and the next run compares only that.
+        if let Some(r) = &record {
+            note_unverified(r);
+        }
+        let (what, next) = unverified_text(&c, blocks);
+        return Err(CliError::new(what, next).into());
+    }
     let when = record
         .as_ref()
         .map(crate::state_machine::acked_record_when)
         .unwrap_or_default();
-    let skipped = if v.skipped > 0 {
-        format!(
-            "; {} blocks were being written during the verify and were skipped: a second run \
-             confirms them",
-            v.skipped
-        )
-    } else {
-        String::new()
-    };
     if plan == Plan::KeepThisCopy {
         let peer_when = crate::state_machine::peer_record_when(&peer_rec)
             .unwrap_or_else(|| "a time it did not report".to_string());
         let outcome = format!(
             "twinstor verify-and-repair --keep-this-copy on {node}: {blocks} blocks differed and \
-             were resynced from {node} to {peer}, keeping this copy (the writes of this host's \
-             interval at {when} are on both copies now; {peer}'s writes of its interval at \
-             {peer_when} were replaced where the copies differed); the record is cleared{skipped}"
+             were resynced from {node} to {peer}{previous}{rechecked}, keeping this copy (the \
+             writes of this host's interval at {when} are on both copies now; {peer}'s writes of \
+             its interval at {peer_when} were replaced where the copies differed); the record is \
+             cleared"
         );
         // The note first: a beacon read that sees this record gone also
         // sees why.
@@ -924,7 +1663,8 @@ pub async fn run(config: &Config, mode: Mode, stall_minutes: u64) -> Result<()> 
     }
     let outcome = format!(
         "twinstor verify-and-repair on {node}: {blocks} blocks differed and were resynced from \
-         {node} to {peer} (the writes of the interval at {when}); the record is cleared{skipped}"
+         {node} to {peer}{previous}{rechecked} (the writes of the interval at {when}); the \
+         record is cleared"
     );
     clear_record(&outcome);
     say(&format!(
@@ -966,6 +1706,8 @@ mod tests {
         keep_this_copy: false,
         guests_checked: false,
         yes: false,
+        rate_mib: DEFAULT_RATE_MIB,
+        full: false,
     };
 
     #[test]
@@ -1109,8 +1851,9 @@ mod tests {
         assert!(what.contains("XAPI places guests"), "{what}");
         let (_, next) = keep_guest_refusal("demo-2", PeerGuests::Absent, None).unwrap();
         assert!(next.contains("upgrade demo-2"), "{next}");
-        let (what, _) = keep_guest_refusal("demo-2", PeerGuests::Unknown, None).unwrap();
+        let (what, next) = keep_guest_refusal("demo-2", PeerGuests::Unknown, None).unwrap();
         assert!(what.contains("guests_on_sr=?"), "{what}");
+        assert!(next.starts_with("retry in a moment"), "{next}");
         assert!(keep_guest_refusal("demo-2", PeerGuests::Unreachable, None).is_some());
     }
 
@@ -1223,6 +1966,206 @@ mod tests {
         assert!(t.contains("a time demo-2 does not report"), "{t}");
     }
 
+    /// The rates read back from `drbdsetup show --show-defaults` (the
+    /// connection's volume, as DRBD prints it), in KiB/s; the marker that
+    /// restores them reads back.
+    #[test]
+    fn the_verify_rate_cap_reads_and_records_the_rates_it_replaces() {
+        let show = "resource \"twinstor-data\" {
+    options {
+    }
+    _this_host {
+        node-id\t\t\t0;
+        volume 0 {
+            disk {
+                resync-rate     \t250k; # bytes/second
+            }
+        }
+    }
+    connection {
+        _peer_node_id 1;
+        volume 0 {
+            disk {
+                resync-rate     \t250k; # bytes/second
+                c-plan-ahead    \t20; # 1/10 seconds
+                c-fill-target   \t20480s; # bytes
+                c-max-rate      \t819200k; # bytes/second
+                c-min-rate      \t63488k; # bytes/second
+            }
+        }
+    }
+}";
+        assert_eq!(
+            parse_peer_device_rates(show),
+            Some(VerifyRates {
+                c_max_k: 819_200,
+                resync_k: 250,
+                plan_ahead: 20,
+                c_min_k: Some(63_488),
+            })
+        );
+        assert_eq!(
+            parse_peer_device_rates("connection {\n c-max-rate 800M;\n}"),
+            None
+        );
+        assert_eq!(parse_kib("800M"), Some(819_200));
+        assert_eq!(parse_kib("102400"), Some(102_400));
+        assert_eq!(parse_kib("1G"), Some(1_048_576));
+        assert_eq!(parse_kib("20480s"), None);
+        let o = RateOverride {
+            res: "twinstor-data".into(),
+            node_id: "1".into(),
+            c_max_rate_k: 819_200,
+            resync_rate_k: 250,
+        };
+        let (pid, back) = parse_rate_override(&o.body()).unwrap();
+        assert_eq!(pid, std::process::id());
+        assert_eq!(back, o);
+        assert_eq!(parse_rate_override("pid=1\nres=x\n"), None);
+    }
+
+    /// The plan text states the rate, the duration and the measured impact.
+    #[test]
+    fn the_verify_states_its_rate_duration_and_impact() {
+        let gib197 = 211_492_667_392;
+        let rig = VerifyRates {
+            c_max_k: 819_200,
+            resync_k: 250,
+            plan_ahead: 20,
+            c_min_k: Some(63_488),
+        };
+        let capped = verify_speed(Some(rig), DEFAULT_RATE_MIB);
+        assert_eq!(capped, VerifySpeed::Capped(30_720));
+        let t = verify_cost_text(Some(gib197), capped, None);
+        assert!(t.contains("at most 30 MiB/s, about 1 h 53 min"), "{t}");
+        assert!(t.contains("197 GiB"), "{t}");
+        assert!(t.contains("has not been measured yet"), "{t}");
+        assert!(t.contains("157 to 234 ms"), "{t}");
+        assert!(t.contains("--rate"), "{t}");
+        // Uncapped: a range from the device size and the configured rates,
+        // not the fate-shared pool's speed (the arbitrated pool's 466 GiB
+        // took 15.6 min, not the 56 the old text announced).
+        let fast = verify_cost_text(Some(gib197), verify_speed(Some(rig), 0), None);
+        assert!(
+            fast.contains(
+                "between about 5 min at the configured ceiling (c-max-rate 800 MiB/s) and about \
+                 55 min if the guests keep the disks busy and DRBD slows it down to c-min-rate 62 \
+                 MiB/s"
+            ),
+            "{fast}"
+        );
+        assert!(fast.contains("depends on the disks and the link"), "{fast}");
+        assert!(!fast.contains("about 24 min at 150 MB/s"), "{fast}");
+        assert!(fast.contains("9.6 s"), "{fast}");
+        // A fixed rate, a ceiling already below the cap, unread rates.
+        let fixed = VerifyRates {
+            plan_ahead: 0,
+            resync_k: 102_400,
+            ..rig
+        };
+        let f = verify_cost_text(Some(gib197), verify_speed(Some(fixed), 0), None);
+        assert!(
+            f.contains("resync-rate 100 MiB/s, c-plan-ahead 0), about 34 min"),
+            "{f}"
+        );
+        let low = VerifyRates {
+            c_max_k: 20_480,
+            resync_k: 250,
+            plan_ahead: 20,
+            c_min_k: Some(10_240),
+        };
+        assert_eq!(
+            verify_speed(Some(low), DEFAULT_RATE_MIB),
+            VerifySpeed::Configured(low)
+        );
+        assert_eq!(
+            verify_speed(None, DEFAULT_RATE_MIB),
+            VerifySpeed::Capped(30_720)
+        );
+        assert_eq!(verify_speed(None, 0), VerifySpeed::Unknown);
+        let u = verify_cost_text(Some(gib197), VerifySpeed::Unknown, None);
+        assert!(u.contains("no duration is given"), "{u}");
+        let some = verify_cost_text(Some(gib197), capped, Some(3));
+        assert!(some.contains("only the 3 block ranges"), "{some}");
+        assert_eq!(duration_text(59), "1 min");
+        assert_eq!(duration_text(3600), "1 h 00 min");
+        assert_eq!(duration_text(6730), "1 h 53 min");
+    }
+
+    /// The skipped ranges come from this run's kernel log only (the rig's
+    /// lines); the record keeps them and reads them back; the text says
+    /// exactly what is known and what is not, and the next step.
+    #[test]
+    fn skipped_blocks_are_located_compared_again_and_named() {
+        let mark = "twinstor verify-and-repair twinstor-data 77 start";
+        let log = format!(
+            "[ 6000.0] drbd twinstor-data/0 drbd0 xcp-ng-demo-2: Skipped verify, too busy: start=1, size=8 (sectors)\n\
+             [ 6419.9] {mark}\n\
+             [ 6590.4] drbd twinstor-data/0 drbd0 xcp-ng-demo-2: Skipped verify, too busy: start=52912448, size=8 (sectors)\n\
+             [ 6627.2] drbd twinstor-data/0 drbd0 xcp-ng-demo-2: Skipped verify, too busy: start=63456648, size=16 (sectors)\n\
+             [ 6627.3] drbd twinstor-other/0 drbd1 x: Skipped verify, too busy: start=5, size=8 (sectors)\n\
+             [ 7795.8] drbd twinstor-data/0 drbd0 xcp-ng-demo-2: Online verify done but 3 4k blocks skipped (total 1375 sec; paused 0 sec; 150208 K/sec)\n"
+        );
+        let r = read_skipped_ranges(&log, "twinstor-data", mark);
+        assert_eq!(
+            r,
+            vec![
+                Range {
+                    start: 52_912_448,
+                    size: 8
+                },
+                Range {
+                    start: 63_456_648,
+                    size: 16
+                }
+            ]
+        );
+        assert!(read_skipped_ranges(&log, "twinstor-data", "").is_empty());
+        let line = unverified_line(1_798_178_640, &r);
+        assert_eq!(line, "unverified=1798178640:52912448+8,63456648+16\n");
+        let rec = crate::state_machine::parse_acked_record(&format!("at=5\n{line}"));
+        assert_eq!(
+            rec.unverified.as_deref().and_then(parse_unverified),
+            Some((1_798_178_640, r.clone()))
+        );
+        assert_eq!(parse_unverified("5:"), None);
+        assert_eq!(parse_unverified("5:1+0"), None);
+        let c = Compared {
+            found: 0,
+            unverified: r.clone(),
+            unlocated: 0,
+            attempts: 4,
+            rechecked: 3,
+        };
+        let (what, next) = unverified_text(&c, 0);
+        assert!(
+            what.contains("3 blocks of 4 KiB could not be compared"),
+            "{what}"
+        );
+        assert!(what.contains("every one of 4 attempts"), "{what}");
+        assert!(
+            what.contains("sectors 52912448-52912455 (bytes 27091173376 to 27091177471"),
+            "{what}"
+        );
+        assert!(
+            what.contains("rest of each 4 KiB block was not compared"),
+            "{what}"
+        );
+        assert!(what.contains("The record was not cleared"), "{what}");
+        assert!(next.contains("compares only these blocks"), "{next}");
+        assert!(!next.contains("quieter time"), "{next}");
+        let (what, _) = unverified_text(&c, 7);
+        assert!(what.contains("7 differed and were resynced"), "{what}");
+        let lost = Compared {
+            unverified: vec![],
+            unlocated: 2,
+            ..c
+        };
+        let (what, next) = unverified_text(&lost, 0);
+        assert!(what.contains("does not say which"), "{what}");
+        assert!(next.contains("whole device"), "{next}");
+    }
+
     #[test]
     fn the_pair_must_be_connected_with_both_copies_up_to_date() {
         use crate::drbd::{ConnectionState, DiskState, DrbdStatus, Role};
@@ -1290,5 +2233,57 @@ mod tests {
         );
         let v = read_verify_log(&clean, "twinstor-data", mark);
         assert_eq!((v.done, v.found, v.skipped), (true, 0, 0));
+    }
+
+    /// The rig's RACE8a run: the whole-device verify marked 68 blocks, and
+    /// each of the 25 ranged verifies that followed ended with the kernel's
+    /// "Online verify found 68", the bitmap's whole weight. The command said
+    /// 1700 (25 x 68); 68 differed.
+    #[test]
+    fn the_block_count_is_the_bitmap_weight_not_a_sum_over_passes() {
+        let line = |n: u64| {
+            format!(
+                "[  20.0] MARK\n[ 30.0] drbd twinstor-data/0 drbd0 xcp-ng-demo-2: Online verify \
+                 done (total 1 sec; paused 0 sec; 4 K/sec)\n[ 30.0] drbd twinstor-data/0 drbd0 \
+                 xcp-ng-demo-2: Online verify found {n} 4k blocks out of sync!\n"
+            )
+        };
+        let mut c = Compared::default();
+        c.took(&read_verify_log(&line(68), "twinstor-data", "MARK"));
+        for _ in 0..25 {
+            c.took(&read_verify_log(&line(68), "twinstor-data", "MARK"));
+        }
+        assert_eq!(c.found, 68);
+        // A ranged pass that marks blocks of its own raises the weight by
+        // exactly those.
+        c.took(&read_verify_log(&line(70), "twinstor-data", "MARK"));
+        assert_eq!(c.found, 70);
+        // A ranged pass with nothing out of sync prints no "found" line.
+        let clean = "[  20.0] MARK\n[ 30.0] drbd twinstor-data/0 drbd0 xcp-ng-demo-2: Online \
+                     verify done (total 1 sec; paused 0 sec; 4 K/sec)\n";
+        c.took(&read_verify_log(clean, "twinstor-data", "MARK"));
+        assert_eq!(c.found, 70);
+    }
+
+    /// The outcome says that blocks the first pass skipped were compared
+    /// again, and the "match" wording only when nothing differed.
+    #[test]
+    fn the_outcome_restates_the_blocks_compared_again() {
+        assert_eq!(recheck_clause(0, true), "");
+        assert_eq!(
+            recheck_clause(22, true),
+            "; the 22 blocks the first pass skipped (a guest was writing them) were compared \
+             again and match"
+        );
+        assert_eq!(
+            recheck_clause(1, true),
+            "; the 1 block the first pass skipped (a guest was writing it) was compared again \
+             and matches"
+        );
+        assert_eq!(
+            recheck_clause(28, false),
+            "; the 28 blocks the first pass skipped (a guest was writing them) were compared \
+             again"
+        );
     }
 }
