@@ -670,9 +670,10 @@ initiator_iqns = [{iqn_list}]
     // isolation. The survive/yield decision stays gateway-based.
     match direct {
         Some((_, peer_direct)) => {
-            tokio::fs::write(
+            write_managed(
                 DIRECT_PEER_PATH,
-                format!("# peer direct-link IP (arbitrated mode)\n{peer_direct}\n"),
+                &format!("# peer direct-link IP (arbitrated mode)\n{peer_direct}\n"),
+                0o644,
             )
             .await
             .context("writing direct-peer")?;
@@ -789,9 +790,10 @@ initiator_iqns = [{iqn_list}]
         "resource-only"
     };
 
-    tokio::fs::write(
-        format!("{DRBD_CONF_DIR}/{res}.res"),
-        render_res_file(
+    // drbdadm, run by DRBD's own helpers at any moment, parses this file.
+    write_managed(
+        &format!("{DRBD_CONF_DIR}/{res}.res"),
+        &render_res_file(
             res,
             fencing_policy,
             drbd_ping_timeout(direct.is_some()),
@@ -799,6 +801,7 @@ initiator_iqns = [{iqn_list}]
             &min_rate,
             &topology,
         ),
+        0o644,
     )
     .await
     .context("writing DRBD config")?;
@@ -810,16 +813,14 @@ initiator_iqns = [{iqn_list}]
     // config. The daemon reconciles these on every start, so a binary upgrade
     // also refreshes them.
     for (path, content) in static_artifacts() {
-        tokio::fs::write(path, content)
+        if write_managed(path, content, artifact_mode(path))
             .await
-            .with_context(|| format!("writing {path}"))?;
-        if path.ends_with(".sh") {
-            let _ = tokio::process::Command::new("chmod")
-                .args(["+x", path])
-                .output()
-                .await;
+            .with_context(|| format!("writing {path}"))?
+        {
+            println!("wrote {path}");
+        } else {
+            println!("{path} is up to date");
         }
-        println!("wrote {path}");
     }
 
     install_lvm_filter(&backing).await?;
@@ -1447,7 +1448,7 @@ async fn write_ping_targets(targets: &[IpAddr]) -> Result<()> {
         }
     }
 
-    tokio::fs::write(PING_TARGETS_PATH, body)
+    write_managed(PING_TARGETS_PATH, &body, 0o644)
         .await
         .context("writing ping-targets")?;
     println!("wrote {PING_TARGETS_PATH}");
@@ -1929,7 +1930,9 @@ async fn install_lvm_filter(backing: &Path) -> Result<()> {
         };
         // None means the filter is already present.
         if let Some(patched) = patch_lvm_global_filter(&content, &name) {
-            tokio::fs::write(conf, patched)
+            // LVM commands, the storage manager's included, parse this file
+            // at any moment.
+            crate::cli::write_atomic_mode(std::path::Path::new(conf), patched.as_bytes(), 0o644)
                 .await
                 .with_context(|| format!("writing {conf}"))?;
             println!("LVM filter: hiding {name} in {conf}");
@@ -3138,9 +3141,14 @@ async fn ensure_local_initiator(iqn: &str) -> Result<()> {
     if current.lines().any(|l| l.trim() == want) {
         return Ok(());
     }
-    tokio::fs::write(PATH, format!("{want}\n"))
-        .await
-        .with_context(|| format!("writing {PATH}"))?;
+    // Every iSCSI login, the storage manager's included, reads this file.
+    crate::cli::write_atomic_mode(
+        std::path::Path::new(PATH),
+        format!("{want}\n").as_bytes(),
+        0o644,
+    )
+    .await
+    .with_context(|| format!("writing {PATH}"))?;
     run_cmd("systemctl", &["restart", "iscsid"])
         .await
         .context("restarting iscsid after IQN change")?;
@@ -3608,14 +3616,8 @@ pub(crate) async fn reconcile_static_artifacts() {
         if current.is_some() {
             let _ = tokio::fs::copy(path, format!("{path}.bak-prev")).await;
         }
-        match tokio::fs::write(path, want).await {
-            Ok(()) => {
-                if path.ends_with(".sh") {
-                    let _ = tokio::process::Command::new("chmod")
-                        .args(["+x", path])
-                        .output()
-                        .await;
-                }
+        match write_managed(path, want, artifact_mode(path)).await {
+            Ok(_) => {
                 tracing::info!(
                     path,
                     existed = current.is_some(),
@@ -3625,6 +3627,28 @@ pub(crate) async fn reconcile_static_artifacts() {
             Err(e) => tracing::warn!(path, error = %e, "could not reconcile managed artifact"),
         }
     }
+}
+
+/// The mode of a static artifact created new: the handlers are executed.
+fn artifact_mode(path: &str) -> u32 {
+    if path.ends_with(".sh") { 0o755 } else { 0o644 }
+}
+
+/// Write a file that something else may run or read at any moment (DRBD runs
+/// the handlers, and they read the files next to their configuration): only
+/// when its content changes, and atomically (`cli::write_atomic_mode`). A
+/// handler run in flight keeps the version it started with, and a new run
+/// reads one version whole. Bash reads a script from its open file as it
+/// goes, so a file rewritten in place under a running handler would hand it
+/// the new text at the old offset. `new_mode` applies to a file that does not
+/// exist yet; an existing one keeps its mode and owner. Returns whether it
+/// wrote.
+pub(crate) async fn write_managed(path: &str, content: &str, new_mode: u32) -> Result<bool> {
+    if tokio::fs::read_to_string(path).await.ok().as_deref() == Some(content) {
+        return Ok(false);
+    }
+    crate::cli::write_atomic_mode(std::path::Path::new(path), content.as_bytes(), new_mode).await?;
+    Ok(true)
 }
 
 /// The `# twinstor-config-version: N` stamp of a generated .res, 0 when the
@@ -3642,6 +3666,68 @@ pub(crate) fn res_config_version(res_text: &str) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{CONFIG_VERSION, res_config_version, static_artifacts};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_managed_file_is_replaced_whole_and_an_open_reader_keeps_the_old_one() {
+        use std::io::{Read, Seek};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::heal_state::test_tmp_dir()
+            .join(format!("twinstor-test-managed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("twinstor-fence-peer.sh");
+        let p = path.to_str().unwrap().to_string();
+        let old = format!("#!/bin/bash\n{}", "echo old\n".repeat(20_000));
+        let new = format!("#!/bin/bash\n{}", "echo NEW\n".repeat(30_000));
+        // Created with the mode asked for a new file.
+        assert!(super::write_managed(&p, &old, 0o755).await.unwrap());
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o755);
+        // Identical content: nothing written, not even a new inode.
+        let ino = |p: &std::path::Path| {
+            std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(p).unwrap())
+        };
+        let before = ino(&path);
+        assert!(!super::write_managed(&p, &old, 0o755).await.unwrap());
+        assert_eq!(ino(&path), before);
+        // A reader with the file open (a running handler) part-way in.
+        let mut open = std::fs::File::open(&path).unwrap();
+        let mut head = vec![0u8; 100];
+        open.read_exact(&mut head).unwrap();
+        // Readers that open it meanwhile see one version whole.
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (stop2, path2, old2, new2) = (stop.clone(), path.clone(), old.clone(), new.clone());
+        let watcher = std::thread::spawn(move || {
+            let mut reads = 0u32;
+            while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Ok(text) = std::fs::read_to_string(&path2) {
+                    assert!(text == old2 || text == new2, "a partial file was exposed");
+                    reads += 1;
+                }
+            }
+            reads
+        });
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o750)).unwrap();
+        for i in 0..20 {
+            let text = if i % 2 == 0 { &new } else { &old };
+            assert!(super::write_managed(&p, text, 0o755).await.unwrap());
+        }
+        assert!(super::write_managed(&p, &new, 0o755).await.unwrap());
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(watcher.join().unwrap() > 0);
+        // The open reader still reads the content it started with.
+        let mut rest = String::new();
+        open.read_to_string(&mut rest).unwrap();
+        open.rewind().unwrap();
+        let mut whole = String::new();
+        open.read_to_string(&mut whole).unwrap();
+        assert_eq!(whole, old);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), new);
+        // An existing file keeps its mode; no temp file is left.
+        assert_eq!(mode(&path), 0o750);
+        assert!(!dir.join(".twinstor-fence-peer.sh.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn res_version_stamp_roundtrip() {

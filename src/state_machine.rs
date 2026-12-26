@@ -1607,6 +1607,27 @@ fn default_route_gateway(text: &str) -> Option<String> {
         })
 }
 
+/// The options of the tiebreaker-health ping: one echo, two seconds.
+const TIEBREAKER_PING: &[&str] = &["-c", "1", "-W", "2"];
+
+/// The pings of the tiebreaker-health check's first target with client
+/// probes: each probe through the default route's device (`dev`), then the
+/// gateway unless it is a probe. Run all at once. Pure.
+fn tiebreaker_first_tier(
+    probes: &[std::net::Ipv4Addr],
+    gateway: Option<&str>,
+    dev: Option<&str>,
+) -> Vec<Vec<String>> {
+    let mut calls: Vec<Vec<String>> = probes
+        .iter()
+        .map(|p| fence_set_ping_args(TIEBREAKER_PING, &p.to_string(), dev))
+        .collect();
+    if let Some(gw) = gateway.filter(|gw| !probes.iter().any(|p| p.to_string() == *gw)) {
+        calls.push(fence_set_ping_args(TIEBREAKER_PING, gw, None));
+    }
+    calls
+}
+
 /// The arguments of one ping of the fence-peer probe set: `base`, then the
 /// target. A client-network probe is pinged through the default route's
 /// device (`dev`), as the handler pings it at fence time; every other target
@@ -22762,28 +22783,36 @@ impl StateMachine {
         }
         self.last_tiebreaker_check = Some(now);
 
-        let mut targets: Vec<String> = Vec::new();
         let probes = crate::client_probe::local();
-        targets.extend(probes.iter().map(|p| p.to_string()));
-        if let Some(gw) = crate::setup::detect_default_gateway().await {
-            targets.push(gw);
-        }
+        let gateway = crate::setup::detect_default_gateway().await;
+        let mut targets: Vec<String> = Vec::new();
+        // With client probes, they and the gateway are one first target,
+        // pinged all at once as the handler pings them: one after the other,
+        // each silent probe would hold the serial tick for its timeout.
+        let first_tier = if probes.is_empty() {
+            targets.extend(gateway);
+            Vec::new()
+        } else {
+            tiebreaker_first_tier(
+                &probes,
+                gateway.as_deref(),
+                probe_ping_dev(&probes).await.as_deref(),
+            )
+        };
         if let Ok(text) = std::fs::read_to_string(crate::setup::PING_TARGETS_PATH) {
             targets.extend(crate::setup::parse_ping_targets(&text));
         }
-        let probe_dev = probe_ping_dev(&probes).await;
 
-        let mut any_reachable = false;
-        for (i, t) in targets.iter().enumerate() {
-            let dev = if i < probes.len() {
-                probe_dev.as_deref()
-            } else {
-                None
-            };
-            let ok = tokio::time::timeout(
+        let mut any_reachable =
+            !first_tier.is_empty() && any_call_succeeds("ping", first_tier, 4).await;
+        for t in &targets {
+            if any_reachable {
+                break;
+            }
+            any_reachable = tokio::time::timeout(
                 Duration::from_secs(4),
                 tokio::process::Command::new("ping")
-                    .args(fence_set_ping_args(&["-c", "1", "-W", "2"], t, dev))
+                    .args(fence_set_ping_args(TIEBREAKER_PING, t, None))
                     .output(),
             )
             .await
@@ -22791,10 +22820,6 @@ impl StateMachine {
             .and_then(|r| r.ok())
             .map(|o| o.status.success())
             .unwrap_or(false);
-            if ok {
-                any_reachable = true;
-                break;
-            }
         }
 
         // The partition view probes the same set every 10 s: a majority of
@@ -43767,6 +43792,26 @@ poll_interval_ms = 10
         assert_eq!(hint, "check the probe device and the gateway");
         let (detail, _) = gateway_outage_stage_text("192.0.2.10", "");
         assert!(detail.contains("(192.0.2.10)"), "{detail}");
+    }
+
+    #[test]
+    fn the_tiebreaker_check_pings_the_probes_and_the_gateway_together() {
+        let probes: Vec<std::net::Ipv4Addr> =
+            vec!["192.0.2.10".parse().unwrap(), "192.0.2.11".parse().unwrap()];
+        assert_eq!(
+            tiebreaker_first_tier(&probes, Some("192.0.2.1"), Some("xenbr1")),
+            vec![
+                vec!["-c", "1", "-W", "2", "-I", "xenbr1", "192.0.2.10"],
+                vec!["-c", "1", "-W", "2", "-I", "xenbr1", "192.0.2.11"],
+                vec!["-c", "1", "-W", "2", "192.0.2.1"],
+            ]
+        );
+        // A probe that is the gateway is pinged once, as a probe.
+        assert_eq!(
+            tiebreaker_first_tier(&probes, Some("192.0.2.10"), Option::None).len(),
+            2
+        );
+        assert!(tiebreaker_first_tier(&[], Some("192.0.2.1"), Option::None).len() == 1);
     }
 
     #[test]

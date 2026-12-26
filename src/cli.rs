@@ -3415,7 +3415,7 @@ async fn run_replace_backing(
     tokio::fs::copy(&res_path, &bak)
         .await
         .context("backing up res file")?;
-    tokio::fs::write(&res_path, &new_res)
+    write_atomic_mode(std::path::Path::new(&res_path), new_res.as_bytes(), 0o644)
         .await
         .context("writing regenerated res file")?;
     println!("regenerated {res_path} (backup at {bak})");
@@ -3621,8 +3621,21 @@ fn client_net_headline(
 /// permissions (0600 for a new file): the config carries the CHAP secret and
 /// must never be readable by others, even briefly.
 pub(crate) async fn write_atomic(path: &std::path::Path, contents: &[u8]) -> Result<()> {
+    write_atomic_mode(path, contents, 0o600).await
+}
+
+/// `write_atomic`, with `new_mode` for a file that does not exist yet. An
+/// existing file keeps its mode and owner. A reader that has the file open
+/// (a running script, a command parsing it) keeps reading the old content,
+/// and one that opens it meanwhile reads the old file or the new one whole,
+/// never a mix or a part.
+pub(crate) async fn write_atomic_mode(
+    path: &std::path::Path,
+    contents: &[u8],
+    new_mode: u32,
+) -> Result<()> {
     use anyhow::Context;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use tokio::io::AsyncWriteExt;
     let dir = path
         .parent()
@@ -3634,10 +3647,11 @@ pub(crate) async fn write_atomic(path: &std::path::Path, contents: &[u8]) -> Res
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default()
     ));
-    let mode = tokio::fs::metadata(path)
-        .await
+    let current = tokio::fs::metadata(path).await.ok();
+    let mode = current
+        .as_ref()
         .map(|m| m.permissions().mode() & 0o7777)
-        .unwrap_or(0o600);
+        .unwrap_or(new_mode);
     let _ = tokio::fs::remove_file(&tmp).await;
     let mut f = tokio::fs::OpenOptions::new()
         .write(true)
@@ -3650,6 +3664,10 @@ pub(crate) async fn write_atomic(path: &std::path::Path, contents: &[u8]) -> Res
     f.set_permissions(std::fs::Permissions::from_mode(mode))
         .await
         .with_context(|| format!("setting permissions on {}", tmp.display()))?;
+    if let Some(m) = &current {
+        std::os::unix::fs::chown(&tmp, Some(m.uid()), Some(m.gid()))
+            .with_context(|| format!("setting the owner of {}", tmp.display()))?;
+    }
     f.write_all(contents)
         .await
         .with_context(|| format!("writing {}", tmp.display()))?;
@@ -3664,6 +3682,14 @@ pub(crate) async fn write_atomic(path: &std::path::Path, contents: &[u8]) -> Res
         let _ = d.sync_all().await;
     }
     Ok(())
+}
+
+/// Put the backup `bak` back over `path`, atomically (see
+/// `write_atomic_mode`): drbdadm, run by DRBD's own helpers at any moment,
+/// parses the resource file.
+async fn restore_atomic(bak: &str, path: &str) -> Result<()> {
+    let bytes = tokio::fs::read(bak).await?;
+    write_atomic_mode(std::path::Path::new(path), &bytes, 0o644).await
 }
 
 /// Classify a `drbdadm adjust` failure: `true` if it is the benign DRBD (-7)
@@ -3935,7 +3961,7 @@ async fn run_regenerate_config(config: Arc<Config>, yes: bool, persist_only: boo
     tokio::fs::copy(&path, &bak)
         .await
         .context("backing up res file")?;
-    tokio::fs::write(&path, &new)
+    write_atomic_mode(std::path::Path::new(&path), new.as_bytes(), 0o644)
         .await
         .context("writing regenerated res file")?;
 
@@ -4009,7 +4035,7 @@ async fn run_regenerate_config(config: Arc<Config>, yes: bool, persist_only: boo
             // safety policies live whatever the .res version); a diverged one is a
             // hazard. A rollback failure is not swallowed: the diverged file would
             // survive and the "safe" messages below would be wrong.
-            let rolled_back = tokio::fs::copy(&bak, &path).await;
+            let rolled_back = restore_atomic(&bak, &path).await;
 
             if cant_reconfigure_live {
                 // del-peer was refused, so nothing was applied live and the connection is
@@ -4099,7 +4125,7 @@ async fn run_regenerate_config(config: Arc<Config>, yes: bool, persist_only: boo
     if verified.is_err() {
         // Roll back the applied-but-unhealthy change. If the restore fails, do not
         // re-adjust (it would re-apply the new file); name the manual fix.
-        if let Err(ce) = tokio::fs::copy(&bak, &path).await {
+        if let Err(ce) = restore_atomic(&bak, &path).await {
             reassert_live_safety(res, local, peer).await;
             return Err(crate::render::CliError::new(
                 format!("post-adjust verification failed; and restoring {bak} failed ({ce})"),
