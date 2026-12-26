@@ -182,27 +182,88 @@ async fn diagnose(config: &Config) -> Diagnosis {
     }
 }
 
+/// XAPI's built-in HA timeout, used by an enable without `ha-config:timeout`
+/// when the pool has no `default_ha_timeout`.
+const XAPI_BUILTIN_HA_TIMEOUT: u32 = 60;
+
 /// The doctor line for the pool's `other-config:default_ha_timeout`, which a
 /// `pool-ha-enable` without `ha-config:timeout` uses (else XAPI's 60 s).
 /// `current` is `None` when unreadable, `Some(None)` when unset; `in_effect` is
-/// the timeout the pool runs with now, the value a bare enable should keep.
-fn default_ha_timeout_advice(current: Option<Option<&str>>, in_effect: u32) -> String {
+/// the timeout the pool runs with now; `recommended` is the mode's value
+/// (`setup::ha_timeout_secs`). The advice never steers the default below
+/// `recommended`: a running timeout below it is the thing to raise, not a
+/// value to keep.
+fn default_ha_timeout_advice(
+    current: Option<Option<&str>>,
+    in_effect: u32,
+    recommended: u32,
+) -> String {
     let key = crate::xapi::DEFAULT_HA_TIMEOUT_KEY;
-    let fix = format!("xe pool-param-set uuid=<pool> other-config:{key}={in_effect}");
-    match current {
-        None => "default HA timeout: unknown (could not read the pool's other-config)".to_string(),
-        Some(None) => format!(
+    let fix = |secs: u32| format!("xe pool-param-set uuid=<pool> other-config:{key}={secs}");
+    let current = match current {
+        None => {
+            return "default HA timeout: unknown (could not read the pool's other-config)"
+                .to_string();
+        }
+        Some(c) => c.map(str::trim),
+    };
+    // What a bare enable would use; None = a value XAPI cannot read as seconds.
+    let bare = match current {
+        None => Some(XAPI_BUILTIN_HA_TIMEOUT),
+        Some(v) => v.parse::<u32>().ok(),
+    };
+    let shown = match current {
+        None => "not set".to_string(),
+        Some(v) => format!("{v}s"),
+    };
+    if in_effect < recommended {
+        // The pool runs below the mode's value: never advise keeping that.
+        return match bare {
+            Some(b) if b >= recommended => format!(
+                "default HA timeout: {b}s (fine: at or above the {recommended}s this mode \
+                 wants). The pool's running {in_effect}s is the value to raise, to \
+                 {recommended}s at the next HA enable."
+            ),
+            _ => format!(
+                "default HA timeout: {WARN} {shown}, and the pool runs {in_effect}s: both are \
+                 below the {recommended}s this mode wants. Set the default: {}; and raise the \
+                 running timeout at the next HA enable (ha-config:timeout={recommended}).",
+                fix(recommended)
+            ),
+        };
+    }
+    match (current, bare) {
+        (None, _) => format!(
             "default HA timeout: {WARN} not set: an HA enable without ha-config:timeout (by hand \
-             or from Xen Orchestra) would use XAPI's 60 s instead of the pool's {in_effect}s. To \
-             keep {in_effect}s: {fix}"
+             or from Xen Orchestra) would use XAPI's {XAPI_BUILTIN_HA_TIMEOUT} s instead of the \
+             pool's {in_effect}s. To keep {in_effect}s: {}",
+            fix(in_effect)
         ),
-        Some(Some(v)) if v.trim() == in_effect.to_string() => {
+        (Some(_), Some(b)) if b == in_effect => {
             format!("default HA timeout: {in_effect}s (a bare HA enable keeps it)")
         }
-        Some(Some(v)) => format!(
+        (Some(v), _) => format!(
             "default HA timeout: {WARN} {v}s, while the pool runs {in_effect}s: an HA enable \
-             without ha-config:timeout would switch to {v}s. To keep {in_effect}s: {fix}"
+             without ha-config:timeout would switch to {v}s. To keep {in_effect}s: {}",
+            fix(in_effect)
         ),
+    }
+}
+
+/// The doctor line for the timeout pool HA runs with: `[warn]` when it is
+/// below the mode's value. `t` is `None` when unreadable.
+fn ha_timeout_line(t: Option<u32>, recommended: u32, sr: Option<&str>) -> String {
+    match t {
+        Some(t) if t < recommended => format!(
+            "HA timeout:  {WARN} {t}s; {recommended}s recommended for this mode: a replication \
+             split that heals within the timeout does not get a host rebooted by XHA (cost: a \
+             slower VM failover on a real host death). In a maintenance window, from the pool \
+             master: xe pool-ha-disable; xe pool-ha-enable heartbeat-sr-uuids={} \
+             ha-config:timeout={recommended}",
+            sr.unwrap_or("<twinstor SR uuid>")
+        ),
+        Some(t) => format!("HA timeout:  {t}s"),
+        None => "HA timeout:  unknown (could not read it)".to_string(),
     }
 }
 
@@ -300,20 +361,12 @@ fn print_report(d: &Diagnosis) {
 
     // HA timeout advice: a fate-shared split that does not heal within the XHA
     // timeout gets one host rebooted by XHA (see setup::ha_timeout_secs).
+    let recommended = crate::setup::ha_timeout_secs(d.arbitrated);
     if d.pool_ha == Some(true) {
-        let recommended = crate::setup::ha_timeout_secs(d.arbitrated);
-        match d.ha_timeout {
-            Some(t) if t < recommended => println!(
-                "HA timeout:  {t}s; {recommended}s recommended for this mode: a replication split \
-                 that heals within the timeout does not get a host rebooted by XHA (cost: a \
-                 slower VM failover on a real host death). In a maintenance window, from the \
-                 pool master: xe pool-ha-disable; xe pool-ha-enable heartbeat-sr-uuids={} \
-                 ha-config:timeout={recommended}\n",
-                d.sr_uuid.as_deref().unwrap_or("<twinstor SR uuid>")
-            ),
-            Some(t) => println!("HA timeout:  {t}s\n"),
-            None => println!("HA timeout:  unknown (could not read it)\n"),
-        }
+        println!(
+            "{}\n",
+            ha_timeout_line(d.ha_timeout, recommended, d.sr_uuid.as_deref())
+        );
     }
 
     // XAPI demotes a returning ex-master through local.db ha_peers, written
@@ -326,14 +379,13 @@ fn print_report(d: &Diagnosis) {
         );
     }
 
-    let in_effect = d
-        .ha_timeout
-        .unwrap_or_else(|| crate::setup::ha_timeout_secs(d.arbitrated));
+    let in_effect = d.ha_timeout.unwrap_or(recommended);
     println!(
         "{}\n",
         default_ha_timeout_advice(
             d.default_ha_timeout.as_ref().map(|v| v.as_deref()),
-            in_effect
+            in_effect,
+            recommended
         )
     );
 
@@ -648,15 +700,69 @@ mod tests {
 
     #[test]
     fn default_ha_timeout_advice_names_the_value_a_bare_enable_would_use() {
-        let unset = default_ha_timeout_advice(Some(None), 120);
+        // Pool at or above the mode's value, default absent or below: a bare
+        // enable would lower it, so keep the running value.
+        let unset = default_ha_timeout_advice(Some(None), 120, 120);
         assert!(unset.contains(WARN) && unset.contains("60 s"));
         assert!(unset.contains("other-config:default_ha_timeout=120"));
-        let same = default_ha_timeout_advice(Some(Some("120")), 120);
+        let same = default_ha_timeout_advice(Some(Some("120")), 120, 120);
         assert!(!same.contains(WARN), "{same}");
-        let other = default_ha_timeout_advice(Some(Some("60")), 90);
+        let other = default_ha_timeout_advice(Some(Some("60")), 90, 90);
         assert!(other.contains(WARN) && other.contains("switch to 60s"));
         assert!(other.contains("other-config:default_ha_timeout=90"));
-        assert!(default_ha_timeout_advice(None, 90).contains("unknown"));
+        // Pool above the mode's value: keeping it is still advised.
+        let above = default_ha_timeout_advice(Some(Some("90")), 150, 90);
+        assert!(above.contains(WARN) && above.contains("default_ha_timeout=150"));
+        assert!(default_ha_timeout_advice(None, 90, 90).contains("unknown"));
+        assert!(default_ha_timeout_advice(None, 20, 90).contains("unknown"));
+    }
+
+    #[test]
+    fn default_ha_timeout_advice_never_steers_below_the_mode_value() {
+        // The rig case: HA runs 20 s, the default is 90 s (arbitrated). The
+        // default is fine; the running timeout is what to raise.
+        let fine = default_ha_timeout_advice(Some(Some("90")), 20, 90);
+        assert!(!fine.contains(WARN), "{fine}");
+        assert!(
+            fine.contains("fine") && fine.contains("running 20s"),
+            "{fine}"
+        );
+        assert!(!fine.contains("default_ha_timeout=20"), "{fine}");
+        let higher = default_ha_timeout_advice(Some(Some("120")), 20, 90);
+        assert!(!higher.contains(WARN), "{higher}");
+        // Both below: the mode's value for both.
+        let both = default_ha_timeout_advice(Some(Some("20")), 20, 90);
+        assert!(both.contains(WARN) && both.contains("both"), "{both}");
+        assert!(both.contains("default_ha_timeout=90"), "{both}");
+        assert!(both.contains("ha-config:timeout=90"), "{both}");
+        let below_other = default_ha_timeout_advice(Some(Some("30")), 60, 120);
+        assert!(
+            below_other.contains("default_ha_timeout=120"),
+            "{below_other}"
+        );
+        assert!(
+            !below_other.contains("default_ha_timeout=60"),
+            "{below_other}"
+        );
+        // Unset means XAPI's 60 s, below either mode's value.
+        let unset = default_ha_timeout_advice(Some(None), 20, 90);
+        assert!(unset.contains(WARN) && unset.contains("not set"), "{unset}");
+        assert!(unset.contains("default_ha_timeout=90"), "{unset}");
+        // A value XAPI cannot read as seconds is not trusted as fine.
+        let junk = default_ha_timeout_advice(Some(Some("abc")), 20, 90);
+        assert!(junk.contains(WARN) && junk.contains("default_ha_timeout=90"));
+    }
+
+    #[test]
+    fn ha_timeout_line_warns_below_the_mode_value() {
+        let low = ha_timeout_line(Some(20), 90, Some("sr-1"));
+        assert!(low.contains(WARN) && low.contains("20s"), "{low}");
+        assert!(low.contains("heartbeat-sr-uuids=sr-1 ha-config:timeout=90"));
+        let ok = ha_timeout_line(Some(90), 90, None);
+        assert_eq!(ok, "HA timeout:  90s");
+        let above = ha_timeout_line(Some(150), 120, None);
+        assert!(!above.contains(WARN));
+        assert!(ha_timeout_line(None, 90, None).contains("unknown"));
     }
 
     fn healthy() -> DrbdStatus {

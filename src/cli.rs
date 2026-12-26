@@ -2232,7 +2232,20 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
         ),
     }
     match ha_enabled {
-        Some(true) => println!("{g}pool HA:     {}", st.paint(Sev::Good, "enabled")),
+        Some(true) => {
+            // The running timeout from the local xhad.conf (no XAPI call). A
+            // value below the mode's is marked; it does not move the verdict.
+            let (sev, text) = pool_ha_enabled_text(
+                crate::setup::effective_xha_timeout(),
+                crate::setup::ha_timeout_secs(arbitrated),
+            );
+            let lead = if sev == Sev::Good {
+                g.to_string()
+            } else {
+                st.marker(sev)
+            };
+            println!("{lead}pool HA:     {}", st.paint(sev, &text))
+        }
         Some(false) => println!(
             "{g}pool HA:     {}",
             st.paint(
@@ -2732,6 +2745,23 @@ fn iscsi_sev(active: Option<bool>) -> crate::render::Sev {
         Some(true) => Sev::Good,
         Some(false) => Sev::Bad,
         None => Sev::Warn,
+    }
+}
+
+/// The `pool HA` status text while HA is on: the running timeout (the local
+/// xhad.conf `StateFileTimeout`, `None` when unreadable) is shown when known
+/// and marked `Warn` below the mode's value. Display only.
+fn pool_ha_enabled_text(timeout: Option<u32>, recommended: u32) -> (crate::render::Sev, String) {
+    use crate::render::Sev;
+    match timeout {
+        Some(t) if t < recommended => (
+            Sev::Warn,
+            format!(
+                "enabled, timeout {t}s (below the {recommended}s this mode wants; see `twinstor doctor`)"
+            ),
+        ),
+        Some(t) => (Sev::Good, format!("enabled, timeout {t}s")),
+        None => (Sev::Good, "enabled".to_string()),
     }
 }
 
@@ -3837,6 +3867,21 @@ mod tests {
         };
         let w = super::mgmt_reach_line(&warming, 1005);
         assert!(w.contains("warming up") && w.contains("2 of 6"), "{w}");
+    }
+
+    #[test]
+    fn pool_ha_line_shows_and_marks_the_running_timeout() {
+        use crate::render::Sev;
+        let (sev, text) = super::pool_ha_enabled_text(Some(20), 90);
+        assert_eq!(sev, Sev::Warn);
+        assert!(
+            text.contains("timeout 20s") && text.contains("90s"),
+            "{text}"
+        );
+        let (sev, text) = super::pool_ha_enabled_text(Some(120), 120);
+        assert_eq!((sev, text.as_str()), (Sev::Good, "enabled, timeout 120s"));
+        let (sev, text) = super::pool_ha_enabled_text(None, 90);
+        assert_eq!((sev, text.as_str()), (Sev::Good, "enabled"));
     }
 
     use super::{
