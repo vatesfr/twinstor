@@ -141,7 +141,7 @@ async fn diagnose(config: &Config) -> Diagnosis {
         _ => Vec::new(),
     };
     let (_, _, peer_version) = crate::xapi::peer_daemon_alive(&config.node.peer).await;
-    let client_net = client_net().await;
+    let client_net = client_net(&config.node.peer).await;
     let reboot_guard = crate::reboot_drain::reboot_guard_state(config).await;
     let reboot_guard_unit_ok = crate::reboot_drain::reboot_guard_unit_ok();
     let arbitrated = is_arbitrated().await;
@@ -210,9 +210,21 @@ struct ClientNet {
     gateway_answers: bool,
     /// Other fence-peer ping targets are configured.
     extra_targets: bool,
+    /// The client probes, each with why it fails the check a new list gets
+    /// (`None`: it passes, so it answers).
+    probes: Vec<(String, Option<String>)>,
+    /// The probes were checked against the pool database, not only pinged.
+    checked_against_pool: bool,
+    /// The daemon saw the client network answer earlier since boot: what
+    /// is silent now is an outage, not a gateway that never answers.
+    answered_earlier: bool,
+    /// Whether the peer holds the same probe list (`None`: no direct link
+    /// to learn it on).
+    agreement: Option<crate::client_probe::Agreement>,
+    peer: String,
 }
 
-async fn client_net() -> ClientNet {
+async fn client_net(peer: &str) -> ClientNet {
     let gateway = crate::setup::detect_default_gateway().await;
     let gateway_answers = match &gateway {
         Some(gw) => crate::setup::answers_ping(gw).await,
@@ -221,25 +233,106 @@ async fn client_net() -> ClientNet {
     let extra_targets = tokio::fs::read_to_string(crate::setup::PING_TARGETS_PATH)
         .await
         .is_ok_and(|t| !crate::setup::parse_ping_targets(&t).is_empty());
+    let (checked, checked_against_pool) =
+        crate::client_probe::check_stored(&crate::client_probe::local()).await;
+    let status = std::fs::read_to_string(crate::state_machine::CLIENT_NET_STATUS_PATH.as_str())
+        .unwrap_or_default();
+    let answered_earlier = matches!(
+        crate::state_machine::client_net_state(&status, crate::heal_state::unix_now()),
+        crate::state_machine::ClientNetState::Ok | crate::state_machine::ClientNetState::NoAnswer
+    );
     ClientNet {
         gateway,
         gateway_answers,
         extra_targets,
+        probes: checked
+            .into_iter()
+            .map(|(p, why)| (p.to_string(), why))
+            .collect(),
+        checked_against_pool,
+        answered_earlier,
+        agreement: crate::client_probe::peer_agreement().await,
+        peer: peer.to_string(),
     }
 }
 
-/// The doctor line for the default gateway: a silent one is a warning, with
-/// what it costs in this mode and the remedy.
+/// The doctor lines for the client network: what stands for it, whether it
+/// answers, and whether the peer reads it from the same addresses. A
+/// reading nothing answers is a warning. When it never answered, the
+/// warning says what that costs in this mode, with the remedy; when the
+/// daemon saw it answer earlier since boot it is an outage, and says only
+/// that.
 fn client_net_advice(c: &ClientNet, arbitrated: bool) -> String {
-    match &c.gateway {
+    let any_probe_answers = c.probes.iter().any(|(_, why)| why.is_none());
+    let mut lines: Vec<String> = Vec::new();
+    for (probe, why) in &c.probes {
+        lines.push(match why.as_deref() {
+            None => format!("client probe: {probe} answers ping"),
+            Some(why) if why == crate::state_machine::PROBE_SILENT_WHY => {
+                format!("client probe: {WARN} {probe} does not answer ping")
+            }
+            Some(why) => format!(
+                "client probe: {WARN} {probe} cannot stand for the client network: {why}. Set \
+                 another address on both hosts with `twinstor client-probe set`."
+            ),
+        });
+    }
+    if !c.probes.is_empty() && !c.checked_against_pool {
+        lines.push(
+            "             the pool database did not answer: the client probe was only pinged"
+                .to_string(),
+        );
+    }
+    lines.push(match &c.gateway {
         None => "gateway:     no default route on this host".to_string(),
         Some(gw) if c.gateway_answers => format!("gateway:     {gw} answers ping"),
-        Some(gw) => format!(
+        Some(gw) if any_probe_answers => format!(
+            "gateway:     {gw} does not answer ping; the client probe stands for the client \
+             network"
+        ),
+        Some(gw) if c.answered_earlier => format!(
+            "gateway:     {WARN} {gw} does not answer ping now; the client network answered \
+             earlier since boot, so this is an outage, or this host is cut off from it"
+        ),
+        Some(gw) if c.probes.is_empty() => format!(
             "gateway:     {WARN} {} {}",
             crate::setup::gateway_silent_text(gw, arbitrated, !c.extra_targets),
             crate::setup::GATEWAY_SILENT_REMEDY
         ),
+        Some(gw) => format!(
+            "gateway:     {WARN} the default gateway ({gw}) does not answer ping from this host \
+             either. {} {}",
+            crate::setup::gateway_silent_mode_cost(arbitrated, true),
+            crate::setup::PROBE_SILENT_REMEDY
+        ),
+    });
+    // The peer's list matters when this host has one, or when the peer has
+    // one that this host lacks.
+    let differs = matches!(
+        c.agreement,
+        Some(crate::client_probe::Agreement::Differs(_))
+    );
+    if !c.probes.is_empty() || differs {
+        let local: Vec<std::net::Ipv4Addr> = c
+            .probes
+            .iter()
+            .filter_map(|(p, _)| p.parse().ok())
+            .collect();
+        let (warn, text) =
+            crate::client_probe::agreement_text(c.agreement.as_ref(), &local, &c.peer);
+        lines.push(if warn {
+            format!("             {WARN} {text}")
+        } else {
+            format!("             {text}")
+        });
     }
+    if c.probes.len() == 1 {
+        lines.push(format!(
+            "             {}",
+            crate::client_probe::single_probe_cost(arbitrated)
+        ));
+    }
+    lines.join("\n")
 }
 
 /// The doctor line for the pool's `other-config:default_ha_timeout`, which a
@@ -832,7 +925,8 @@ mod tests {
         let mut c = ClientNet {
             gateway: Some("192.0.2.1".into()),
             gateway_answers: true,
-            extra_targets: false,
+            peer: "node-b".into(),
+            ..ClientNet::default()
         };
         assert_eq!(
             client_net_advice(&c, true),
@@ -842,10 +936,105 @@ mod tests {
         let arb = client_net_advice(&c, true);
         assert!(arb.contains(WARN) && arb.contains("switch outage"), "{arb}");
         assert!(arb.contains("Allow ICMP echo from both hosts"), "{arb}");
+        assert!(arb.contains("twinstor client-probe set"), "{arb}");
+        // A ping target does not do it, and the text says so.
+        assert!(
+            arb.contains("A ping target is not used for this check"),
+            "{arb}"
+        );
         let fs = client_net_advice(&c, false);
         assert!(fs.contains(WARN) && !fs.contains("switch outage"), "{fs}");
+        // The daemon saw it answer earlier since boot: an outage, without
+        // the cost of a gateway that never answers or its remedy.
+        c.answered_earlier = true;
+        let outage = client_net_advice(&c, true);
+        assert!(
+            outage.contains(WARN) && outage.contains("answered"),
+            "{outage}"
+        );
+        assert!(!outage.contains("Without an answer"), "{outage}");
+        assert!(!outage.contains("client-probe set"), "{outage}");
         c.gateway = None;
         assert!(!client_net_advice(&c, true).contains(WARN));
+    }
+
+    #[test]
+    fn client_net_advice_shows_the_probe_and_the_peer_list() {
+        use crate::client_probe::Agreement;
+        let mut c = ClientNet {
+            gateway: Some("192.0.2.1".into()),
+            gateway_answers: false,
+            probes: vec![("192.0.2.10".into(), None), ("192.0.2.11".into(), None)],
+            checked_against_pool: true,
+            agreement: Some(Agreement::Same),
+            peer: "node-b".into(),
+            ..ClientNet::default()
+        };
+        // A probe that answers stands for the silent gateway: no warning.
+        let ok = client_net_advice(&c, true);
+        assert!(!ok.contains(WARN), "{ok}");
+        assert!(ok.contains("client probe: 192.0.2.10 answers ping"), "{ok}");
+        assert!(
+            ok.contains("the client probe stands for the client network"),
+            "{ok}"
+        );
+        assert!(ok.contains("node-b holds the same list"), "{ok}");
+        assert!(!ok.contains("With one address only"), "{ok}");
+        // The peer holds another list, or none: it is named.
+        c.agreement = Some(Agreement::Differs("192.0.2.12".into()));
+        let differs = client_net_advice(&c, true);
+        assert!(
+            differs.contains(WARN)
+                && differs.contains("another list (192.0.2.12)")
+                && differs.contains("neither acts"),
+            "{differs}"
+        );
+        // One address is a single point of failure, and it is said.
+        c.agreement = Some(Agreement::Same);
+        c.probes.truncate(1);
+        assert!(client_net_advice(&c, true).contains("With one address only"));
+        // A stored address that no longer passes the check: why, and what
+        // to do (the second host keeps the first one's list unconfirmed).
+        c.probes = vec![(
+            "192.0.2.10".into(),
+            Some("it is on xenbr1, not on the gateway's network (xenbr0)".into()),
+        )];
+        let refused = client_net_advice(&c, true);
+        assert!(
+            refused.contains(WARN) && refused.contains("it is on xenbr1"),
+            "{refused}"
+        );
+        // Nothing answers: the cost with a probe set (no host is stopped),
+        // and the probe remedy.
+        c.probes = vec![(
+            "192.0.2.10".into(),
+            Some(crate::state_machine::PROBE_SILENT_WHY.into()),
+        )];
+        let silent = client_net_advice(&c, true);
+        assert!(
+            silent.contains("192.0.2.10 does not answer ping"),
+            "{silent}"
+        );
+        assert!(silent.contains("switch outage"), "{silent}");
+        assert!(!silent.contains("taken for isolated"), "{silent}");
+        assert!(silent.contains("twinstor client-probe show"), "{silent}");
+        // The pool database did not answer: said, not hidden.
+        c.checked_against_pool = false;
+        assert!(client_net_advice(&c, true).contains("was only pinged"));
+        c.checked_against_pool = true;
+        // Fate-shared: the lists are not compared, and it says so.
+        c.agreement = None;
+        assert!(client_net_advice(&c, false).contains("not compared with node-b"));
+        // No probe here, but the peer has one: the mismatch is shown.
+        c.probes.clear();
+        c.gateway_answers = true;
+        c.agreement = Some(Agreement::Differs("192.0.2.12".into()));
+        assert!(client_net_advice(&c, true).contains(WARN));
+        c.agreement = Some(Agreement::Same);
+        assert_eq!(
+            client_net_advice(&c, true),
+            "gateway:     192.0.2.1 answers ping"
+        );
     }
 
     fn healthy() -> DrbdStatus {

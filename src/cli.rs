@@ -211,6 +211,16 @@ enum Command {
         /// nodes. Recommended but optional.
         #[arg(long = "ping-target")]
         ping_target: Vec<IpAddr>,
+        /// Always-on IP on the gateway's network to ping beside a gateway
+        /// that does not answer ping: a client probe (repeatable, at most 3;
+        /// give two if you can). A host that reaches it is taken to reach
+        /// its clients. It must be a physical device outside the pool: not
+        /// a host, not a host's management card (iDRAC, iLO, IPMI), not a
+        /// VM running on this pool (the management appliance included). The
+        /// second host takes the first one's list. Change it later with
+        /// `twinstor client-probe`.
+        #[arg(long = "client-probe")]
+        client_probe: Vec<std::net::Ipv4Addr>,
         /// Peer's IP on a back-to-back direct link (arbitrated mode). The
         /// direct link becomes the default replication path (cable-active):
         /// synchronous writes and resyncs stay off the switch, and the
@@ -271,6 +281,34 @@ enum Command {
         #[command(subcommand)]
         action: SrAction,
     },
+    /// Name always-on addresses to ping beside a gateway that drops ping
+    ///
+    /// TwinStor tells whether a host still reaches the client network by
+    /// pinging the default gateway. If the gateway drops ICMP echo from the
+    /// hosts, name one to three always-on addresses on the gateway's
+    /// network: the client probes. A ping target is not used for this
+    /// check; the same address can be both.
+    ///
+    /// Prefer the switch both hosts are plugged into, and give two
+    /// addresses if you can. If every address and the gateway stop
+    /// answering, both hosts act as in a switch outage: pool HA is paused
+    /// until one answers again.
+    ///
+    /// A client probe must be a physical device outside the pool: not a
+    /// host, not a host's management card (iDRAC, iLO, IPMI), not a VM
+    /// running on this pool (the management appliance included). An
+    /// address of a host and a VM of this pool are refused. A management
+    /// card, which can share a network port with its host, cannot be
+    /// detected: do not name one.
+    ///
+    /// Run the same command on both hosts. The list takes effect within
+    /// seconds, without a restart, and the two hosts act on each other's
+    /// reading only while they hold the same list.
+    #[command(display_order = 6, verbatim_doc_comment)]
+    ClientProbe {
+        #[command(subcommand)]
+        action: ClientProbeAction,
+    },
     /// Hold this host's reboot until it is safe for storage (shutdown-time backstop)
     ///
     /// Not meant to be run by hand: it is invoked from a systemd ExecStop early in
@@ -305,6 +343,27 @@ enum Command {
         /// Proceed even when the VM-safety check cannot confirm the SR is
         /// unused (e.g. on a node whose XAPI/HA view is degraded). Use only
         /// when you know no VMs depend on this node's storage.
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ClientProbeAction {
+    /// Show this host's list, what answers, and the other host's list
+    Show,
+    /// Set this host's list: one to three addresses, each checked
+    Set {
+        /// IPv4 addresses, separated by spaces or commas (at most 3)
+        #[arg(required = true)]
+        addresses: Vec<String>,
+        /// Change the list even during an outage of the client network
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
+    /// Remove this host's list: the gateway alone is pinged again
+    Clear {
+        /// Remove the list even during an outage of the client network
         #[arg(long, default_value_t = false)]
         force: bool,
     },
@@ -361,6 +420,7 @@ impl Cli {
                 full_sync,
                 chap_password,
                 ping_target,
+                client_probe,
                 direct_ip,
                 allow_separate_replication_network,
                 allow_no_tiebreaker,
@@ -376,6 +436,7 @@ impl Cli {
                         full_sync,
                         chap_password,
                         ping_targets: ping_target,
+                        client_probes: client_probe,
                         direct_ip,
                         allow_separate_replication_network,
                         allow_no_tiebreaker,
@@ -390,6 +451,7 @@ impl Cli {
                             || full_sync
                             || chap_password.is_some()
                             || !ping_target.is_empty()
+                            || !client_probe.is_empty()
                             || direct_ip.is_some()
                             || allow_separate_replication_network
                             || allow_no_tiebreaker
@@ -484,6 +546,28 @@ impl Cli {
                         crate::diagnostics::run(&config, &config_path, output).await
                     }
                     Command::Sr { action } => run_sr(config, action).await,
+                    Command::ClientProbe { action } => {
+                        let action = match action {
+                            ClientProbeAction::Show => crate::client_probe::Action::Show,
+                            ClientProbeAction::Set { addresses, force } => {
+                                let addresses = crate::client_probe::parse_set_arguments(
+                                    &addresses,
+                                )
+                                .map_err(|why| {
+                                    crate::render::CliError::new(
+                                        why,
+                                        "give one to three IPv4 addresses: twinstor \
+                                                 client-probe set 192.0.2.10 192.0.2.11",
+                                    )
+                                })?;
+                                crate::client_probe::Action::Set { addresses, force }
+                            }
+                            ClientProbeAction::Clear { force } => {
+                                crate::client_probe::Action::Clear { force }
+                            }
+                        };
+                        crate::client_probe::run(action, &config.node.peer).await
+                    }
                     Command::Setup { .. } | Command::Uninstall { .. } | Command::RebootDrain => {
                         unreachable!()
                     }
@@ -1899,28 +1983,48 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
     // fence time. With nothing reachable a partition freezes this node
     // instead of letting it serve, so surface the state before it matters.
     let mut tb_targets: Vec<String> = Vec::new();
+    let client_probes = crate::client_probe::local();
+    tb_targets.extend(client_probes.iter().map(|p| format!("{p} (client probe)")));
     let default_gateway = crate::setup::detect_default_gateway().await;
     if let Some(gw) = &default_gateway {
         tb_targets.push(format!("{gw} (gateway)"));
     }
     if let Ok(text) = tokio::fs::read_to_string(crate::setup::PING_TARGETS_PATH).await {
-        tb_targets.extend(crate::setup::parse_ping_targets(&text));
+        // An address that is both a client probe and a ping target is
+        // pinged once, and shown once.
+        tb_targets.extend(
+            crate::setup::parse_ping_targets(&text)
+                .into_iter()
+                .filter(|t| !client_probes.iter().any(|p| p.to_string() == *t)),
+        );
     }
 
     // What the daemon pings to tell whether this host still reaches the
-    // client network. A gateway that has not answered since boot impairs the
-    // isolation checks for as long as it lasts, like pool HA being off: it
-    // degrades the verdict under its own reason, and is never shown as an
-    // auto-heal stage, since nothing is healing.
-    let gateway_silent =
+    // client network: the probes, when set, and the default gateway. If
+    // none of them has answered since boot, the isolation checks are
+    // impaired for as long as it lasts, like pool HA being off: it degrades
+    // the verdict under its own reason, and is never shown as an auto-heal
+    // stage, since nothing is healing.
+    let client_net: Vec<String> = client_probes
+        .iter()
+        .map(|p| format!("{p} (client probe)"))
+        .chain(default_gateway.iter().map(|gw| format!("{gw} (gateway)")))
+        .collect();
+    let client_net_file =
         std::fs::read_to_string(crate::state_machine::CLIENT_NET_STATUS_PATH.as_str())
-            .ok()
-            .and_then(|t| {
-                crate::state_machine::client_net_silent_since_boot(
-                    &t,
-                    crate::heal_state::unix_now(),
-                )
-            });
+            .unwrap_or_default();
+    let client_net_state = if client_net.is_empty() {
+        crate::state_machine::ClientNetState::Unknown
+    } else {
+        crate::state_machine::client_net_state(&client_net_file, crate::heal_state::unix_now())
+    };
+    // The two hosts hold different probe lists: each ignores the other's
+    // reading, so the hold and the isolation stop are off until they match.
+    let client_probe_peer = crate::state_machine::client_net_peer_list_differs(
+        &client_net_file,
+        crate::heal_state::unix_now(),
+    );
+    let client_probe_mismatch = client_probe_peer.is_some();
 
     // Kernel/module coverage: warn before a reboot into a kernel that has no
     // DRBD module (a host that boots without storage after a kernel update).
@@ -2053,7 +2157,8 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
         || worst_cache > Sev::Good
         || mp_sev > Sev::Good
         || tb_sev > Sev::Good
-        || gateway_silent.is_some()
+        || client_net_state.degrades()
+        || client_probe_mismatch
         || on_fallback
         || config_stale
         || cap_sev > Sev::Good
@@ -2102,11 +2207,6 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
                 "volatile write cache on a backing disk (not durable)".to_string()
             } else if tb_targets.is_empty() {
                 "no partition tiebreaker configured".to_string()
-            } else if let Some(gw) = &gateway_silent {
-                format!(
-                    "the default gateway ({gw}) has not answered ping since this host booted \
-                     (see client net)"
-                )
             } else if let Some(r) = path_degraded
                 .as_ref()
                 .filter(|_| single_path_expected.is_none() && (!copying || mp_sev == Sev::Bad))
@@ -2127,7 +2227,13 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
             } else if !missing_kernels.is_empty() {
                 "installed kernel(s) without a DRBD module".to_string()
             } else {
-                return None;
+                // Last: a gateway that drops ping stays for as long as the
+                // network is what it is, and must not hide a reason above.
+                return client_net_headline(
+                    client_probe_mismatch,
+                    client_net_state,
+                    !client_probes.is_empty(),
+                );
             })
         };
         let reason = if receiving {
@@ -2268,16 +2374,12 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
                 tb_targets.join(", ")
             }
         );
-        if let Some(gw) = gateway_silent.as_ref().or(default_gateway.as_ref()) {
-            println!("client_network\t{gw} (gateway)");
-            println!(
-                "client_network_state\t{}",
-                if gateway_silent.is_some() {
-                    "silent-since-boot"
-                } else {
-                    "ok"
-                }
-            );
+        if !client_net.is_empty() {
+            println!("client_network\t{}", client_net.join(", "));
+            println!("client_network_state\t{}", client_net_state.key());
+        }
+        if client_probe_mismatch {
+            println!("client_probe_peer\tdiffers");
         }
         if !missing_kernels.is_empty() {
             println!("kernels_missing_drbd\t{}", missing_kernels.join(", "));
@@ -2649,30 +2751,43 @@ async fn run_status(config: Arc<Config>, json: bool, plain: bool) -> Result<()> 
             st.paint(Sev::Good, &tb_targets.join(", "))
         );
     }
-    if let Some(gw) = &gateway_silent {
-        let cont = format!("{g}             ");
-        println!(
-            "{}client net:  {}",
-            st.marker(Sev::Warn),
-            st.paint(
-                Sev::Warn,
-                &format!(
-                    "{gw} (gateway): no answer to ping since this host booted (it is down, or \
-                     it drops ICMP echo from this host)"
-                )
-            )
+    if !client_net.is_empty() {
+        let (sev, lines) = client_net_lines(
+            client_net_state,
+            &client_net.join(", "),
+            !client_probes.is_empty(),
         );
-        println!(
-            "{cont}the checks for a host cut off from the client network are impaired; \
-             `twinstor doctor` says what that costs"
-        );
-        println!("{cont}fix: {}", crate::setup::GATEWAY_SILENT_REMEDY);
-    } else if let Some(gw) = &default_gateway {
-        println!(
-            "{}client net:  {}",
-            st.marker(Sev::Good),
-            st.paint(Sev::Good, &format!("{gw} (gateway)"))
-        );
+        for (n, line) in lines.iter().enumerate() {
+            match (n, sev) {
+                (0, Some(sev)) => {
+                    println!("{}client net:  {}", st.marker(sev), st.paint(sev, line))
+                }
+                (0, None) => println!("{g}client net:  {line}"),
+                _ => println!("{g}             {line}"),
+            }
+        }
+    }
+    if let Some(theirs) = client_probe_peer {
+        let text = crate::client_probe::agreement_text(
+            Some(&crate::client_probe::Agreement::Differs(theirs)),
+            &client_probes,
+            &config.node.peer,
+        )
+        .1;
+        for (n, line) in crate::client_probe::wrapped(&text, CLIENT_NET_WIDTH)
+            .lines()
+            .enumerate()
+        {
+            if n == 0 {
+                println!(
+                    "{}             {}",
+                    st.marker(Sev::Warn),
+                    st.paint(Sev::Warn, line)
+                );
+            } else {
+                println!("{g}             {line}");
+            }
+        }
     }
 
     if !missing_kernels.is_empty() {
@@ -3401,6 +3516,104 @@ async fn run_replace_backing(
     Ok(())
 }
 
+/// Columns left for the text of a status line after its gutter and label,
+/// so that nothing printed under `client net:` passes 80 columns.
+const CLIENT_NET_WIDTH: usize = 62;
+
+/// The `client net:` lines of `twinstor status`: the severity of the first
+/// (`None`: nothing is known, so no marker, green or other) and the text,
+/// folded. `pinged` names what is pinged; `probe_set` picks the remedy.
+fn client_net_lines(
+    state: crate::state_machine::ClientNetState,
+    pinged: &str,
+    probe_set: bool,
+) -> (Option<crate::render::Sev>, Vec<String>) {
+    use crate::render::Sev;
+    use crate::state_machine::ClientNetState;
+    let fold = |text: &str| -> Vec<String> {
+        crate::client_probe::wrapped(text, CLIENT_NET_WIDTH)
+            .lines()
+            .map(str::to_string)
+            .collect()
+    };
+    match state {
+        ClientNetState::Ok => (Some(Sev::Good), fold(pinged)),
+        ClientNetState::NoAnswer => {
+            let mut lines = fold(&format!("{pinged}: no answer to ping now"));
+            lines.extend(fold(
+                "it answered earlier since boot: an outage of the client network, or this \
+                 host is cut off from it",
+            ));
+            (Some(Sev::Warn), lines)
+        }
+        ClientNetState::Silent => {
+            let mut lines = fold(&format!(
+                "{pinged}: no answer to ping {}",
+                crate::setup::SILENT_SINCE
+            ));
+            lines.extend(fold(
+                "the checks for a host cut off from the client network are impaired; \
+                 `twinstor doctor` says what that costs",
+            ));
+            lines.extend(fold(&format!(
+                "fix: {}",
+                if probe_set {
+                    crate::setup::PROBE_SILENT_REMEDY
+                } else {
+                    crate::setup::GATEWAY_SILENT_REMEDY
+                }
+            )));
+            (Some(Sev::Warn), lines)
+        }
+        ClientNetState::Waiting => (
+            Some(Sev::Warn),
+            fold(&format!(
+                "{pinged}: no answer to ping yet (the daemon has just started watching)"
+            )),
+        ),
+        ClientNetState::Unknown => (
+            None,
+            fold(&format!(
+                "{pinged}: not known (no fresh reading from the daemon)"
+            )),
+        ),
+    }
+}
+
+/// The reason the health verdict gives for the client network, when no
+/// other reason comes first.
+fn client_net_headline(
+    list_mismatch: bool,
+    state: crate::state_machine::ClientNetState,
+    probe_set: bool,
+) -> Option<String> {
+    use crate::state_machine::ClientNetState;
+    if list_mismatch {
+        return Some(
+            "the two hosts do not hold the same client probe list (see client net)".to_string(),
+        );
+    }
+    let subject = |gateway_alone: &str, with_probe: &str| {
+        if probe_set {
+            format!("neither the client probe nor the default gateway {with_probe}")
+        } else {
+            format!("the default gateway {gateway_alone}")
+        }
+    };
+    match state {
+        ClientNetState::Silent | ClientNetState::Waiting => Some(format!(
+            "{} ping {} (see client net)",
+            subject("has not answered", "has answered"),
+            crate::setup::SILENT_SINCE
+        )),
+        ClientNetState::NoAnswer => Some(format!(
+            "{} ping now (see client net)",
+            subject("does not answer", "answers")
+        )),
+        ClientNetState::Ok | ClientNetState::Unknown => None,
+    }
+}
+
 /// Write `contents` to `path` atomically: a temp file in the same directory
 /// (so the rename is atomic, not cross-device), synced, then renamed over the
 /// target, and the directory synced, so a crash leaves the old or the new
@@ -3982,6 +4195,130 @@ fn status_fresh(text: &str, max_age_secs: u64) -> Option<()> {
 }
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_client_net_line_is_green_only_on_a_fresh_answer() {
+        use super::client_net_lines;
+        use crate::render::Sev;
+        use crate::state_machine::ClientNetState;
+        let pinged = "192.0.2.10 (client probe), 192.0.2.1 (gateway)";
+        let (sev, lines) = client_net_lines(ClientNetState::Ok, pinged, true);
+        assert_eq!((sev, lines), (Some(Sev::Good), vec![pinged.to_string()]));
+        // An outage: a warning, without the remedy for a gateway that
+        // never answers.
+        let (sev, lines) = client_net_lines(ClientNetState::NoAnswer, pinged, true);
+        assert_eq!(sev, Some(Sev::Warn));
+        let text = lines.join(" ");
+        assert!(text.contains("no answer to ping now"), "{text}");
+        assert!(text.contains("answered earlier since boot"), "{text}");
+        assert!(!text.contains("fix:"), "{text}");
+        // Never answered: the remedy, which depends on a probe being set.
+        let (sev, lines) = client_net_lines(ClientNetState::Silent, "192.0.2.1 (gateway)", false);
+        assert_eq!(sev, Some(Sev::Warn));
+        let text = lines.join(" ");
+        assert!(
+            text.contains("or since the daemon started watching"),
+            "{text}"
+        );
+        assert!(
+            text.contains("fix: Allow ICMP echo from both hosts"),
+            "{text}"
+        );
+        assert!(
+            text.contains("A ping target is not used for this check"),
+            "{text}"
+        );
+        let probed = client_net_lines(ClientNetState::Silent, pinged, true)
+            .1
+            .join(" ");
+        assert!(probed.contains("fix: Check the client probe"), "{probed}");
+        // Not watched long enough: a warning, not green.
+        let (sev, lines) = client_net_lines(ClientNetState::Waiting, pinged, true);
+        assert_eq!(sev, Some(Sev::Warn));
+        assert!(lines.join(" ").contains("no answer to ping yet"));
+        // Nothing known (daemon stopped): no marker at all.
+        let (sev, lines) = client_net_lines(ClientNetState::Unknown, pinged, true);
+        assert_eq!(sev, None);
+        assert!(lines.join(" ").contains("not known"));
+        // Under the 13 columns of the label and the gutter before it,
+        // nothing passes 80 columns.
+        for state in [
+            ClientNetState::Ok,
+            ClientNetState::NoAnswer,
+            ClientNetState::Silent,
+            ClientNetState::Waiting,
+            ClientNetState::Unknown,
+        ] {
+            for probe_set in [true, false] {
+                for line in client_net_lines(state, pinged, probe_set).1 {
+                    assert!(line.chars().count() + 18 <= 80, "{line}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_client_net_reasons_of_the_verdict() {
+        use super::client_net_headline;
+        use crate::state_machine::ClientNetState;
+        assert_eq!(client_net_headline(false, ClientNetState::Ok, true), None);
+        assert_eq!(
+            client_net_headline(false, ClientNetState::Unknown, false),
+            None
+        );
+        // Two lists that differ come first: they turn two checks off.
+        let mismatch = client_net_headline(true, ClientNetState::Silent, true).unwrap();
+        assert_eq!(
+            mismatch,
+            "the two hosts do not hold the same client probe list (see client net)"
+        );
+        let gw = client_net_headline(false, ClientNetState::Silent, false).unwrap();
+        assert!(
+            gw.starts_with("the default gateway has not answered ping since boot"),
+            "{gw}"
+        );
+        let both = client_net_headline(false, ClientNetState::Silent, true).unwrap();
+        assert!(
+            both.starts_with("neither the client probe nor the default gateway has answered"),
+            "{both}"
+        );
+        // The minute after a daemon restart reads the same, so the reason
+        // does not come and go.
+        assert_eq!(
+            client_net_headline(false, ClientNetState::Waiting, false),
+            Some(gw)
+        );
+        let now = client_net_headline(false, ClientNetState::NoAnswer, false).unwrap();
+        assert_eq!(
+            now,
+            "the default gateway does not answer ping now (see client net)"
+        );
+        let now = client_net_headline(false, ClientNetState::NoAnswer, true).unwrap();
+        assert_eq!(
+            now,
+            "neither the client probe nor the default gateway answers ping now (see client \
+             net)"
+        );
+    }
+
+    #[test]
+    fn the_client_net_reasons_come_after_every_other_reason() {
+        // A gateway that drops ping stays for as long as the network is
+        // what it is: it must not hide a degraded path, a fallback, a stale
+        // config or a missing kernel module.
+        let source = include_str!("cli.rs");
+        let code = &source[..source.find("\nmod tests {").unwrap()];
+        let reason = |needle: &str| code.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        let headline = reason(&["return client_net_", "headline("].concat());
+        for earlier in [
+            "replication on switch fallback",
+            "DRBD config file format v",
+            "installed kernel(s) without a DRBD module",
+            "no partition tiebreaker configured",
+        ] {
+            assert!(reason(earlier) < headline, "{earlier}");
+        }
+    }
 
     #[test]
     fn mgmt_reach_line_names_the_state() {

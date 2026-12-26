@@ -85,6 +85,9 @@ pub struct SetupParams {
     pub full_sync: bool,
     pub chap_password: Option<String>,
     pub ping_targets: Vec<IpAddr>,
+    /// Always-on addresses pinged beside the default gateway to tell whether
+    /// this host still reaches the client network (`client_probe`).
+    pub client_probes: Vec<std::net::Ipv4Addr>,
     /// Peer's IP on a back-to-back direct link (arbitrated mode). When set,
     /// DRBD is configured with two replication paths in active-backup mode:
     /// the direct link is the default active path (declared first, reconnects
@@ -157,6 +160,9 @@ pub(crate) fn equivalent_command(p: &SetupParams) -> String {
     for t in &p.ping_targets {
         cmd.push_str(&format!(" --ping-target {t}"));
     }
+    for t in &p.client_probes {
+        cmd.push_str(&format!(" --client-probe {t}"));
+    }
     if let Some(port) = p.drbd_port.filter(|port| *port != 7789) {
         cmd.push_str(&format!(" --drbd-port {port}"));
     }
@@ -175,6 +181,14 @@ pub(crate) fn equivalent_command(p: &SetupParams) -> String {
     cmd
 }
 
+/// The choices of this run that the second host must repeat.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct PeerCommandFlags {
+    pub full_sync: bool,
+    pub separate_network: bool,
+    pub no_tiebreaker: bool,
+}
+
 /// The command printed for the operator to run on the other host. It carries
 /// the choices that must match on both hosts, and every flag without which
 /// the other host would refuse a choice already made on this one. The
@@ -183,25 +197,27 @@ pub(crate) fn equivalent_command(p: &SetupParams) -> String {
 pub(crate) fn peer_setup_command(
     local_ip: IpAddr,
     chap_password: &str,
-    full_sync: bool,
     ping_targets: &[IpAddr],
+    client_probes: &[std::net::Ipv4Addr],
     local_direct: Option<IpAddr>,
-    separate_network: bool,
-    no_tiebreaker: bool,
+    flags: PeerCommandFlags,
 ) -> String {
     let mut cmd = format!("twinstor setup --peer-ip {local_ip} --chap-password {chap_password}");
-    if full_sync {
+    if flags.full_sync {
         cmd.push_str(" --full-sync");
     }
     for t in ping_targets {
         cmd.push_str(&format!(" --ping-target {t}"));
     }
+    for t in client_probes {
+        cmd.push_str(&format!(" --client-probe {t}"));
+    }
     if let Some(local_direct) = local_direct {
         cmd.push_str(&format!(" --direct-ip {local_direct}"));
-    } else if separate_network {
+    } else if flags.separate_network {
         cmd.push_str(&format!(" {}", crate::layout::SEPARATE_NETWORK_FLAG));
     }
-    if no_tiebreaker {
+    if flags.no_tiebreaker {
         cmd.push_str(" --allow-no-tiebreaker");
     }
     cmd
@@ -325,6 +341,34 @@ pub async fn run_setup(params: SetupParams) -> Result<()> {
             topology_mismatch(inh.arbitrated, inh.direct_ip, params.direct_ip, &peer_name)
         {
             return Err(refusal.into());
+        }
+    }
+    // The client-network probe is one list for both hosts: the second host
+    // takes the first one's. A list given here is checked before anything is
+    // written; an inherited one is kept even if it cannot be confirmed from
+    // this host, since two different lists are worse than one unconfirmed.
+    let client_probes = crate::client_probe::resolve_at_setup(
+        &params.client_probes,
+        inherited.as_ref().map(|inh| inh.client_probes.as_slice()),
+        &peer_name,
+    )
+    .map_err(anyhow::Error::msg)?;
+    let not_probes: Vec<IpAddr> = std::iter::once(params.peer_ip)
+        .chain(params.direct_ip)
+        .collect();
+    // A first-host run without the flag hands over the list this host
+    // already holds, so the second host does not end up without it.
+    let (client_probes, probe_source) = match (&inherited, client_probes.is_empty()) {
+        (Some(_), _) => (client_probes, ProbeSource::Inherited),
+        (None, false) => (client_probes, ProbeSource::Given),
+        (None, true) => (crate::client_probe::local(), ProbeSource::AlreadySet),
+    };
+    if !client_probes.is_empty()
+        && let Err(why) = crate::client_probe::validate(&client_probes, &not_probes).await
+    {
+        match client_probe_setup_outcome(probe_source, &why, &peer_name) {
+            Err(refusal) => anyhow::bail!("{refusal}"),
+            Ok(warning) => println!("  WARNING: {warning}"),
         }
     }
     // An accidental re-run on a working pair must stop before any file is
@@ -486,11 +530,14 @@ pub async fn run_setup(params: SetupParams) -> Result<()> {
     let peer_cmd = peer_setup_command(
         local_ip,
         &chap_password,
-        params.full_sync,
         &params.ping_targets,
+        &client_probes,
         direct.map(|(local_direct, _)| local_direct),
-        params.allow_separate_replication_network,
-        params.allow_no_tiebreaker,
+        PeerCommandFlags {
+            full_sync: params.full_sync,
+            separate_network: params.allow_separate_replication_network,
+            no_tiebreaker: params.allow_no_tiebreaker,
+        },
     );
 
     println!("TwinStor setup");
@@ -596,7 +643,27 @@ initiator_iqns = [{iqn_list}]
     let _ = std::fs::remove_file(crate::xapi::sr_uuid_path());
 
     write_ping_targets(&params.ping_targets).await?;
-    report_gateway_answer(direct.is_some(), !params.ping_targets.is_empty()).await;
+    // The second host holds exactly the first one's list, so a list left
+    // here by an earlier install goes when the first host has none. On the
+    // first host a run without the flag keeps what `twinstor client-probe`
+    // set.
+    if client_probe_file_follows(probe_source) {
+        crate::client_probe::store(&client_probes)
+            .await
+            .with_context(|| format!("writing {}", crate::client_probe::CLIENT_PROBE_PATH))?;
+    }
+    if !client_probes.is_empty() {
+        println!(
+            "  client probe: {} (pinged beside the default gateway)",
+            crate::client_probe::shown(&client_probes)
+        );
+        if client_probes.len() == 1 {
+            println!(
+                "  note: {}",
+                crate::client_probe::single_probe_cost(direct.is_some())
+            );
+        }
+    }
 
     // Arbitrated mode: record the peer's direct-link IP so the fence-peer
     // handler can tell a switch loss (peer still alive on the cable) from real
@@ -614,6 +681,14 @@ initiator_iqns = [{iqn_list}]
             let _ = tokio::fs::remove_file(DIRECT_PEER_PATH).await;
         }
     }
+    // After the direct-link record: the check of the other host's address
+    // reads it.
+    report_gateway_answer(
+        direct.is_some(),
+        !params.ping_targets.is_empty(),
+        &params.peer_ip.to_string(),
+    )
+    .await;
 
     // Backing-disk volatile write cache: must be off for write-completion
     // durability (the dom0 stack does not propagate guest flushes; see
@@ -815,6 +890,7 @@ initiator_iqns = [{iqn_list}]
             peer_ip: local_ip,
             direct_ip: direct.map(|(local_direct, _)| local_direct),
             ping_targets: params.ping_targets.clone(),
+            client_probes: client_probes.clone(),
             full_sync: params.full_sync,
             drbd_port: port,
             chap_user: chap_user.clone(),
@@ -1927,31 +2003,59 @@ pub(crate) async fn answers_ping(addr: &str) -> bool {
 }
 
 /// How to make the client network readable again when the gateway stays
-/// silent.
-pub(crate) const GATEWAY_SILENT_REMEDY: &str = "Allow ICMP echo from both hosts on the gateway.";
+/// silent. It says that a ping target does not do it: the two lists look
+/// alike and serve different checks.
+pub(crate) const GATEWAY_SILENT_REMEDY: &str = "Allow ICMP echo from both hosts on the gateway, or run `twinstor client-probe set <IP>` \
+     on each host with an always-on address on the gateway's network. A ping target is not \
+     used for this check; the same address can be both.";
+
+/// The same when a client probe is set and does not answer either.
+pub(crate) const PROBE_SILENT_REMEDY: &str = "Check the client probe and the gateway. `twinstor client-probe show` says what answers; \
+     `twinstor client-probe set <IP>` on each host names other addresses.";
+
+/// What a client network that never answers costs the isolation checks, in
+/// each mode. `probe_set`: a client probe is set, and a host whose list has
+/// not answered since it started watching decides nothing about isolation,
+/// so no host is stopped; with the gateway alone the checks act on "down".
+pub(crate) fn gateway_silent_mode_cost(arbitrated: bool, probe_set: bool) -> &'static str {
+    match (arbitrated, probe_set) {
+        (true, false) => {
+            "Without an answer: the two hosts cannot hold their VMs through a switch outage \
+             (pool HA may reboot both), a pool member that loses its switch link is not \
+             stopped (its VMs are not restarted on the other host), and the pool master is \
+             taken for isolated and stopped whenever the other host stops answering it over \
+             the gateway network while replication continues (the other host lost its switch \
+             link, or its address is not on that network): after 1 minute when it runs no VM, \
+             after 10 minutes with pool HA on when it runs some."
+        }
+        (true, true) => {
+            "Without an answer: the two hosts cannot hold their VMs through a switch outage \
+             (pool HA may reboot both), and a host that loses its switch link is not stopped \
+             (its VMs are not restarted on the other host)."
+        }
+        (false, _) => {
+            "Without an answer: a host that comes back disabled after a failure is not enabled \
+             again automatically."
+        }
+    }
+}
 
 /// What a silent default gateway costs in each mode: the daemon reads "this
 /// host still reaches the client network" from it, and the fence-peer
 /// handler probes it first. `only_tiebreaker`: no other ping target is
 /// configured.
 pub(crate) fn gateway_silent_cost(arbitrated: bool, only_tiebreaker: bool) -> String {
-    let mode = if arbitrated {
-        "While it stays silent: the two hosts cannot hold their VMs through a switch outage \
-         (pool HA may reboot both), a pool member that loses its switch link is not stopped (its \
-         VMs are not restarted on the other host), and if the other host's address is not on \
-         the gateway network the pool master is taken for isolated and stopped after 10 minutes."
-    } else {
-        "While it stays silent: a host that comes back disabled after a failure is not enabled \
-         again automatically, and the pool master is reported as isolated from its clients."
-    };
     let tiebreaker = if only_tiebreaker {
         "It is also the only tiebreaker target: on any replication loss both hosts freeze their \
          storage."
     } else {
-        "After a replication loss each host also waits a few seconds on it before it tries the \
-         other ping targets."
+        "After a replication loss each host also waits a few seconds for an answer before it \
+         tries the other ping targets."
     };
-    format!("{mode} {tiebreaker}")
+    format!(
+        "{} {tiebreaker}",
+        gateway_silent_mode_cost(arbitrated, false)
+    )
 }
 
 /// A default gateway that does not answer ping now, with its cost. One text
@@ -1964,35 +2068,190 @@ pub(crate) fn gateway_silent_text(gw: &str, arbitrated: bool, only_tiebreaker: b
     )
 }
 
-/// A default gateway that has not answered ping since the host booted, with
-/// its cost: the text of the daemon's alert.
+/// Since when a client network is called silent. The daemon knows what
+/// answered since it started watching: from boot, or from a later start or
+/// change of list when nothing was recorded before.
+pub(crate) const SILENT_SINCE: &str = "since boot (or since the daemon started watching it)";
+
+/// A client network that has not answered ping since the daemon started
+/// watching it (the default gateway, and the client probes when some are
+/// set), with its cost: the text of the daemon's alert. `gw` is `None` on a
+/// host with no default route.
 pub(crate) fn gateway_silent_since_boot_text(
-    gw: &str,
+    gw: Option<&str>,
+    probes: &str,
     arbitrated: bool,
     only_tiebreaker: bool,
 ) -> String {
-    format!(
-        "the default gateway ({gw}) has not answered ping since this host booted: it is down, \
-         or it drops ICMP echo from this host. TwinStor pings it to tell whether a host still \
-         reaches the client network. {}",
+    let subject = match (probes.is_empty(), gw) {
+        (true, gw) => format!(
+            "the default gateway ({}) has not answered ping {SILENT_SINCE}: it is down, or it \
+             drops ICMP echo from this host. TwinStor pings it",
+            gw.unwrap_or("none")
+        ),
+        (false, Some(gw)) => format!(
+            "neither the client probe ({probes}) nor the default gateway ({gw}) has answered \
+             ping {SILENT_SINCE}. TwinStor pings them"
+        ),
+        (false, None) => format!(
+            "the client probe ({probes}) has not answered ping {SILENT_SINCE}, and this host \
+             has no default gateway. TwinStor pings it"
+        ),
+    };
+    let cost = if probes.is_empty() {
         gateway_silent_cost(arbitrated, only_tiebreaker)
+    } else {
+        gateway_silent_mode_cost(arbitrated, true).to_string()
+    };
+    format!("{subject} to tell whether a host still reaches the client network. {cost}")
+}
+
+/// The fact setup prints on its own line when the gateway is silent, no
+/// client probe is set, and the other host's address is not reached over the
+/// gateway network (`why`): the pool master is then taken for isolated for
+/// as long as replication runs, not only when the other host loses a link.
+pub(crate) fn master_stop_expected_text(peer_ip: &str, why: &str) -> String {
+    format!(
+        "the other host's address ({peer_ip}) cannot be pinged over the gateway network \
+         ({why}). With a gateway that does not answer, the pool master is taken for isolated \
+         as soon as replication runs, and stopped: after 1 minute when it runs no VM, after 10 \
+         minutes with pool HA on when it runs some. Make the gateway answer or set a client \
+         probe before this pool carries VMs."
+    )
+}
+
+/// What setup prints about a default gateway that does not answer ping
+/// now, and whether it is the full warning (the cost of a gateway that
+/// never answers). With a client probe set, the probe is pinged beside it:
+/// a note. When the daemon saw the client network answer earlier since
+/// boot, this is an outage: a note too, without the cost of a gateway that
+/// never answers.
+pub(crate) fn silent_gateway_report(
+    gw: &str,
+    probe_set: bool,
+    answered_earlier: bool,
+    arbitrated: bool,
+    extra_targets: bool,
+) -> (bool, String) {
+    if probe_set {
+        return (
+            false,
+            format!(
+                "note: the default gateway ({gw}) does not answer ping from this host; the \
+                 client probe is pinged beside it."
+            ),
+        );
+    }
+    if answered_earlier {
+        return (
+            false,
+            format!(
+                "note: the default gateway ({gw}) does not answer ping now. It answered \
+                 earlier since boot, so this is an outage, or this host is cut off from it."
+            ),
+        );
+    }
+    (
+        true,
+        format!(
+            "WARNING: {} {GATEWAY_SILENT_REMEDY}",
+            gateway_silent_text(gw, arbitrated, !extra_targets)
+        ),
     )
 }
 
 /// Ping the default gateway and say what a silent one costs in the chosen
 /// mode: many gateways drop ICMP from servers, and nothing else reports it
-/// before the first incident.
-async fn report_gateway_answer(arbitrated: bool, extra_targets: bool) {
+/// before the first incident. `peer_ip` is the other host's address, for
+/// the arbitrated case where it is not on the gateway network.
+async fn report_gateway_answer(arbitrated: bool, extra_targets: bool, peer_ip: &str) {
     let Some(gw) = detect_default_gateway().await else {
         return;
     };
     if answers_ping(&gw).await {
         return;
     }
-    println!(
-        "  WARNING: {} {GATEWAY_SILENT_REMEDY}",
-        gateway_silent_text(&gw, arbitrated, !extra_targets)
+    let status = std::fs::read_to_string(crate::state_machine::CLIENT_NET_STATUS_PATH.as_str())
+        .unwrap_or_default();
+    let answered_earlier = matches!(
+        crate::state_machine::client_net_state(&status, crate::heal_state::unix_now()),
+        crate::state_machine::ClientNetState::Ok | crate::state_machine::ClientNetState::NoAnswer
     );
+    let (never_answers, text) = silent_gateway_report(
+        &gw,
+        !crate::client_probe::local().is_empty(),
+        answered_earlier,
+        arbitrated,
+        extra_targets,
+    );
+    println!("  {text}");
+    if never_answers
+        && arbitrated
+        && let Some(why) = crate::state_machine::peer_off_gateway_network(peer_ip).await
+    {
+        println!("  WARNING: {}", master_stop_expected_text(peer_ip, &why));
+    }
+}
+
+/// Where a client probe list comes from at setup, which decides what a list
+/// that fails its check does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProbeSource {
+    /// Given on this host (the flag, the wizard's answer).
+    Given,
+    /// The first host's list, taken by the second.
+    Inherited,
+    /// Set on this host before this run, and handed on by it.
+    AlreadySet,
+}
+
+/// What setup does with a client probe list that failed its check (`why`):
+/// `Err` stops setup before anything is written, `Ok` is a warning to print
+/// and the list is kept. A list given here is refused. The first host's
+/// list is kept on the second even when it cannot be confirmed from there:
+/// two different lists are worse than one unconfirmed, and a host whose
+/// list has not answered decides nothing about isolation. A list already
+/// set is kept too: setup did not choose it.
+pub(crate) fn client_probe_setup_outcome(
+    source: ProbeSource,
+    why: &crate::client_probe::Refusal,
+    peer_name: &str,
+) -> std::result::Result<String, String> {
+    match source {
+        ProbeSource::Given => Err(format!(
+            "{}. {}; or run setup without --client-probe.",
+            why.text(),
+            capitalized(&why.hint())
+        )),
+        ProbeSource::Inherited => Ok(format!(
+            "the client probe set on {peer_name} cannot be confirmed from this host: {}. It is \
+             kept so that both hosts hold the same list. Until one of its addresses answers \
+             from this host, this host takes no decision about a host cut off from the client \
+             network. Check it after setup with `twinstor client-probe show`.",
+            why.text()
+        )),
+        ProbeSource::AlreadySet => Ok(format!(
+            "the client probe already set on this host cannot be confirmed: {}. It is kept, \
+             and handed to {peer_name}. Check it with `twinstor client-probe show`, and change \
+             it on both hosts with `twinstor client-probe set`.",
+            why.text()
+        )),
+    }
+}
+
+/// Whether setup writes the client probe file: yes for a list given here
+/// and for the first host's list, an empty one included (the file is then
+/// removed); no for a list that is the file itself.
+pub(crate) fn client_probe_file_follows(source: ProbeSource) -> bool {
+    source != ProbeSource::AlreadySet
+}
+
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(c) => c.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
 }
 
 /// How many times to probe the peer's iSCSI target for the LUN before giving
@@ -2560,6 +2819,9 @@ pub struct SharedSetup {
     /// node's direct-link peer.
     pub direct_ip: Option<IpAddr>,
     pub ping_targets: Vec<IpAddr>,
+    /// The client-network probe list, which must be the same on both hosts.
+    /// Empty from a first node that has none or predates it.
+    pub client_probes: Vec<std::net::Ipv4Addr>,
     pub full_sync: bool,
     pub drbd_port: u16,
     pub chap_user: String,
@@ -2586,7 +2848,7 @@ impl SharedSetup {
             .join(",");
         let direct = self.direct_ip.map(|d| d.to_string()).unwrap_or_default();
         format!(
-            "v=1;arbitrated={};peer_ip={};direct_ip={};ping={};full_sync={};drbd_port={};chap_user={};publisher={};chap_check={}",
+            "v=1;arbitrated={};peer_ip={};direct_ip={};ping={};full_sync={};drbd_port={};chap_user={};publisher={};chap_check={};client_probe={}",
             self.arbitrated as u8,
             self.peer_ip,
             direct,
@@ -2596,6 +2858,7 @@ impl SharedSetup {
             self.chap_user,
             self.publisher_uuid,
             self.chap_check.as_deref().unwrap_or_default(),
+            crate::client_probe::canonical(&self.client_probes),
         )
     }
 
@@ -2624,11 +2887,18 @@ impl SharedSetup {
             Some(s) if !s.is_empty() => Some(s.parse().ok()?),
             _ => None,
         };
+        // Absent from an older first node: no probe. An entry that is not an
+        // IPv4 address is dropped, like a malformed line of the file.
+        let client_probes = map
+            .get("client_probe")
+            .map(|s| crate::client_probe::parse(&s.replace(',', "\n")))
+            .unwrap_or_default();
         Some(SharedSetup {
             arbitrated: map.get("arbitrated") == Some(&"1"),
             peer_ip: map.get("peer_ip")?.parse().ok()?,
             direct_ip,
             ping_targets,
+            client_probes,
             full_sync: map.get("full_sync") == Some(&"1"),
             drbd_port: map.get("drbd_port")?.parse().ok()?,
             chap_user: map.get("chap_user")?.to_string(),
@@ -3596,6 +3866,301 @@ mod tests {
         rig.set("ping_rc", "1");
         assert_eq!(rig.run(5), 1, "{}", rig.log());
         assert!(rig.marker().exists(), "an isolated node records its yield");
+    }
+
+    /// A `ping` for the rig that records its arguments and answers only
+    /// for `answering`.
+    fn recording_ping(rig: &FenceRig, answering: &str) -> std::path::PathBuf {
+        let calls = rig.root.join("state/ping.calls");
+        let p = rig.root.join("bin/ping");
+        std::fs::write(
+            &p,
+            format!(
+                "#!/bin/sh\nfor a; do t=$a; done\necho \"$*\" >> {}\n[ \"$t\" = \"{answering}\" ]\n",
+                calls.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        calls
+    }
+
+    #[test]
+    fn fence_peer_pings_the_client_probes_with_the_gateway() {
+        if !fence_rig_usable() {
+            return;
+        }
+        let rig = FenceRig::new("clientprobe");
+        let calls = recording_ping(&rig, "192.0.2.10");
+        // Only plain IPv4 lines count, each once, and nothing else in the
+        // file is ever run or pinged.
+        std::fs::write(
+            rig.root.join("etc/client-probe"),
+            "# beside the gateway\n192.0.2.10 # the switch\nnas.example\n$(touch pwned)\n\
+             192.0.2.10\n1.2.3.4.5\n-c 1000\n192.0.2.11",
+        )
+        .unwrap();
+        std::fs::write(
+            rig.root.join("etc/ping-targets"),
+            "192.0.2.10\n192.0.2.20\n",
+        )
+        .unwrap();
+        assert_eq!(rig.run(5), 4, "{}", rig.log());
+        // The probes and the gateway are one target; a ping target that is
+        // also a probe is not pinged a second time.
+        assert!(
+            rig.log()
+                .contains("targets=[192.0.2.10+192.0.2.11+127.0.0.253 192.0.2.20]"),
+            "{}",
+            rig.log()
+        );
+        assert!(
+            rig.log().contains("192.0.2.10 reachable -> exit 4"),
+            "{}",
+            rig.log()
+        );
+        // All three were pinged at the first step, the probes through the
+        // default route's device and the gateway as every version pings it.
+        // The answer ended the run: no further step, no ping target.
+        let pinged = std::fs::read_to_string(&calls).unwrap();
+        let mut first: Vec<&str> = pinged.lines().collect();
+        first.sort_unstable();
+        assert_eq!(
+            first,
+            [
+                "-c 1 -W 1 -I lo 192.0.2.10",
+                "-c 1 -W 1 -I lo 192.0.2.11",
+                "-c 1 -W 1 127.0.0.253",
+            ],
+            "{pinged}"
+        );
+        assert!(!rig.root.join("pwned").exists());
+        // The probes are one more way to answer, not the only one: when
+        // they fall silent the ping targets are still tried, and a node
+        // that reaches none of them yields as before.
+        let _ = std::fs::remove_file(&calls);
+        recording_ping(&rig, "192.0.2.20");
+        assert_eq!(rig.run(5), 4, "{}", rig.log());
+        let pinged = std::fs::read_to_string(&calls).unwrap();
+        assert!(pinged.contains("192.0.2.20"), "{pinged}");
+        assert!(
+            rig.log()
+                .contains("192.0.2.10, 192.0.2.11, 127.0.0.253 unreachable"),
+            "{}",
+            rig.log()
+        );
+        // Silent probes cost the steps of one target, not of three: each
+        // step pings the three addresses once.
+        for step in ["-c 1 -W 1", "-c 2 -W 1"] {
+            assert_eq!(
+                pinged
+                    .lines()
+                    .filter(|l| l.starts_with(step) && !l.ends_with("192.0.2.20"))
+                    .count(),
+                3,
+                "{step}: {pinged}"
+            );
+        }
+        let rig = FenceRig::new("clientprobe-none");
+        recording_ping(&rig, "none");
+        std::fs::write(rig.root.join("etc/client-probe"), "192.0.2.10\n").unwrap();
+        assert_eq!(rig.run(5), 1, "{}", rig.log());
+        // A file with nothing usable in it changes nothing.
+        let rig = FenceRig::new("clientprobe-junk");
+        std::fs::write(rig.root.join("etc/client-probe"), "garbage\n\n").unwrap();
+        std::fs::write(rig.root.join("etc/ping-targets"), "192.0.2.20\n").unwrap();
+        assert_eq!(rig.run(5), 4, "{}", rig.log());
+        assert!(
+            rig.log().contains("targets=[127.0.0.253 192.0.2.20]"),
+            "{}",
+            rig.log()
+        );
+    }
+
+    #[test]
+    fn fence_peer_without_a_client_probe_pings_as_every_version_does() {
+        if !fence_rig_usable() {
+            return;
+        }
+        // No probe file: the gateway, then the ping targets in the order of
+        // the file, a repeated address included, one ping at a time, with
+        // the steps and the options every version uses.
+        let sequence = |rig: &FenceRig, steps: &[&str]| {
+            let calls = recording_ping(rig, "none");
+            std::fs::write(
+                rig.root.join("etc/ping-targets"),
+                "127.0.0.253\n192.0.2.20 # the switch\n192.0.2.21",
+            )
+            .unwrap();
+            assert_eq!(rig.run(5), 1, "{}", rig.log());
+            assert!(
+                rig.log()
+                    .contains("targets=[127.0.0.253 127.0.0.253 192.0.2.20 192.0.2.21]"),
+                "{}",
+                rig.log()
+            );
+            let pinged = std::fs::read_to_string(&calls).unwrap();
+            let mut expected: Vec<String> = Vec::new();
+            for t in ["127.0.0.253", "127.0.0.253", "192.0.2.20", "192.0.2.21"] {
+                for step in steps {
+                    expected.push(format!("{step} {t}"));
+                }
+            }
+            // The direct-link address is pinged after the targets, to label
+            // the outcome.
+            let targets: Vec<&str> = pinged
+                .lines()
+                .filter(|l| !l.ends_with("127.0.0.250"))
+                .collect();
+            assert_eq!(targets, expected, "{pinged}");
+            assert!(!pinged.contains("-I"), "{pinged}");
+        };
+        sequence(
+            &FenceRig::new("noprobe-sequence"),
+            &["-c 1 -W 1", "-c 2 -W 1"],
+        );
+        // With I/O frozen (a direct link), the third step.
+        let rig = FenceRig::new("noprobe-sequence-frozen");
+        std::fs::write(rig.root.join("etc/direct-peer"), "127.0.0.250\n").unwrap();
+        sequence(&rig, &["-c 1 -W 1", "-c 2 -W 1", "-c 4 -i 0.5 -W 1"]);
+    }
+
+    #[test]
+    fn the_handler_reads_the_client_probe_file_as_the_daemon_does() {
+        if !fence_rig_usable() {
+            return;
+        }
+        let script = static_artifacts()
+            .into_iter()
+            .find(|(p, _)| p.ends_with("twinstor-fence-peer.sh"))
+            .unwrap()
+            .1;
+        let begin = script.find("# client-probe parse: begin").unwrap();
+        let end = script.find("# client-probe parse: end").unwrap();
+        let dir = crate::heal_state::test_tmp_dir()
+            .join(format!("twinstor-test-probe-parse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let driver = dir.join("parse.sh");
+        std::fs::write(
+            &driver,
+            format!("ETC=$1\n{}\necho \"$PROBE_LIST\"\n", &script[begin..end]),
+        )
+        .unwrap();
+        let handler = |locale: &str| -> Vec<String> {
+            let out = std::process::Command::new("bash")
+                .arg(&driver)
+                .arg(&dir)
+                .env("LC_ALL", locale)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout)
+                .split_whitespace()
+                .map(str::to_string)
+                .collect()
+        };
+        // No file: no probe.
+        assert!(handler("C").is_empty());
+        let many_comments = format!("{}192.0.2.10\n", "# comment\n".repeat(64));
+        let just_in_time = format!("{}192.0.2.10\n", "# comment\n".repeat(63));
+        let padded = |n: usize| format!("192.0.2.10{}# {}\n", " ".repeat(n), "x".repeat(400));
+        let (padded_in, padded_out) = (padded(246), padded(247));
+        let files: Vec<&[u8]> = vec![
+            b"",
+            b"\n\n",
+            b"192.0.2.10\n",
+            b"192.0.2.10",
+            b"192.0.2.10\n192.0.2.11",
+            b"# the firewall\n192.0.2.10\n\n  192.0.2.11  # the switch\n",
+            b"192.0.2.10\r\n192.0.2.11\r\n",
+            b"\t192.0.2.10\t\r\n",
+            b"\r192.0.2.10\n \r\t192.0.2.11 \t\r \n",
+            b"192.0.2.10#x\n#192.0.2.11\n",
+            b"192.0.2.010\n192.0.2.\n.192.0.2.1\n192.0.2\n192.0.2.1.1\n192..2.1\n",
+            b"192.0. 2.1\n192.0.2.1 192.0.2.2\n192.0.2.1,192.0.2.2\n",
+            b"256.0.0.1\n1.2.3.256\n1.2.3.1000\n0001.2.3.4\n00.0.0.1\n",
+            b"0.0.0.0\n255.255.255.255\n1.2.3.4\n10.0.0.01\n",
+            b"192.0.2.1\n192.0.2.1\nx\n192.0.2.2\n192.0.2.2\n192.0.2.3\n192.0.2.4\n",
+            b"192.0.2.4\n192.0.2.3\n192.0.2.2\n192.0.2.1\n192.0.2.4\n",
+            b"nas.example\n$(touch pwned)\n`touch pwned`\n-c 1000\n*\n?.?.?.?\n[0-9].1.1.1\n",
+            b"192.0.2.10\\\n192.0.2.11\\\n",
+            b"+1.2.3.4\n-1.2.3.4\n1.2.3.4-\n0x7f.0.0.1\n1e1.0.0.1\n",
+            b"192.0.2.10\x00\n19\x002.0.2.11\n",
+            b"192.0.2.\xff10\n192.0.2.11 # caf\xe9\n\xc3\xa9 192.0.2.12\n",
+            "١٩٢.0.2.1\n1².0.2.1\n192.0.2.10 # été\n192.0.2.11\u{a0}\n".as_bytes(),
+            many_comments.as_bytes(),
+            just_in_time.as_bytes(),
+            padded_in.as_bytes(),
+            padded_out.as_bytes(),
+        ];
+        for (i, bytes) in files.iter().enumerate() {
+            std::fs::write(dir.join("client-probe"), bytes).unwrap();
+            let daemon: Vec<String> = crate::client_probe::parse(&String::from_utf8_lossy(bytes))
+                .iter()
+                .map(|p| p.to_string())
+                .collect();
+            for locale in ["C", "C.UTF-8", "en_US.UTF-8"] {
+                assert_eq!(
+                    handler(locale),
+                    daemon,
+                    "file {i} ({locale}): {:?}",
+                    String::from_utf8_lossy(bytes)
+                );
+            }
+        }
+        // A NUL anywhere in the file: no list on either side, whatever the
+        // rest says.
+        for bytes in [
+            &b"192.0.2.10\n\x00"[..],
+            b"\x00192.0.2.10\n",
+            b"192.0.2.10\n192.0.2.11\x00",
+        ] {
+            std::fs::write(dir.join("client-probe"), bytes).unwrap();
+            assert!(handler("C").is_empty(), "{bytes:?}");
+            assert!(crate::client_probe::parse(&String::from_utf8_lossy(bytes)).is_empty());
+        }
+        // The corpus is not all refusals.
+        std::fs::write(dir.join("client-probe"), files[5]).unwrap();
+        assert_eq!(handler("C"), ["192.0.2.10", "192.0.2.11"]);
+        assert!(!dir.join("pwned").exists());
+    }
+
+    #[test]
+    fn the_handoff_carries_the_client_probe_and_older_nodes_ignore_it() {
+        use super::SharedSetup;
+        let s = SharedSetup {
+            arbitrated: true,
+            peer_ip: "192.0.2.133".parse().unwrap(),
+            direct_ip: Some("10.99.99.1".parse().unwrap()),
+            ping_targets: vec![],
+            client_probes: vec!["192.0.2.11".parse().unwrap(), "192.0.2.10".parse().unwrap()],
+            full_sync: false,
+            drbd_port: 7789,
+            chap_user: "twinstor".into(),
+            publisher_uuid: "u".into(),
+            chap_check: None,
+        };
+        let line = s.encode();
+        // An added key at the end: the format stays v=1.
+        assert!(line.starts_with("v=1;"), "{line}");
+        assert!(
+            line.ends_with(";client_probe=192.0.2.10,192.0.2.11"),
+            "{line}"
+        );
+        let back = SharedSetup::decode(&line).unwrap();
+        assert_eq!(
+            crate::client_probe::canonical(&back.client_probes),
+            "192.0.2.10,192.0.2.11"
+        );
+        // A handoff from a first node without the key, and one with an entry
+        // that is not an address: no probe, the rest still read.
+        let older = line.rsplit_once(";client_probe=").unwrap().0;
+        assert!(SharedSetup::decode(older).unwrap().client_probes.is_empty());
+        let junk = format!("{older};client_probe=nas.example");
+        assert!(SharedSetup::decode(&junk).unwrap().client_probes.is_empty());
     }
 
     #[test]
@@ -5195,6 +5760,18 @@ mod tests {
             arb.contains("switch outage") && arb.contains("pool member"),
             "{arb}"
         );
+        // The stop of the master, as the code decides it: whenever the
+        // other host stops answering over the gateway network, with both
+        // waits, and pool HA only where it is needed.
+        assert!(
+            arb.contains("whenever the other host stops answering it over the gateway network"),
+            "{arb}"
+        );
+        assert!(
+            arb.contains("after 1 minute when it runs no VM")
+                && arb.contains("after 10 minutes with pool HA on when it runs some"),
+            "{arb}"
+        );
         assert!(arb.contains("other ping targets") && !arb.contains("only tiebreaker"));
         let fs = super::gateway_silent_text("192.0.2.1", false, true);
         assert!(fs.contains("not enabled again automatically"), "{fs}");
@@ -5209,6 +5786,96 @@ mod tests {
                 "one plain paragraph: {t}"
             );
         }
+        // With a client probe set, a host whose list has not answered
+        // decides nothing: no host is stopped, and the text does not say so.
+        let probed = super::gateway_silent_mode_cost(true, true);
+        assert!(probed.contains("switch outage") && !probed.contains("taken for isolated"));
+        // The remedy says a ping target does not do it.
+        assert!(super::GATEWAY_SILENT_REMEDY.contains("A ping target is not used for this check"));
+    }
+
+    #[test]
+    fn the_alert_text_names_what_is_pinged() {
+        let gw = super::gateway_silent_since_boot_text(Some("192.0.2.1"), "", true, false);
+        assert!(gw.starts_with("the default gateway (192.0.2.1) has not answered ping since"));
+        assert!(gw.contains("taken for isolated"), "{gw}");
+        let both =
+            super::gateway_silent_since_boot_text(Some("192.0.2.1"), "192.0.2.10", true, true);
+        assert!(both.starts_with("neither the client probe (192.0.2.10) nor the default"));
+        assert!(!both.contains("taken for isolated"), "{both}");
+        assert!(!both.contains("only tiebreaker"), "{both}");
+        // Probes set and no default route: still a text.
+        let alone = super::gateway_silent_since_boot_text(None, "192.0.2.10", false, false);
+        assert!(
+            alone.contains("this host has no default gateway"),
+            "{alone}"
+        );
+        for t in [&gw, &both, &alone] {
+            assert!(t.contains("or since the daemon started watching"), "{t}");
+        }
+    }
+
+    #[test]
+    fn setup_reports_a_silent_gateway_for_what_it_is() {
+        // Never answered, no probe: the warning with its cost and remedy.
+        let (warning, text) = super::silent_gateway_report("192.0.2.1", false, false, true, true);
+        assert!(warning && text.starts_with("WARNING: the default gateway (192.0.2.1)"));
+        assert!(text.contains("Without an answer") && text.contains("client-probe set"));
+        // A client probe is pinged beside it: a note.
+        let (warning, text) = super::silent_gateway_report("192.0.2.1", true, false, true, true);
+        assert!(!warning && text.starts_with("note:") && !text.contains("Without an answer"));
+        // It answered earlier since boot: an outage, not a configuration.
+        let (warning, text) = super::silent_gateway_report("192.0.2.1", false, true, true, true);
+        assert!(
+            !warning && text.contains("answered earlier since boot"),
+            "{text}"
+        );
+        assert!(!text.contains("Without an answer"), "{text}");
+        // The other host's address off the gateway network is a fact of
+        // its own.
+        let fact = super::master_stop_expected_text("10.0.0.2", "no route to the peer address");
+        assert!(fact.contains("10.0.0.2") && fact.contains("as soon as replication runs"));
+    }
+
+    #[test]
+    fn a_client_probe_that_fails_its_check_stops_setup_only_when_given_here() {
+        use super::{ProbeSource, client_probe_setup_outcome};
+        use crate::client_probe::Refusal;
+        let why = Refusal::Address {
+            probe: "192.0.2.10".parse().unwrap(),
+            why: "it does not answer ping from this host".into(),
+        };
+        // Given on this host: refused before anything is written.
+        let refused = client_probe_setup_outcome(ProbeSource::Given, &why, "node-a").unwrap_err();
+        assert!(
+            refused.starts_with("192.0.2.10 cannot stand for the client network"),
+            "{refused}"
+        );
+        assert!(
+            refused.contains("physical device outside the pool"),
+            "{refused}"
+        );
+        assert!(refused.contains("without --client-probe"), "{refused}");
+        // The first host's list: kept, with what it means for this host.
+        let kept = client_probe_setup_outcome(ProbeSource::Inherited, &why, "node-a").unwrap();
+        assert!(kept.contains("set on node-a cannot be confirmed"), "{kept}");
+        assert!(kept.contains("takes no decision"), "{kept}");
+        // Already set here: kept and handed on, the address named.
+        let kept = client_probe_setup_outcome(ProbeSource::AlreadySet, &why, "node-b").unwrap();
+        assert!(
+            kept.contains("192.0.2.10") && kept.contains("handed to node-b"),
+            "{kept}"
+        );
+        // The pool database did not answer: the same branches, its own hint.
+        let db = Refusal::PoolUnreadable("xe timed out".into());
+        let refused = client_probe_setup_outcome(ProbeSource::Given, &db, "node-a").unwrap_err();
+        assert!(refused.contains("`xe host-list`"), "{refused}");
+        assert!(client_probe_setup_outcome(ProbeSource::Inherited, &db, "node-a").is_ok());
+        // The second host's file follows the first host's list, an empty
+        // one included; a list already set is not rewritten.
+        assert!(super::client_probe_file_follows(ProbeSource::Inherited));
+        assert!(super::client_probe_file_follows(ProbeSource::Given));
+        assert!(!super::client_probe_file_follows(ProbeSource::AlreadySet));
     }
 
     #[test]
@@ -5218,6 +5885,7 @@ mod tests {
             peer_ip: ip("192.0.2.20"),
             direct_ip: None,
             ping_targets: vec![ip("192.0.2.1"), ip("192.0.2.2")],
+            client_probes: vec!["192.0.2.10".parse().unwrap(), "192.0.2.11".parse().unwrap()],
             full_sync: false,
             drbd_port: 7789,
             chap_user: "twinstor".to_string(),
@@ -5234,6 +5902,7 @@ mod tests {
             peer_ip: ip("10.0.0.1"),
             direct_ip: Some(ip("198.51.100.1")),
             ping_targets: vec![],
+            client_probes: vec![],
             full_sync: true,
             drbd_port: 7790,
             chap_user: "twinstor".to_string(),
@@ -5991,6 +6660,7 @@ mod setup_flow_tests {
             full_sync: false,
             chap_password: chap.map(String::from),
             ping_targets: vec!["192.0.2.250".parse().unwrap()],
+            client_probes: vec!["192.0.2.10".parse().unwrap()],
             direct_ip: direct.map(|d| d.parse().unwrap()),
             allow_separate_replication_network: false,
             allow_no_tiebreaker: false,
@@ -6005,7 +6675,7 @@ mod setup_flow_tests {
         assert_eq!(
             equivalent_command(&params(Some("10.99.99.2"), None)),
             "twinstor setup --peer-ip 192.0.2.12 --backing-device /dev/disk/by-id/wwn-0x5000 \
-             --direct-ip 10.99.99.2 --ping-target 192.0.2.250 --yes"
+             --direct-ip 10.99.99.2 --ping-target 192.0.2.250 --client-probe 192.0.2.10 --yes"
         );
         let mut p = params(None, Some("Xy12"));
         p.full_sync = true;
@@ -6014,7 +6684,8 @@ mod setup_flow_tests {
         assert_eq!(
             equivalent_command(&p),
             "twinstor setup --peer-ip 192.0.2.12 --backing-device /dev/disk/by-id/wwn-0x5000 \
-             --ping-target 192.0.2.250 --drbd-port 7790 --full-sync --chap-password \
+             --ping-target 192.0.2.250 --client-probe 192.0.2.10 --drbd-port 7790 --full-sync \
+             --chap-password \
              '<the CHAP password the first host printed>' --allow-no-tiebreaker --yes"
         );
         assert!(
@@ -6032,25 +6703,91 @@ mod setup_flow_tests {
     }
 
     #[test]
+    fn the_peer_command_carries_the_client_probes() {
+        let local: IpAddr = "192.0.2.1".parse().unwrap();
+        let probes: Vec<std::net::Ipv4Addr> =
+            vec!["192.0.2.10".parse().unwrap(), "192.0.2.11".parse().unwrap()];
+        let cmd = peer_setup_command(
+            local,
+            "Xy12",
+            &[],
+            &probes,
+            None,
+            PeerCommandFlags {
+                full_sync: false,
+                separate_network: false,
+                no_tiebreaker: false,
+            },
+        );
+        assert!(cmd.contains(" --client-probe 192.0.2.10 --client-probe 192.0.2.11"));
+        let none = peer_setup_command(
+            local,
+            "Xy12",
+            &[],
+            &[],
+            None,
+            PeerCommandFlags {
+                full_sync: false,
+                separate_network: false,
+                no_tiebreaker: false,
+            },
+        );
+        assert!(!none.contains("--client-probe"));
+    }
+
+    #[test]
     fn the_second_host_command_carries_every_choice_it_would_refuse_without() {
         let local: IpAddr = "192.0.2.11".parse().unwrap();
         let targets: Vec<IpAddr> = vec!["192.0.2.250".parse().unwrap()];
         // Fate-shared, nothing special.
         assert_eq!(
-            peer_setup_command(local, "Xy12", false, &targets, None, false, false),
+            peer_setup_command(
+                local,
+                "Xy12",
+                &targets,
+                &[],
+                None,
+                PeerCommandFlags {
+                    full_sync: false,
+                    separate_network: false,
+                    no_tiebreaker: false
+                }
+            ),
             "twinstor setup --peer-ip 192.0.2.11 --chap-password Xy12 --ping-target 192.0.2.250"
         );
         // The override is repeated whenever it was given, whatever this
         // host's routes said.
         assert_eq!(
-            peer_setup_command(local, "Xy12", true, &targets, None, true, true),
+            peer_setup_command(
+                local,
+                "Xy12",
+                &targets,
+                &[],
+                None,
+                PeerCommandFlags {
+                    full_sync: true,
+                    separate_network: true,
+                    no_tiebreaker: true
+                }
+            ),
             "twinstor setup --peer-ip 192.0.2.11 --chap-password Xy12 --full-sync \
              --ping-target 192.0.2.250 --allow-separate-replication-network \
              --allow-no-tiebreaker"
         );
         // Arbitrated: this host's end of the direct link, and no override.
         let direct: IpAddr = "10.99.99.1".parse().unwrap();
-        let cmd = peer_setup_command(local, "Xy12", false, &[], Some(direct), true, false);
+        let cmd = peer_setup_command(
+            local,
+            "Xy12",
+            &[],
+            &[],
+            Some(direct),
+            PeerCommandFlags {
+                full_sync: false,
+                separate_network: true,
+                no_tiebreaker: false,
+            },
+        );
         assert_eq!(
             cmd,
             "twinstor setup --peer-ip 192.0.2.11 --chap-password Xy12 --direct-ip 10.99.99.1"

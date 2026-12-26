@@ -2,6 +2,7 @@ mod advertise;
 mod arbitration;
 mod autostart;
 mod cli;
+mod client_probe;
 mod cmd;
 mod config;
 mod diagnostics;

@@ -1543,6 +1543,100 @@ fn p2p_collision(existing: &[Ipv4Addr], local: Ipv4Addr) -> Option<Ipv4Addr> {
         .find(|a| (u32::from(*a) & !0b11) == net)
 }
 
+/// Ask for client probes beside a default gateway (`gateway`) that does not
+/// answer ping. Every address is checked before it is accepted
+/// (`client_probe::validate`), and an empty answer is "none". A host that
+/// already holds a list (`existing`) keeps it: setup hands it on.
+async fn ask_client_probes(
+    gateway: &str,
+    arbitrated: bool,
+    not_probes: &[IpAddr],
+    existing: &[Ipv4Addr],
+) -> Result<Vec<Ipv4Addr>> {
+    if !existing.is_empty() {
+        println!(
+            "\nThe default gateway ({gateway}) does not answer ping from this host.\n\
+             Keeping the client probe already set on this host: {}.",
+            crate::client_probe::shown(existing)
+        );
+        return Ok(Vec::new());
+    }
+    println!(
+        "\n{}",
+        crate::client_probe::wizard_question(gateway, arbitrated)
+    );
+    loop {
+        let answer = ask(
+            "Client probes, separated by spaces or commas (Enter for none)",
+            Some(""),
+        )?;
+        match crate::client_probe::parse_answer(&answer) {
+            Err(bad) => println!("  not an IPv4 address: {bad}"),
+            Ok(list) if list.is_empty() => return Ok(list),
+            Ok(list) => match crate::client_probe::validate(&list, not_probes).await {
+                Ok(()) => {
+                    if list.len() == 1 {
+                        println!(
+                            "  note: {}",
+                            crate::client_probe::single_probe_cost(arbitrated)
+                        );
+                    }
+                    return Ok(list);
+                }
+                Err(why) => println!("  {}; {}", why.text(), why.hint()),
+            },
+        }
+    }
+}
+
+/// What the wizard adds to the tiebreaker question when the gateway does
+/// not answer ping: with client probes, that they are tried first; with
+/// none, that the gateway alone decides nothing.
+fn silent_gateway_tiebreaker_note(have_probe: bool) -> &'static str {
+    if have_probe {
+        "The gateway does not answer ping from this host: the client probes are tried\n\
+         first, with it."
+    } else {
+        "The gateway does not answer ping from this host: as the only tiebreaker it\n\
+         decides nothing. Name at least one always-on address here."
+    }
+}
+
+/// Remove from `targets` the ping targets that setup would refuse in
+/// fate-shared mode, and return one line per removed address for the
+/// operator.
+fn drop_objected_targets(
+    targets: &mut Vec<IpAddr>,
+    objections: &[(IpAddr, String)],
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    for (target, why) in objections {
+        if targets.contains(target) {
+            targets.retain(|t| t != target);
+            notes.push(format!(
+                "  ignoring {target}: a ping target must be on the network to the other\n\
+                 \x20 host, or behind its gateway.\n\
+                 \x20 It {why}."
+            ));
+        }
+    }
+    notes
+}
+
+/// Whether to warn, once, before accepting a gateway that does not answer
+/// ping as the only tiebreaker: no client probe, no ping target. The
+/// operator gets one more chance to name an address; a second empty answer
+/// is accepted.
+fn silent_gateway_alone(silent: bool, have_probe: bool, no_targets: bool, warned: bool) -> bool {
+    silent && !have_probe && no_targets && !warned
+}
+
+const SILENT_GATEWAY_ALONE_WARNING: &str = "\
+  WARNING: the gateway does not answer ping and nothing else is named. With it
+  as the only tiebreaker, both hosts freeze their storage on any replication
+  loss, and neither serves until they see each other again.
+  Enter an always-on address now, or press Enter again to continue without.";
+
 /// This host's configured IPv4 addresses, parsed from `ip -4 -o addr show`.
 async fn host_ipv4_addrs() -> Vec<Ipv4Addr> {
     let out = cmd_output("ip", &["-4", "-o", "addr", "show"])
@@ -3313,6 +3407,25 @@ pub async fn run() -> Result<Option<SetupParams>> {
         let chap = crate::setup::normalize_chap_paste(&chap);
         if chap.is_empty() { None } else { Some(chap) }
     };
+    // The gateway is pinged before the tiebreaker question. When it does not
+    // answer, the client probes are asked first: they are one list for both
+    // hosts (the second host takes the first one's), and they are tried
+    // first as tiebreaker too.
+    let silent_gateway: Option<String> = match crate::setup::detect_default_gateway().await {
+        Some(gw) if inherited.is_none() && !crate::setup::answers_ping(&gw).await => Some(gw),
+        _ => None,
+    };
+    let existing_probes = crate::client_probe::local();
+    let client_probes: Vec<Ipv4Addr> = match (&inherited, &silent_gateway) {
+        (Some(inh), _) => inh.client_probes.clone(),
+        (None, Some(gw)) => {
+            let mut not_probes = vec![peer_ip];
+            not_probes.extend(direct_ip);
+            ask_client_probes(gw, direct_ip.is_some(), &not_probes, &existing_probes).await?
+        }
+        (None, None) => Vec::new(),
+    };
+    let have_probe = !client_probes.is_empty() || !existing_probes.is_empty();
     let mut allow_no_tiebreaker = false;
     let ping_targets: Vec<IpAddr> = if let Some(inh) = &inherited {
         // Cluster-shared choice made on the first node. If it accepted a
@@ -3334,8 +3447,8 @@ pub async fn run() -> Result<Option<SetupParams>> {
             Some(gw) => println!(
                 "\nIf the two hosts lose sight of each other, each pings the gateway ({gw}) to\n\
                  decide which one keeps running (the tiebreaker). You can add other always-on\n\
-                 addresses on this network (a switch, a second router). Do not enter the\n\
-                 other host's addresses."
+                 addresses on the gateway's network (a switch, a second router). Do not\n\
+                 enter the other host's addresses."
             ),
             None => println!(
                 "\nWARNING: no default gateway detected. If the two hosts lose sight of each\n\
@@ -3346,6 +3459,10 @@ pub async fn run() -> Result<Option<SetupParams>> {
                  addresses."
             ),
         }
+        if silent_gateway.is_some() {
+            println!("{}", silent_gateway_tiebreaker_note(have_probe));
+        }
+        let mut warned_silent_gateway = false;
         // Addresses that prove nothing about this host's reach: the other
         // host's (it may be the one cut off), the direct link's, and this
         // host's own.
@@ -3360,10 +3477,10 @@ pub async fn run() -> Result<Option<SetupParams>> {
         let mut targets = Vec::new();
         loop {
             let prompt = if gateway.is_some() {
-                "Other always-on addresses, separated by spaces (Enter to skip)"
+                "Other always-on addresses, separated by spaces or commas (Enter to skip)"
             } else {
-                "Always-on local IPs to probe, space-separated (required here; or type \
-                 'no-tiebreaker' to accept freeze-on-disconnect)"
+                "Always-on local IPs to probe, separated by spaces or commas (required here; \
+                 or type 'no-tiebreaker' to accept freeze-on-disconnect)"
             };
             let ping_raw = ask(prompt, Some(""))?;
             if gateway.is_none() && ping_raw.trim() == "no-tiebreaker" {
@@ -3375,7 +3492,7 @@ pub async fn run() -> Result<Option<SetupParams>> {
                 allow_no_tiebreaker = true;
                 break;
             }
-            for t in ping_raw.split_whitespace() {
+            for t in ping_raw.split([',', ' ', '\t']).filter(|t| !t.is_empty()) {
                 match t.parse::<IpAddr>() {
                     Ok(ip) if not_targets.contains(&ip) => println!(
                         "  ignoring {ip}: it belongs to one of the two hosts or the direct link, \
@@ -3384,6 +3501,30 @@ pub async fn run() -> Result<Option<SetupParams>> {
                     Ok(ip) => targets.push(ip),
                     Err(_) => println!("  ignoring invalid IP: {t}"),
                 }
+            }
+            // In fate-shared mode a ping target that can answer while the
+            // network to the other host is down lets both hosts keep
+            // serving. Say so here; setup would refuse it at the very end.
+            // A layout kept by the typed confirmation is past that check.
+            if direct_ip.is_none() && !separate_network {
+                let objections = crate::layout::ping_target_objections(peer_ip, &targets).await;
+                let notes = drop_objected_targets(&mut targets, &objections);
+                if !notes.is_empty() {
+                    for note in notes {
+                        println!("{note}");
+                    }
+                    continue;
+                }
+            }
+            if silent_gateway_alone(
+                silent_gateway.is_some(),
+                have_probe,
+                targets.is_empty(),
+                warned_silent_gateway,
+            ) {
+                println!("{SILENT_GATEWAY_ALONE_WARNING}");
+                warned_silent_gateway = true;
+                continue;
             }
             if gateway.is_some() || !targets.is_empty() {
                 break;
@@ -3421,6 +3562,16 @@ pub async fn run() -> Result<Option<SetupParams>> {
         "  ping:    {}",
         ping_summary(&ping_targets, allow_no_tiebreaker)
     );
+    if have_probe {
+        println!(
+            "  probes:  {} (client probes, pinged beside the gateway)",
+            crate::client_probe::shown(if client_probes.is_empty() {
+                &existing_probes
+            } else {
+                &client_probes
+            })
+        );
+    }
     let params = SetupParams {
         peer_ip,
         backing_device: Some(backing_device),
@@ -3429,6 +3580,7 @@ pub async fn run() -> Result<Option<SetupParams>> {
         full_sync,
         chap_password,
         ping_targets,
+        client_probes,
         direct_ip,
         allow_separate_replication_network: separate_network,
         allow_no_tiebreaker,
@@ -3568,6 +3720,28 @@ mod tests {
     }
 
     #[test]
+    fn a_silent_gateway_left_as_the_only_tiebreaker_is_warned_about_once() {
+        // Silent gateway, no client probe, no ping target: warn and ask
+        // again; the second empty answer is accepted.
+        assert!(silent_gateway_alone(true, false, true, false));
+        assert!(!silent_gateway_alone(true, false, true, true));
+        // Something else is named, or the gateway answers: nothing to say.
+        assert!(!silent_gateway_alone(true, true, true, false));
+        assert!(!silent_gateway_alone(true, false, false, false));
+        assert!(!silent_gateway_alone(false, false, true, false));
+        assert!(SILENT_GATEWAY_ALONE_WARNING.contains("both hosts freeze their storage"));
+        assert!(silent_gateway_tiebreaker_note(true).contains("tried\nfirst"));
+        assert!(silent_gateway_tiebreaker_note(false).contains("decides nothing"));
+        for text in [
+            SILENT_GATEWAY_ALONE_WARNING,
+            silent_gateway_tiebreaker_note(true),
+            silent_gateway_tiebreaker_note(false),
+        ] {
+            assert!(text.lines().all(|l| l.chars().count() <= 80), "{text}");
+        }
+    }
+
+    #[test]
     fn the_summary_shows_the_tiebreakers_actually_chosen() {
         assert_eq!(ping_summary(&[], false), "the default gateway");
         assert_eq!(ping_summary(&[], true), "none (no tiebreaker accepted)");
@@ -3575,6 +3749,23 @@ mod tests {
             ping_summary(&[ip("192.0.2.250"), ip("192.0.2.251")], false),
             "the default gateway, and 192.0.2.250, 192.0.2.251"
         );
+    }
+
+    #[test]
+    fn an_objected_ping_target_is_dropped_and_named() {
+        let good: IpAddr = "192.0.2.10".parse().unwrap();
+        let bad: IpAddr = "198.51.100.7".parse().unwrap();
+        let mut targets = vec![good, bad];
+        let objections = vec![(bad, "leaves by xenbr2".to_string())];
+        let notes = drop_objected_targets(&mut targets, &objections);
+        assert_eq!(targets, vec![good]);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("198.51.100.7"));
+        assert!(notes[0].contains("leaves by xenbr2"));
+        assert!(notes[0].lines().all(|l| l.len() <= 80));
+        // Nothing objected: nothing removed, nothing said.
+        assert!(drop_objected_targets(&mut targets, &[]).is_empty());
+        assert_eq!(targets, vec![good]);
     }
 
     #[test]

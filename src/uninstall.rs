@@ -242,6 +242,8 @@ pub async fn run_uninstall(skip_confirm: bool, keep_data: bool, force: bool) -> 
     for path in [
         CONFIG_PATH,
         "/etc/twinstor/ping-targets",
+        crate::client_probe::CLIENT_PROBE_PATH,
+        &crate::client_probe::temp_path(),
         "/etc/twinstor/direct-peer",
         &format!("{DRBD_CONF_DIR}/{res}.res"),
         "/usr/lib/drbd/twinstor-fence-peer.sh",
@@ -337,6 +339,13 @@ pub async fn run_uninstall(skip_confirm: bool, keep_data: bool, force: bool) -> 
         }
     } else if !keep_data {
         println!("  kept /var/lib/twinstor and /run/twinstor: the backing device was not wiped");
+    }
+    // What the daemon recorded about the client network describes the
+    // network and this boot, not the data: it goes with or without a wipe.
+    for path in crate::state_machine::client_net_run_files() {
+        if std::fs::remove_file(&path).is_ok() {
+            println!("  removed {path}");
+        }
     }
     // Remove config dir if empty
     let _ = std::fs::remove_dir("/etc/twinstor");

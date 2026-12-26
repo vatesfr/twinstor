@@ -245,11 +245,7 @@ pub(crate) async fn run(interactive: bool) -> Result<()> {
         if crate::setup::answers_ping(&gw).await {
             println!("  [ok]   the default gateway ({gw}) answers ping");
         } else {
-            println!(
-                "  [info] the default gateway ({gw}) does not answer ping from this host. TwinStor"
-            );
-            println!("         pings it to tell whether a host still reaches the client network.");
-            println!("         {}", crate::setup::GATEWAY_SILENT_REMEDY);
+            println!("{}", gateway_silent_note(&gw));
         }
     }
 
@@ -266,8 +262,40 @@ pub(crate) async fn run(interactive: bool) -> Result<()> {
     Ok(())
 }
 
+/// The preflight note for a default gateway that does not answer ping,
+/// folded like the rest of the block.
+fn gateway_silent_note(gw: &str) -> String {
+    let text = format!(
+        "the default gateway ({gw}) does not answer ping from this host. TwinStor pings it to \
+         tell whether a host still reaches the client network. Allow ICMP echo from both hosts \
+         on the gateway, or have an always-on address on its network ready (the wizard asks \
+         for it; with flags: --client-probe)."
+    );
+    crate::client_probe::wrapped(&text, 71)
+        .lines()
+        .enumerate()
+        .map(|(n, line)| {
+            if n == 0 {
+                format!("  [info] {line}")
+            } else {
+                format!("         {line}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_silent_gateway_note_fits_the_block() {
+        let note = super::gateway_silent_note("192.168.100.254");
+        assert!(note.starts_with("  [info] the default gateway (192.168.100.254)"));
+        assert!(note.lines().all(|l| l.chars().count() <= 80), "{note}");
+        assert!(note.lines().skip(1).all(|l| l.starts_with("         ")));
+        assert!(note.contains("--client-probe"), "{note}");
+    }
+
     use super::*;
 
     #[test]

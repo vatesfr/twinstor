@@ -500,6 +500,10 @@ pub async fn run(
             PathBuf::from("/etc/twinstor/ping-targets"),
         ),
         (
+            "config/client-probe".into(),
+            PathBuf::from(crate::client_probe::CLIENT_PROBE_PATH),
+        ),
+        (
             "config/direct-peer".into(),
             PathBuf::from("/etc/twinstor/direct-peer"),
         ),

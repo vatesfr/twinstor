@@ -20,7 +20,11 @@
 #                                stay frozen: a clean outage, never corruption.
 #
 # Ping targets (in order):
-#   1. Default gateway (auto-detected from the routing table)
+#   1. Default gateway (auto-detected from the routing table). When
+#      /etc/twinstor/client-probe is set (always-on addresses on the
+#      gateway's network, for a gateway that does not answer ping), those
+#      addresses and the gateway are one target: they are pinged together
+#      and any answer counts.
 #   2. /etc/twinstor/ping-targets (managed-switch IP, second router, ...)
 #
 # Arbitrated mode only: the peer's direct-link IP in /etc/twinstor/direct-peer
@@ -394,8 +398,8 @@ keeper_lift() {
 keeper_gateway_up() {
     local t
     for t in $TARGETS; do
-        ping -c 1 -W 1 "$t" >/dev/null 2>&1 && return 0
-        ping -c 2 -W 1 "$t" >/dev/null 2>&1 && return 0
+        probe_target "-c 1 -W 1" "$t" && return 0
+        probe_target "-c 2 -W 1" "$t" && return 0
     done
     return 1
 }
@@ -475,15 +479,134 @@ verdict() {
 
 # Collect ping targets: default gateway first, then operator-supplied.
 TARGETS=""
-GATEWAY=$(ip route show default 2>/dev/null | awk '/default/{print $3; exit}')
-[ -n "$GATEWAY" ] && TARGETS="$GATEWAY"
+# The gateway is the next hop of the first default route that has one; the
+# device is the one the default route leaves by.
+ROUTE=$(ip route show default 2>/dev/null | awk '
+    $1 == "default" {
+        for (i = 2; i < NF; i++) {
+            if ($i == "via" && gw == "") gw = $(i + 1)
+            if ($i == "dev" && !seen) dev = $(i + 1)
+        }
+        seen = 1
+    }
+    END { print gw "|" dev }')
+GATEWAY=${ROUTE%%|*}
+DEFAULT_DEV=${ROUTE#*|}
+
+# client-probe parse: begin
+# The client-network probes: the daemon's list, read the way the daemon
+# reads it (same lines, same addresses, same order), with shell builtins
+# only: this runs with I/O frozen. A line counts when, after its comment and
+# the blanks around it are dropped, it is exactly an IPv4 address in plain
+# dotted decimal. At most three distinct addresses from the first 64 lines;
+# nothing else in the file is ever handed to ping. A file holding a NUL byte
+# is no list: shells disagree on a NUL inside a line, and the daemon refuses
+# such a file too. `read -d ''` succeeds only when it meets a NUL.
+valid_ipv4() {
+    local IFS=. n
+    case "$1" in
+        ""|*[!0123456789.]*|.*|*.|*..*) return 1 ;;
+    esac
+    # shellcheck disable=SC2086
+    set -- $1
+    [ $# -eq 4 ] || return 1
+    for n in "$@"; do
+        case "$n" in
+            0?*|????*) return 1 ;;
+        esac
+        [ "$n" -le 255 ] || return 1
+    done
+    return 0
+}
+PROBE_LIST=""
+if [ -f "$ETC/client-probe" ] && ! IFS= read -r -d '' _ < "$ETC/client-probe"; then
+    PROBE_COUNT=0
+    PROBE_LINES=0
+    BLANKS=$' \t\r'
+    while IFS= read -r ip || [ -n "$ip" ]; do
+        PROBE_LINES=$((PROBE_LINES + 1))
+        [ "$PROBE_LINES" -gt 64 ] && break
+        ip=${ip%%#*}
+        # Longer than any address with its blanks: not worth trimming.
+        [ "${#ip}" -gt 256 ] && continue
+        ip=${ip#"${ip%%[!$BLANKS]*}"}
+        ip=${ip%"${ip##*[!$BLANKS]}"}
+        valid_ipv4 "$ip" || continue
+        case " $PROBE_LIST " in
+            *" $ip "*) continue ;;
+        esac
+        [ "$PROBE_COUNT" -ge 3 ] && continue
+        PROBE_LIST="${PROBE_LIST:+$PROBE_LIST }$ip"
+        PROBE_COUNT=$((PROBE_COUNT + 1))
+    done < "$ETC/client-probe"
+fi
+# client-probe parse: end
+
+# With probes, they and the gateway make one target, its addresses joined
+# by `+`: they are set when the gateway does not answer, and pinging them in
+# turn would cost every verdict the probe time of each silent one, with I/O
+# frozen. Without probes the list is the gateway, then the ping targets.
+if [ -n "$PROBE_LIST" ]; then
+    TARGETS=${PROBE_LIST// /+}
+    case " $PROBE_LIST " in
+        *" $GATEWAY "*) ;;
+        *) [ -n "$GATEWAY" ] && TARGETS="$TARGETS+$GATEWAY" ;;
+    esac
+else
+    [ -n "$GATEWAY" ] && TARGETS="$GATEWAY"
+fi
 
 if [ -f "$ETC/ping-targets" ]; then
-    while IFS= read -r ip; do
+    while IFS= read -r ip || [ -n "$ip" ]; do
         ip=$(echo "$ip" | sed 's/#.*//' | tr -d ' ')
+        # Already pinged with the probes.
+        [ -n "$PROBE_LIST" ] && case " $PROBE_LIST $GATEWAY " in
+            *" $ip "*) continue ;;
+        esac
         [ -n "$ip" ] && TARGETS="$TARGETS $ip"
     done < "$ETC/ping-targets"
 fi
+
+# probe_target OPTIONS TARGET: ping one target, and leave the address that
+# answered in ANSWERED. An ordinary target is one ping. The probes with the
+# gateway are pinged all at once, each with the same options (so each keeps
+# the gateway's tolerance to packet loss), and the first answer is the
+# answer: the time to a verdict is one target's, however many of them are
+# silent. A probe is pinged through the default route's device, as the
+# daemon does: an address that has moved to another network must not stand
+# for the client network. The pings still running when one has answered end
+# on their own within their timeout; they hold neither the handler's lock
+# nor its output.
+probe_target() {
+    local t
+    ANSWERED=$2
+    case " $PROBE_LIST " in
+        *" ${2%%+*} "*) ;;
+        *)
+            # shellcheck disable=SC2086
+            ping $1 "$2" >/dev/null 2>&1
+            return
+            ;;
+    esac
+    # shellcheck disable=SC2086
+    ANSWERED=$(
+        {
+            for t in ${2//+/ }; do
+                case " $PROBE_LIST " in
+                    *" $t "*)
+                        ( ping $1 ${DEFAULT_DEV:+-I "$DEFAULT_DEV"} "$t" >/dev/null 2>&1 && echo "$t" ) 9>&- 2>/dev/null &
+                        ;;
+                    *)
+                        ( ping $1 "$t" >/dev/null 2>&1 && echo "$t" ) 9>&- 2>/dev/null &
+                        ;;
+                esac
+            done
+        } | {
+            IFS= read -r t && echo "$t"
+        }
+    )
+    [ -n "$ANSWERED" ]
+}
 
 # Arbitrated mode: peer's direct-link IP (for labelling the outcome only).
 DIRECT_PEER=""
@@ -1073,13 +1196,15 @@ for target in $TARGETS; do
     # With the I/O frozen anyway, a few more before reading the gateway as
     # down: a keeper on a lossy link that yields here leaves both nodes
     # frozen (its peer yields to it in the tiebreak below).
-    if ping -c 1 -W 1 "$target" >/dev/null 2>&1 || { FIRST_OK=0; ping -c 2 -W 1 "$target" >/dev/null 2>&1; } \
-        || { [ "$FROZEN_IO" = 1 ] && ping -c 4 -i 0.5 -W 1 "$target" >/dev/null 2>&1; }; then
+    if probe_target "-c 1 -W 1" "$target" || { FIRST_OK=0; probe_target "-c 2 -W 1" "$target"; } \
+        || { [ "$FROZEN_IO" = 1 ] && probe_target "-c 4 -i 0.5 -W 1" "$target"; }; then
+        # Of the probes and the gateway, name the one that answered.
+        target=$ANSWERED
         # An earlier target that did not answer and answers now: the network
         # came back during this run, as when the first echo here was lost.
         if [ "$FREEZE" = 1 ] && [ "$FIRST_OK" = 1 ] && [ -n "$EARLIER_DOWN" ]; then
             for t in $EARLIER_DOWN; do
-                ping -c 1 -W 1 "$t" >/dev/null 2>&1 && { FIRST_OK=0; break; }
+                probe_target "-c 1 -W 1" "$t" && { FIRST_OK=0; break; }
             done
         fi
         # The network can return DURING the probes above (a replug landing
@@ -1234,7 +1359,7 @@ for target in $TARGETS; do
         log "$target reachable -> exit 4 (survive, serve clients)"
         verdict survive 4
     fi
-    log "$target unreachable"
+    log "${target//+/, } unreachable"
     EARLIER_DOWN="$EARLIER_DOWN $target"
 done
 

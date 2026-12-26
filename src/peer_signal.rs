@@ -102,6 +102,11 @@ pub struct PeerBeacon {
     /// for a real loss (was up, now down), never for a still-booting node whose
     /// network is not up yet. A process restart or reboot resets it.
     ever_up: Arc<std::sync::atomic::AtomicBool>,
+    /// This host's client-network probe list; empty with no probe. It picks
+    /// the letter served as the first byte and is served whole on a second
+    /// line, so the peer acts on this reading only when it holds the same
+    /// list.
+    probe_list: Arc<std::sync::Mutex<Vec<std::net::Ipv4Addr>>>,
     /// backing attestation wire char (`O`/`D`/`M`/`A`/`?`).
     backing: Arc<AtomicU8>,
     /// Administrative-bounce flag: raised for the seconds of an intentional
@@ -152,6 +157,7 @@ impl PeerBeacon {
         Self {
             gw_state: Arc::new(AtomicU8::new(2)),
             ever_up: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            probe_list: Arc::new(std::sync::Mutex::new(Vec::new())),
             backing: Arc::new(AtomicU8::new(b'?')),
             bouncing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             identity: Arc::new((node_name.to_string(), resource.to_string())),
@@ -181,6 +187,33 @@ impl PeerBeacon {
         }
     }
 
+    /// Serve the reading of another client-network probe list (empty: the
+    /// gateway alone). The reading starts again from "not confirmed since
+    /// boot", whatever the lists: a `down` earned on the previous addresses
+    /// must never be served for these.
+    pub fn reset_list(&self, list: &[std::net::Ipv4Addr]) {
+        // "Unknown" first: a reply built meanwhile must not pair the new
+        // list with the old reading.
+        self.ever_up.store(false, Ordering::Relaxed);
+        self.gw_state.store(2, Ordering::Relaxed);
+        if let Ok(mut l) = self.probe_list.lock() {
+            *l = list.to_vec();
+        }
+    }
+
+    fn list(&self) -> Vec<std::net::Ipv4Addr> {
+        self.probe_list
+            .lock()
+            .map(|l| l.clone())
+            .unwrap_or_default()
+    }
+
+    /// Whether the reading has been confirmed up since boot.
+    #[cfg(test)]
+    pub fn confirmed(&self) -> bool {
+        self.ever_up.load(Ordering::Relaxed)
+    }
+
     /// Latch `ever_up` without changing the advertised state. Called on daemon
     /// start when a runtime marker shows the gateway was already confirmed up
     /// this boot, so a daemon restart (e.g. a binary upgrade) mid-outage does not
@@ -199,12 +232,18 @@ impl PeerBeacon {
             .store(backing_wire_char(meta), Ordering::Relaxed);
     }
 
-    fn gw_wire_byte(&self) -> u8 {
+    fn gw_served(&self) -> crate::client_probe::Served {
+        use crate::client_probe::Served;
         match self.gw_state.load(Ordering::Relaxed) {
-            1 => b'1',
-            0 => b'0',
-            _ => b'?',
+            1 => Served::Up,
+            0 => Served::Down,
+            _ => Served::Unknown,
         }
+    }
+
+    #[cfg(test)]
+    fn gw_wire_byte(&self) -> u8 {
+        crate::client_probe::gateway_byte(self.gw_served(), crate::client_probe::tag(&self.list()))
     }
 
     /// Raise/clear the administrative-bounce flag (appends a trailing
@@ -215,7 +254,7 @@ impl PeerBeacon {
 
     /// The full reply line. Byte 0 is the gateway byte, which is all that
     /// daemons before 0.6.11 read; never put anything before it.
-    fn wire_line(&self) -> String {
+    pub(crate) fn wire_line(&self) -> String {
         let (node, res) = &*self.identity;
         let bounce = if self.bouncing.load(Ordering::Relaxed) {
             " B"
@@ -229,10 +268,15 @@ impl PeerBeacon {
             .and_then(|c| *c)
             .map(|c| format!(" {}", c.token()))
             .unwrap_or_default();
+        // The list line follows only with a probe set: without one the
+        // reply is the one line every version serves.
+        let list = self.list();
         format!(
-            "{} twinstor1 {node} {res} {}{claim}{bounce}\n",
-            self.gw_wire_byte() as char,
+            "{} twinstor1 {node} {res} {}{claim}{bounce}\n{}",
+            crate::client_probe::gateway_byte(self.gw_served(), crate::client_probe::tag(&list))
+                as char,
             self.backing.load(Ordering::Relaxed) as char,
+            crate::client_probe::list_line(&list),
         )
     }
 }
@@ -277,13 +321,85 @@ pub fn spawn_responder(bind_ip: String, beacon: PeerBeacon) {
 /// peer that answers "unknown" (`'?'`, not confirmed up since boot) reads as
 /// [`PeerGateway::Unknown`], never as `Down`, so a still-booting peer cannot
 /// be mistaken for a whole-switch outage and cause a dual-run.
-pub async fn peer_gateway(peer_dl_ip: &str) -> PeerGateway {
-    match query(peer_dl_ip).await {
-        Some(b'1') => PeerGateway::Up,
-        Some(b'0') => PeerGateway::Down,
-        Some(_) => PeerGateway::Unknown, // '?' not confirmed since boot: never a whole-switch
+///
+/// The same goes for a reading the peer made with another client-network
+/// probe list than this host's, with none, or with a version that predates
+/// the probe: this host cannot tell what that reading measured, so it is
+/// `Unknown` too. A host without a probe asks exactly as every version does
+/// (one byte); a host with one reads the whole reply, since the peer's list
+/// follows the first line.
+async fn peer_gateway(peer_dl_ip: &str) -> PeerGateway {
+    let local = crate::client_probe::in_force();
+    if local.is_empty() {
+        return match query(peer_dl_ip).await {
+            Some(b'1') => PeerGateway::Up,
+            Some(b'0') => PeerGateway::Down,
+            Some(_) => PeerGateway::Unknown, // '?' not confirmed since boot: never a whole-switch
+            None => PeerGateway::Unreachable,
+        };
+    }
+    peer_gateway_with_list(peer_reply(peer_dl_ip).await.as_ref(), &local)
+}
+
+/// The peer's client-network reading as this host may act on it, the only
+/// way out of this module: a peer `Down` counts only when this host's own
+/// reading counts (`client_probe::own_reading_counts`); otherwise it reads
+/// as `Unknown`, which never forms a whole-switch hold and never says a host
+/// is isolated.
+pub async fn peer_gateway_gated(peer_dl_ip: &str, own_reading_counts: bool) -> PeerGateway {
+    gated(peer_gateway(peer_dl_ip).await, own_reading_counts)
+}
+
+/// The gate of `peer_gateway_gated`. Pure.
+pub fn gated(peer: PeerGateway, own_reading_counts: bool) -> PeerGateway {
+    if peer == PeerGateway::Down && !own_reading_counts {
+        PeerGateway::Unknown
+    } else {
+        peer
+    }
+}
+
+/// The peer's reading for a host holding the probe list `local`.
+fn peer_gateway_with_list(
+    reply: Option<&crate::client_probe::PeerReply>,
+    local: &[std::net::Ipv4Addr],
+) -> PeerGateway {
+    use crate::client_probe::Served;
+    match reply.map(|r| crate::client_probe::peer_reading(r, local)) {
+        Some(Served::Up) => PeerGateway::Up,
+        Some(Served::Down) => PeerGateway::Down,
+        Some(Served::Unknown) => PeerGateway::Unknown, // never a whole-switch
         None => PeerGateway::Unreachable,
     }
+}
+
+/// Everything the peer serves on one connection: its first byte and, when
+/// it holds a client-network probe list, that list. `None` on any transport
+/// failure, a timeout before the peer closed included: a reply that may be
+/// cut short is not one to compare lists on.
+pub async fn peer_reply(peer_dl_ip: &str) -> Option<crate::client_probe::PeerReply> {
+    peer_reply_port(peer_dl_ip, GATEWAY_SIGNAL_PORT).await
+}
+
+async fn peer_reply_port(peer_ip: &str, port: u16) -> Option<crate::client_probe::PeerReply> {
+    let mut stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((peer_ip, port)))
+        .await
+        .ok()?
+        .ok()?;
+    let mut buf = Vec::with_capacity(512);
+    let read = async {
+        let mut chunk = [0u8; 256];
+        while buf.len() < 1024 {
+            match stream.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(_) => return None,
+            }
+        }
+        Some(())
+    };
+    tokio::time::timeout(READ_TIMEOUT, read).await.ok()??;
+    crate::client_probe::parse_reply(&buf)
 }
 
 async fn query(peer_dl_ip: &str) -> Option<u8> {
@@ -601,6 +717,122 @@ mod tests {
         assert_eq!(b.gw_wire_byte(), b'0');
     }
 
+    #[test]
+    fn every_new_list_starts_unconfirmed_whatever_its_letter() {
+        use crate::client_probe::{Served, gateway_byte, tag};
+        let a: Vec<std::net::Ipv4Addr> = vec!["192.0.2.10".parse().unwrap()];
+        // Another list that gets the same letter.
+        let clash = (1..=254u8)
+            .map(|n| vec![std::net::Ipv4Addr::new(192, 0, 2, n)])
+            .find(|l| *l != a && tag(l) == tag(&a))
+            .unwrap();
+        let b = test_beacon();
+        b.reset_list(&a);
+        assert_eq!(b.gw_wire_byte(), b'?');
+        b.set_gateway(true);
+        assert_eq!(b.gw_wire_byte(), gateway_byte(Served::Up, tag(&a)));
+        b.set_gateway(false);
+        assert_eq!(b.gw_wire_byte(), gateway_byte(Served::Down, tag(&a)));
+        assert!(
+            b.wire_line().ends_with("\nprobe=192.0.2.10\n"),
+            "{}",
+            b.wire_line()
+        );
+        // A list with the same letter: the "down" earned on the old one is
+        // not served for it, and the peer is told which list this is.
+        b.reset_list(&clash);
+        assert!(!b.confirmed());
+        assert_eq!(b.gw_wire_byte(), b'?');
+        b.set_gateway(false);
+        assert_eq!(b.gw_wire_byte(), b'?');
+        assert!(!b.wire_line().contains("probe=192.0.2.10\n"));
+        b.set_gateway(true);
+        b.set_gateway(false);
+        assert_eq!(b.gw_wire_byte(), gateway_byte(Served::Down, tag(&clash)));
+        // The same list set again starts unconfirmed too: the reset does
+        // not depend on what the list is.
+        b.reset_list(&clash);
+        assert_eq!(b.gw_wire_byte(), b'?');
+        // The probe removed: one line, the bytes every version serves.
+        b.reset_list(&[]);
+        b.set_gateway(false);
+        assert_eq!(b.gw_wire_byte(), b'?');
+        b.set_gateway(true);
+        assert_eq!(b.wire_line(), "1 twinstor1 peer-node data ?\n");
+    }
+
+    #[test]
+    fn the_first_line_reads_the_same_with_a_list_line_after_it() {
+        // Every reader of the first line, in this version and the earlier
+        // ones, stops at its end: the attestation, the claim and the bounce
+        // flag are read as without a probe.
+        let b = test_beacon();
+        b.reset_list(&["192.0.2.10".parse().unwrap(), "192.0.2.11".parse().unwrap()]);
+        b.set_gateway(true);
+        b.set_backing(crate::drbd::BackingMeta::Destroyed);
+        b.set_claim(Some(ForkClaim::Won(0x711F_99C5_62B8_1B52)));
+        b.set_bouncing(true);
+        let reply = b.wire_line();
+        let first = reply.split('\n').next().unwrap();
+        assert_eq!(first.split(' ').next().map(str::len), Some(1));
+        assert_eq!(
+            parse_backing_reply(first, "peer-node", "data"),
+            PeerBacking::Destroyed
+        );
+        assert_eq!(
+            parse_tail(first, "peer-node", "data"),
+            Some(("D", Some("W711F99C562B81B52")))
+        );
+        assert!(first.ends_with(" B"));
+        assert_eq!(
+            reply.split('\n').nth(1),
+            Some("probe=192.0.2.10,192.0.2.11")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_peer_reading_counts_only_with_the_same_probe_list() {
+        // A responder that serves a probe list, read whole by a host with a
+        // probe and as one line or one byte by every other reader.
+        let list: Vec<std::net::Ipv4Addr> = vec!["192.0.2.10".parse().unwrap()];
+        let other: Vec<std::net::Ipv4Addr> = vec!["192.0.2.11".parse().unwrap()];
+        let b = test_beacon();
+        b.reset_list(&list);
+        b.set_gateway(true);
+        b.set_gateway(false);
+        spawn_responder("127.0.0.14".to_string(), b.clone());
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let port = GATEWAY_SIGNAL_PORT;
+        let reply = peer_reply_port("127.0.0.14", port).await;
+        assert_eq!(
+            reply.as_ref().and_then(|r| r.list.as_deref()),
+            Some("192.0.2.10")
+        );
+        assert_eq!(
+            peer_gateway_with_list(reply.as_ref(), &list),
+            PeerGateway::Down
+        );
+        // Another list here: not a reading to act on.
+        assert_eq!(
+            peer_gateway_with_list(reply.as_ref(), &other),
+            PeerGateway::Unknown
+        );
+        assert_eq!(
+            peer_gateway_with_list(None, &list),
+            PeerGateway::Unreachable
+        );
+        // A reader without the probe (this version with none, or an earlier
+        // one) takes the first byte: a letter, never `0`.
+        let byte = query_port("127.0.0.14", port).await.unwrap();
+        assert!(byte.is_ascii_alphabetic());
+        // And the line readers stop at the end of the first line.
+        let line = query_line("127.0.0.14", port).await.unwrap();
+        assert!(!line.contains("probe="), "{line}");
+        assert!(parse_tail(&line, "peer-node", "data").is_some(), "{line}");
+        // Nobody listening.
+        assert!(peer_reply_port("127.0.0.15", port).await.is_none());
+    }
+
     #[tokio::test]
     async fn booting_peer_reads_unknown_not_down() {
         // A peer that has never confirmed its gateway up serves '?', read as Unknown.
@@ -695,7 +927,7 @@ mod tests {
         // byte. The attestation query against it must read Unknown, never
         // Destroyed.
         tokio::spawn(async {
-            let l = TcpListener::bind(("127.0.0.6", GATEWAY_SIGNAL_PORT))
+            let l = TcpListener::bind(("127.0.0.13", GATEWAY_SIGNAL_PORT))
                 .await
                 .unwrap();
             loop {
@@ -707,7 +939,7 @@ mod tests {
         });
         let mut got = PeerBacking::Unreachable;
         for _ in 0..40 {
-            got = peer_backing("127.0.0.6", "peer-node", "data").await;
+            got = peer_backing("127.0.0.13", "peer-node", "data").await;
             if got != PeerBacking::Unreachable {
                 break;
             }
@@ -715,7 +947,7 @@ mod tests {
         }
         assert_eq!(got, PeerBacking::Unknown);
         // The gateway reading on the same reply is intact.
-        assert_eq!(peer_gateway("127.0.0.6").await, PeerGateway::Up);
+        assert_eq!(peer_gateway("127.0.0.13").await, PeerGateway::Up);
     }
 
     #[test]

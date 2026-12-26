@@ -1542,11 +1542,13 @@ fn lone_survivor_decision(
 }
 
 /// The fence-peer probe set, collected the way the handler does at fence
-/// time (the default gateway from the routing table, then the ping-targets
-/// file), and whether any member answers (loss-tolerant, bounded per target).
+/// time (the client-network probes, the default gateway from the routing
+/// table, then the ping-targets file), and whether any member answers (loss-tolerant, bounded per target).
 /// `None` when the set is empty.
 async fn tiebreaker_reachable() -> Option<bool> {
     let mut targets: Vec<String> = Vec::new();
+    let probes = crate::client_probe::local();
+    targets.extend(probes.iter().map(|p| p.to_string()));
     if let Some(gw) = crate::setup::detect_default_gateway().await {
         targets.push(gw);
     }
@@ -1556,12 +1558,21 @@ async fn tiebreaker_reachable() -> Option<bool> {
     if targets.is_empty() {
         return None;
     }
+    let probe_dev = probe_ping_dev(&probes).await;
     let mut pings = tokio::task::JoinSet::new();
-    for t in targets {
+    for (i, t) in targets.into_iter().enumerate() {
+        let args = fence_set_ping_args(
+            &["-c", "3", "-i", "0.2", "-W", "1"],
+            &t,
+            if i < probes.len() {
+                probe_dev.as_deref()
+            } else {
+                None
+            },
+        );
         pings.spawn(async move {
-            crate::cmd::run_cmd_for("ping", &["-c", "3", "-i", "0.2", "-W", "1", &t], 6)
-                .await
-                .is_ok()
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            crate::cmd::run_cmd_for("ping", &args, 6).await.is_ok()
         });
     }
     while let Some(res) = pings.join_next().await {
@@ -1582,41 +1593,283 @@ const DEFER_REJOIN_GRACE: Duration = Duration::from_secs(90);
 const DEFER_REJOIN_RETRY_AFTER: Duration = Duration::from_secs(180);
 const DEFER_REJOIN_CAP: u32 = 3;
 
-/// The gateway (`via`) of the default route in `ip route show default` text.
+/// The gateway in `ip route show default` text: the next hop (`via`) of the
+/// first default route that has one. The fence-peer handler reads the same.
 fn default_route_gateway(text: &str) -> Option<String> {
     text.lines()
         .map(str::trim)
-        .find(|l| l.starts_with("default"))?
-        .split_whitespace()
-        .skip_while(|w| *w != "via")
-        .nth(1)
-        .map(str::to_string)
+        .filter(|l| l.split_whitespace().next() == Some("default"))
+        .find_map(|l| {
+            l.split_whitespace()
+                .skip_while(|w| *w != "via")
+                .nth(1)
+                .map(str::to_string)
+        })
 }
 
-/// One reading of "this host still reaches the client network": the
-/// address pinged for it and whether it answered.
+/// The arguments of one ping of the fence-peer probe set: `base`, then the
+/// target. A client-network probe is pinged through the default route's
+/// device (`dev`), as the handler pings it at fence time; every other target
+/// gets `None` and exactly `base`.
+fn fence_set_ping_args(base: &[&str], target: &str, dev: Option<&str>) -> Vec<String> {
+    let mut args: Vec<String> = base.iter().map(|a| a.to_string()).collect();
+    if let Some(dev) = dev {
+        args.extend(["-I".to_string(), dev.to_string()]);
+    }
+    args.push(target.to_string());
+    args
+}
+
+/// The device the client-network probes are pinged through; `None` with no
+/// probe (nothing is read then) or no default route.
+async fn probe_ping_dev(probes: &[std::net::Ipv4Addr]) -> Option<String> {
+    if probes.is_empty() {
+        return None;
+    }
+    default_route_dev(&default_route_text().await)
+}
+
+/// One reading of "this host still reaches the client network": what was
+/// pinged for it and whether any of it answered.
 struct ClientNetReading {
     gateway: Option<String>,
     ok: bool,
 }
 
-/// Bounded ping of the default gateway. Loss-tolerant (3 packets): a single
-/// dropped packet must not read as "gateway down", which would reset the
-/// isolated-master maturity clock. 200 ms apart, so an answered probe costs
-/// 0.4 s of the serial tick.
+/// The pings of one client-network reading: each probe, then the default
+/// gateway. A probe is pinged through the default route's device, so an
+/// address that has moved to another network (the direct link) cannot stand
+/// for the client network. Loss-tolerant (3 packets): a single dropped
+/// packet must not read as "down", which would reset the isolated-master
+/// maturity clock. 200 ms apart, so an answered probe costs 0.4 s of the
+/// serial tick.
+fn client_net_pings(
+    probes: &[std::net::Ipv4Addr],
+    gateway: Option<&str>,
+    default_dev: Option<&str>,
+) -> Vec<Vec<String>> {
+    let base = ["-c", "3", "-i", "0.2", "-W", "1"].map(str::to_string);
+    let mut pings: Vec<Vec<String>> = Vec::new();
+    for p in probes {
+        let mut args = base.to_vec();
+        if let Some(dev) = default_dev {
+            args.extend(["-I".to_string(), dev.to_string()]);
+        }
+        args.push(p.to_string());
+        pings.push(args);
+    }
+    if let Some(gw) = gateway.filter(|gw| !probes.iter().any(|p| p.to_string() == *gw)) {
+        let mut args = base.to_vec();
+        args.push(gw.to_string());
+        pings.push(args);
+    }
+    pings
+}
+
+/// Whether any of `pings` is answered. They run together, so a silent
+/// address costs no more than one ping's timeout and never delays the answer
+/// of another.
+async fn any_ping_answers(pings: Vec<Vec<String>>) -> bool {
+    any_call_succeeds("ping", pings, 6).await
+}
+
+/// Run `program` once per argument list, all at once, each bounded at
+/// `secs`. True at the first that exits with success, without waiting for
+/// the others; false when all have failed or timed out.
+async fn any_call_succeeds(program: &'static str, calls: Vec<Vec<String>>, secs: u64) -> bool {
+    let mut set = tokio::task::JoinSet::new();
+    for args in calls {
+        set.spawn(async move {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            matches!(
+                crate::cmd::cmd_status_for(program, &args, secs).await,
+                Ok((true, _, _))
+            )
+        });
+    }
+    while let Some(res) = set.join_next().await {
+        if res.unwrap_or(false) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The default route as `ip route show default` prints it; empty when it
+/// cannot be read.
+async fn default_route_text() -> String {
+    crate::cmd::cmd_output_for("ip", &["route", "show", "default"], 5)
+        .await
+        .unwrap_or_default()
+}
+
+/// Read the client network: the probes in force and the default gateway,
+/// any answer counts. The gateway stays in the reading when a probe is set:
+/// "down" then needs every address silent, so a probe can only make this
+/// host harder to take for cut off, and a probe device that dies does not
+/// read as an outage while the gateway still answers.
 async fn client_net_reading() -> ClientNetReading {
-    let gateway = match crate::cmd::cmd_output_for("ip", &["route", "show", "default"], 5).await {
-        Ok(out) => default_route_gateway(&out),
-        Err(_) => None,
-    };
-    let ok = match &gateway {
-        Some(gw) => matches!(
-            crate::cmd::cmd_status_for("ping", &["-c", "3", "-i", "0.2", "-W", "1", gw], 6).await,
-            Ok((true, _, _))
-        ),
-        None => false,
-    };
+    let route = default_route_text().await;
+    let gateway = default_route_gateway(&route);
+    let probes = crate::client_probe::in_force();
+    let pings = client_net_pings(
+        &probes,
+        gateway.as_deref(),
+        default_route_dev(&route).as_deref(),
+    );
+    let ok = any_ping_answers(pings).await;
     ClientNetReading { gateway, ok }
+}
+
+/// Whether `probe` answers the ping a client-network reading sends it.
+pub(crate) async fn client_probe_answers(probe: std::net::Ipv4Addr) -> bool {
+    let route = default_route_text().await;
+    any_ping_answers(client_net_pings(
+        &[probe],
+        None,
+        default_route_dev(&route).as_deref(),
+    ))
+    .await
+}
+
+/// Why `candidate` cannot stand for the client network, or `None` when it
+/// can. A probe must be an always-on address beside the gateway: on the
+/// default route's device and directly connected, so that losing it means
+/// what losing the gateway means. `excluded` holds the addresses of the two
+/// hosts and of the direct link; `is_local` says the candidate is one of
+/// this host's. `route_get` is `ip -4 route get <candidate>` and
+/// `default_route` is `ip route show default`.
+pub(crate) fn client_probe_refusal(
+    candidate: std::net::Ipv4Addr,
+    excluded: &[std::net::IpAddr],
+    is_local: bool,
+    route_get: &str,
+    default_route: &str,
+) -> Option<String> {
+    if candidate.is_loopback()
+        || candidate.is_unspecified()
+        || candidate.is_multicast()
+        || candidate.is_broadcast()
+        || candidate.is_link_local()
+    {
+        return Some("it is not an address a device on the network can hold".to_string());
+    }
+    if is_local || excluded.contains(&std::net::IpAddr::V4(candidate)) {
+        return Some(
+            "it belongs to one of the two hosts or to the direct link, so it answers whenever \
+             that host or the cable is up, whatever the client network does"
+                .to_string(),
+        );
+    }
+    if default_route_gateway(default_route).as_deref() == Some(candidate.to_string().as_str()) {
+        return Some("it is the default gateway, which is pinged already".to_string());
+    }
+    let Some(default_dev) = default_route_dev(default_route) else {
+        return Some(
+            "this host has no default route, so there is no client network to place it on"
+                .to_string(),
+        );
+    };
+    let Ok(dev) = route_get_direct_dev(route_get) else {
+        return Some(
+            "it is not directly connected to this host (it is behind a router, or there is no \
+             route to it)"
+                .to_string(),
+        );
+    };
+    if dev != default_dev {
+        return Some(format!(
+            "it is on {dev}, not on the gateway's network ({default_dev})"
+        ));
+    }
+    None
+}
+
+/// Why an address that just answered ping cannot be a probe, from its
+/// neighbour entry (`ip neigh show <address>`) and the hardware addresses of
+/// the pool's VMs. A VM of the pool answers from inside a host: it keeps
+/// answering a host that has lost its switch link, and it stops with the
+/// host that runs it. An address whose hardware address cannot be read is
+/// refused too: it cannot be told from one.
+///
+/// What this cannot see: a device that shares a network port with a host
+/// (a management controller on a shared port) has its own hardware address
+/// and looks like any other device.
+pub(crate) fn client_probe_inside_pool(neigh: &str, vif_macs: &[String]) -> Option<String> {
+    let Some(mac) = crate::client_probe::neigh_mac(neigh) else {
+        return Some(
+            "its hardware address cannot be read on this host, so it cannot be told from a VM \
+             of this pool"
+                .to_string(),
+        );
+    };
+    if vif_macs.contains(&mac) {
+        return Some(format!(
+            "it is a VM of this pool (network interface {mac}). A probe must be a device \
+             outside the pool: a VM here answers from inside a host, whatever the switch does, \
+             and stops with the host that runs it"
+        ));
+    }
+    None
+}
+
+/// Why the other host's address cannot be pinged over the gateway network,
+/// when that is a matter of addresses and routes and not of a command that
+/// failed to run; `None` when it can, or when nothing certain is known. For
+/// setup: with a gateway that does not answer, the isolated-master check
+/// then has nothing to tell an isolated master from a healthy one.
+pub(crate) async fn peer_off_gateway_network(peer_address: &str) -> Option<String> {
+    match resolve_switch_probe(peer_address).await {
+        Err(u) if !u.transient => Some(u.reason),
+        _ => None,
+    }
+}
+
+/// What `check_client_probe` answers for an address that passes every
+/// check but the ping.
+pub(crate) const PROBE_SILENT_WHY: &str = "it does not answer ping from this host";
+
+/// Check that `candidate` can stand for the client network from this host
+/// now (`client_probe_refusal`), that it answers the ping a reading sends
+/// it, and that the answer does not come from a VM of the pool
+/// (`client_probe_inside_pool`). `pool` comes from the caller.
+pub(crate) async fn check_client_probe(
+    candidate: std::net::Ipv4Addr,
+    pool: &crate::client_probe::PoolFacts,
+) -> std::result::Result<(), String> {
+    let excluded = &pool.host_addresses;
+    let addr = candidate.to_string();
+    let route_get = crate::cmd::cmd_output_for("ip", &["-4", "route", "get", &addr], 5)
+        .await
+        .unwrap_or_default();
+    let default_route = default_route_text().await;
+    if let Some(why) = client_probe_refusal(
+        candidate,
+        excluded,
+        addr_is_local(&addr),
+        &route_get,
+        &default_route,
+    ) {
+        return Err(why);
+    }
+    if !client_probe_answers(candidate).await {
+        return Err(PROBE_SILENT_WHY.to_string());
+    }
+    // Read after the ping, which has just filled the neighbour entry, on the
+    // device the probe is pinged through: an entry for the same address on
+    // another network belongs to another device.
+    let mut neigh_args = vec!["-4", "neigh", "show", addr.as_str()];
+    let default_dev = default_route_dev(&default_route);
+    if let Some(dev) = default_dev.as_deref() {
+        neigh_args.extend(["dev", dev]);
+    }
+    let neigh = crate::cmd::cmd_output_for("ip", &neigh_args, 5)
+        .await
+        .unwrap_or_default();
+    if let Some(why) = client_probe_inside_pool(&neigh, &pool.vif_macs) {
+        return Err(why);
+    }
+    Ok(())
 }
 
 /// Whether this host still reaches the client network (`client_net_reading`).
@@ -1897,6 +2150,48 @@ fn gateway_outage_stage_step(was_answering: bool, answered: bool) -> GatewayOuta
     }
 }
 
+/// This host's own client-network reading as an isolation decision may use
+/// it. Its field is private to this module, so the only way to build one is
+/// `gated`: every decision that takes it (`isolated_slave_standdown_decision`,
+/// `master_isolated_decision`) went through the gate.
+mod isolation_reading {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) struct IsolationReading {
+        ok: bool,
+    }
+
+    impl IsolationReading {
+        /// "Down" is evidence that this host is cut off only when the
+        /// reading counts (`client_probe::own_reading_counts`): a probe list
+        /// that has not answered since boot reads as "not cut off", so no
+        /// isolation clock starts and no host is stopped on it.
+        pub(super) fn gated(raw_ok: bool, own_reading_counts: bool) -> Self {
+            Self {
+                ok: raw_ok || !own_reading_counts,
+            }
+        }
+
+        pub(super) fn ok(self) -> bool {
+            self.ok
+        }
+    }
+}
+use isolation_reading::IsolationReading;
+
+/// Whether this host's own client-network reading counts now.
+fn own_client_net_reading_counts() -> bool {
+    crate::client_probe::own_reading_counts(
+        !crate::client_probe::in_force().is_empty(),
+        client_net_answered_since_boot(),
+    )
+}
+
+/// Ask the peer for its client-network reading over the direct link. The
+/// only place the daemon asks: every decision gets the gated reading.
+async fn peer_client_net(peer_dl: &str) -> crate::peer_signal::PeerGateway {
+    crate::peer_signal::peer_gateway_gated(peer_dl, own_client_net_reading_counts()).await
+}
+
 /// Whether the client network (the default gateway) has answered since this
 /// host booted. Until it has, a silent gateway does not show an outage: it
 /// may simply drop ICMP echo from this host, which is a configuration to
@@ -1907,11 +2202,19 @@ static CLIENT_NET_ANSWERED_SINCE_BOOT: AtomicBool = AtomicBool::new(false);
 /// before the watch starts.
 static CLIENT_NET_WATCH_SINCE: AtomicU64 = AtomicU64::new(0);
 
-/// Kept in tmpfs once the client network has answered: a daemon restart (a
-/// binary upgrade) in the middle of an outage must neither advertise
-/// `unknown` on the beacon, which would defeat the peer's whole-switch hold,
-/// nor take the outage for a gateway that never answers. A reboot clears it.
+/// Kept in tmpfs once the default gateway, pinged alone, has answered: a
+/// daemon restart (a binary upgrade) in the middle of an outage must neither
+/// advertise `unknown` on the beacon, which would defeat the peer's
+/// whole-switch hold, nor take the outage for a gateway that never answers.
+/// A reboot clears it. Every version restores from its mere existence, so
+/// it is written only for the gateway alone, never for a probe's answer.
 const CLIENT_NET_MARKER: &str = "/run/twinstor-gateway-confirmed-up";
+
+/// The same for a client-network probe list, with the list it was written
+/// for: a confirmation is restored only for that list.
+static CLIENT_PROBE_MARKER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    crate::heal_state::state_path("/run/twinstor/client-probe-confirmed")
+});
 
 /// Where the client-network watch publishes its reading for `twinstor
 /// status`.
@@ -1928,48 +2231,187 @@ static CLIENT_NET_ALERTED_PATH: std::sync::LazyLock<String> = std::sync::LazyLoc
 /// alerted after the longer window, which rides out a router that boots
 /// with the hosts.
 const CLIENT_NET_SILENT_SHOWN_AFTER_SECS: u64 = 60;
-const CLIENT_NET_SILENT_ALERT_AFTER_SECS: u64 = 600;
+const CLIENT_NET_SILENT_ALERT_AFTER_SECS: u64 = 300;
 
 fn client_net_answered_since_boot() -> bool {
     CLIENT_NET_ANSWERED_SINCE_BOOT.load(Ordering::Relaxed)
 }
 
-/// The client-network watch: its own task in both modes, so a stalled tick
-/// never ages the reading. It pings the default gateway every `every`, feeds
-/// the direct-link beacon when given one (arbitrated mode), latches "answered
-/// since boot" and publishes the reading.
-fn spawn_client_net_watch(beacon: Option<crate::peer_signal::PeerBeacon>, every: Duration) {
-    // Restored before the first tick reads it.
-    if std::path::Path::new(CLIENT_NET_MARKER).exists() {
-        CLIENT_NET_ANSWERED_SINCE_BOOT.store(true, Ordering::Relaxed);
-        if let Some(b) = &beacon {
+/// The watch's steps with the beacon it feeds. What this host serves follows
+/// the watch's state at every step: a list coming into force resets both,
+/// an answer confirms both.
+fn client_net_watch_start(
+    beacon: Option<&crate::peer_signal::PeerBeacon>,
+    list: Vec<std::net::Ipv4Addr>,
+    gateway_marker: bool,
+    probe_marker: Option<&str>,
+) -> crate::client_probe::Watch {
+    let watch = crate::client_probe::Watch::start(list, gateway_marker, probe_marker);
+    if let Some(b) = beacon {
+        b.reset_list(&watch.list);
+        if watch.answered {
             b.note_confirmed_up_since_boot();
         }
     }
-    let since = crate::heal_state::unix_now();
+    watch
+}
+
+/// One read of the probe file. Returns whether the list in force changed.
+fn client_net_watch_read(
+    watch: &mut crate::client_probe::Watch,
+    beacon: Option<&crate::peer_signal::PeerBeacon>,
+    read: std::result::Result<Vec<std::net::Ipv4Addr>, std::io::ErrorKind>,
+) -> bool {
+    let changed = watch.read(read);
+    if changed && let Some(b) = beacon {
+        b.reset_list(&watch.list);
+    }
+    changed
+}
+
+/// One reading of the list in force.
+fn client_net_watch_observe(
+    watch: &mut crate::client_probe::Watch,
+    beacon: Option<&crate::peer_signal::PeerBeacon>,
+    ok: bool,
+) -> crate::client_probe::Served {
+    if let Some(b) = beacon {
+        b.set_gateway(ok);
+    }
+    watch.observe(ok)
+}
+
+/// Whether the peer holds this host's probe list, as last compared; empty
+/// before the first comparison and on a pool without a direct link.
+static CLIENT_PROBE_PEER_LIST: std::sync::Mutex<(&'static str, String)> =
+    std::sync::Mutex::new(("", String::new()));
+
+/// The client-network watch: its own task in both modes, so a stalled tick
+/// never ages the reading. Every `every` it reads the probe file, pings the
+/// list in force with the default gateway, feeds the direct-link beacon when
+/// given one (arbitrated mode), latches "answered since boot" and publishes
+/// the reading.
+///
+/// With a direct-link peer a second task asks the peer, once a minute and
+/// after a change of list, which probe list it holds, and publishes the
+/// comparison: two hosts with different lists ignore each other's reading,
+/// which nothing else would show. It is a task of its own because a peer
+/// that does not answer costs the question several seconds, which the
+/// reading served to that peer must not wait for.
+fn spawn_client_net_watch(
+    beacon: Option<crate::peer_signal::PeerBeacon>,
+    peer_dl: Option<String>,
+    every: Duration,
+) {
+    // In force before the first tick reads it. A confirmation is restored
+    // only from the marker of the list it was made with.
+    let mut watch = client_net_watch_start(
+        beacon.as_ref(),
+        crate::client_probe::read_file().unwrap_or_default(),
+        std::path::Path::new(CLIENT_NET_MARKER).exists(),
+        std::fs::read_to_string(CLIENT_PROBE_MARKER.as_str())
+            .ok()
+            .as_deref(),
+    );
+    crate::client_probe::set_in_force(&watch.list);
+    CLIENT_NET_ANSWERED_SINCE_BOOT.store(watch.answered, Ordering::Relaxed);
+    let mut since = crate::heal_state::unix_now();
     CLIENT_NET_WATCH_SINCE.store(since, Ordering::Relaxed);
+    if let Some(dl) = peer_dl {
+        tokio::spawn(async move {
+            let mut compared: Option<(String, std::time::Instant)> = None;
+            loop {
+                let list = crate::client_probe::in_force();
+                let identity = crate::client_probe::canonical(&list);
+                if compared.as_ref().is_none_or(|(with, at)| {
+                    *with != identity || at.elapsed() >= Duration::from_secs(60)
+                }) {
+                    let reply = crate::peer_signal::peer_reply(&dl).await;
+                    let agreement = crate::client_probe::agreement(reply.as_ref(), &list);
+                    let mut shown = CLIENT_PROBE_PEER_LIST
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let theirs = match &agreement {
+                        crate::client_probe::Agreement::Differs(theirs) => theirs.clone(),
+                        _ => String::new(),
+                    };
+                    if agreement.key() == "differs" && (shown.0 != "differs" || shown.1 != theirs) {
+                        warn!(
+                            heal_event = "client_probe_mismatch",
+                            probes = identity.as_str(),
+                            peer_probes = theirs.as_str(),
+                            "the peer does not hold the same client probe list (another list, \
+                             none, or a version without it): neither host acts on the other's \
+                             client-network reading until they match"
+                        );
+                    }
+                    *shown = (agreement.key(), theirs);
+                    compared = Some((identity, std::time::Instant::now()));
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+    }
     tokio::spawn(async move {
         loop {
-            let reading = client_net_reading().await;
-            if let Some(b) = &beacon {
-                b.set_gateway(reading.ok);
+            if client_net_watch_read(
+                &mut watch,
+                beacon.as_ref(),
+                crate::client_probe::read_file(),
+            ) {
+                // The reading now comes from other addresses: what the old
+                // ones confirmed says nothing about these. "Not answered"
+                // is published before the list, so no reader ever pairs the
+                // new list with the old confirmation.
+                CLIENT_NET_ANSWERED_SINCE_BOOT.store(false, Ordering::Relaxed);
+                // The silence of the new list is counted from now, so the
+                // once-per-boot alert never reads the old list's watch time.
+                since = crate::heal_state::unix_now();
+                CLIENT_NET_WATCH_SINCE.store(since, Ordering::Relaxed);
+                crate::client_probe::set_in_force(&watch.list);
+                let _ = std::fs::remove_file(CLIENT_PROBE_MARKER.as_str());
+                info!(
+                    heal_event = "client_probe_changed",
+                    probes = crate::client_probe::canonical(&watch.list).as_str(),
+                    "the client probe list changed; its reading starts again from not \
+                     confirmed since boot"
+                );
             }
+            let reading = client_net_reading().await;
+            client_net_watch_observe(&mut watch, beacon.as_ref(), reading.ok);
+            CLIENT_NET_ANSWERED_SINCE_BOOT.store(watch.answered, Ordering::Relaxed);
             if reading.ok {
-                CLIENT_NET_ANSWERED_SINCE_BOOT.store(true, Ordering::Relaxed);
-                if !std::path::Path::new(CLIENT_NET_MARKER).exists() {
-                    let _ = std::fs::write(CLIENT_NET_MARKER, b"1");
+                match watch.marker() {
+                    // The gateway alone answered: the marker every version
+                    // restores from.
+                    crate::client_probe::Marker::Gateway => {
+                        if !std::path::Path::new(CLIENT_NET_MARKER).exists() {
+                            let _ = std::fs::write(CLIENT_NET_MARKER, b"1");
+                        }
+                    }
+                    crate::client_probe::Marker::Probes(list) => {
+                        let path = CLIENT_PROBE_MARKER.as_str();
+                        if std::fs::read_to_string(path).ok().as_deref() != Some(list.as_str()) {
+                            let _ = std::fs::write(path, &list);
+                        }
+                    }
                 }
             }
+            let identity = crate::client_probe::canonical(&watch.list);
+            let (peer_list, peer_probes) = CLIENT_PROBE_PEER_LIST
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             let flag = |b: bool| if b { "1" } else { "0" };
             crate::arbitration::write_status(
                 CLIENT_NET_STATUS_PATH.as_str(),
                 &[
                     ("gateway", reading.gateway.as_deref().unwrap_or("")),
+                    ("probes", identity.as_str()),
+                    ("peer_list", peer_list),
+                    ("peer_probes", peer_probes.as_str()),
                     ("answers", flag(reading.ok)),
-                    (
-                        "answered_since_boot",
-                        flag(client_net_answered_since_boot()),
-                    ),
+                    ("answered_since_boot", flag(watch.answered)),
                     ("watching_since", &since.to_string()),
                 ],
             );
@@ -1978,35 +2420,173 @@ fn spawn_client_net_watch(beacon: Option<crate::peer_signal::PeerBeacon>, every:
     });
 }
 
-/// The gateway that `twinstor status` reports as silent since boot, from the
-/// watch's status file: the file is fresh, names a gateway that has not
-/// answered since this host booted, and the daemon has watched it long
-/// enough. `None` otherwise, and whenever a key is missing or unreadable.
-pub(crate) fn client_net_silent_since_boot(status: &str, now_unix: u64) -> Option<String> {
-    let value = |k: &str| crate::arbitration::status_value(status, k);
-    let updated: u64 = value("updated_unix")?.parse().ok()?;
-    let since: u64 = value("watching_since")?.parse().ok()?;
-    let gateway = value("gateway").filter(|g| !g.is_empty())?;
-    (now_unix.saturating_sub(updated) <= 60
-        && value("answered_since_boot")? == "0"
-        && now_unix.saturating_sub(since) >= CLIENT_NET_SILENT_SHOWN_AFTER_SECS)
-        .then_some(gateway)
+/// What the watch's status file says about the client network, for
+/// `twinstor status`, doctor and the `client-probe` command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClientNetState {
+    /// A fresh reading that answers.
+    Ok,
+    /// It answered earlier since boot and does not now: an outage.
+    NoAnswer,
+    /// Nothing has answered since the daemon started watching, and it has
+    /// watched long enough to say so: a configuration to fix.
+    Silent,
+    /// Nothing has answered yet and the daemon has not watched long enough
+    /// (the network may come up after it).
+    Waiting,
+    /// Nothing is known: no fresh reading (the daemon is stopped or has
+    /// just started), or nothing is pinged.
+    Unknown,
 }
 
-/// Whether to raise the silent-gateway alert now: the gateway has not
-/// answered since boot, the daemon has watched it past the alert window, and
-/// no alert was raised this boot within the re-alert period. The last alert
-/// is kept in tmpfs, so a daemon restart does not raise it again.
+impl ClientNetState {
+    /// The `--plain` value. The two states that say nothing share one.
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            ClientNetState::Ok => "ok",
+            ClientNetState::NoAnswer => "no-answer",
+            ClientNetState::Silent => "silent-since-boot",
+            ClientNetState::Waiting | ClientNetState::Unknown => "unknown",
+        }
+    }
+
+    /// Whether the state degrades the health verdict. `Waiting` does: on a
+    /// pool whose gateway never answers it comes between two `Silent` at
+    /// each daemon restart, and the verdict must not read healthy for that
+    /// minute. A host whose gateway answers leaves it at its first reading.
+    /// `Unknown` does not: a stopped daemon has its own, stronger verdict.
+    pub(crate) fn degrades(self) -> bool {
+        matches!(
+            self,
+            ClientNetState::NoAnswer | ClientNetState::Silent | ClientNetState::Waiting
+        )
+    }
+}
+
+/// Read `ClientNetState` from the watch's status file. Anything missing or
+/// unreadable is `Unknown`, never `Ok`.
+pub(crate) fn client_net_state(status: &str, now_unix: u64) -> ClientNetState {
+    let value = |k: &str| crate::arbitration::status_value(status, k);
+    let number = |k: &str| value(k).and_then(|v| v.parse::<u64>().ok());
+    let (Some(updated), Some(since)) = (number("updated_unix"), number("watching_since")) else {
+        return ClientNetState::Unknown;
+    };
+    let pinged = ["gateway", "probes"]
+        .iter()
+        .any(|k| value(k).is_some_and(|v| !v.is_empty()));
+    if !pinged || now_unix.saturating_sub(updated) > 60 {
+        return ClientNetState::Unknown;
+    }
+    match (
+        value("answers").as_deref(),
+        value("answered_since_boot").as_deref(),
+    ) {
+        (Some("1"), _) => ClientNetState::Ok,
+        (Some("0"), Some("1")) => ClientNetState::NoAnswer,
+        (Some("0"), Some("0")) => {
+            if now_unix.saturating_sub(since) >= CLIENT_NET_SILENT_SHOWN_AFTER_SECS {
+                ClientNetState::Silent
+            } else {
+                ClientNetState::Waiting
+            }
+        }
+        _ => ClientNetState::Unknown,
+    }
+}
+
+/// The files in /run the client-network watch and its alert leave, for
+/// uninstall. The gateway's marker is not among them: it says the gateway
+/// answered since boot, which stays true.
+pub(crate) fn client_net_run_files() -> Vec<String> {
+    vec![
+        CLIENT_NET_STATUS_PATH.clone(),
+        CLIENT_NET_ALERTED_PATH.clone(),
+        CLIENT_PROBE_MARKER.clone(),
+    ]
+}
+
+/// Whether a daemon is publishing the client-network reading now.
+pub(crate) fn client_net_watch_fresh(status: &str, now_unix: u64) -> bool {
+    crate::arbitration::status_value(status, "updated_unix")
+        .and_then(|v| v.parse::<u64>().ok())
+        .is_some_and(|updated| now_unix.saturating_sub(updated) <= 60)
+}
+
+/// Whether a change of the client probe list is refused for now: the
+/// reading answered earlier since boot and does not answer now, so an
+/// outage may be in progress, and a new list starts unconfirmed, which
+/// makes this host drop out of a hold in progress. `force` overrides.
+pub(crate) fn client_probe_change_refused(state: ClientNetState, force: bool) -> bool {
+    state == ClientNetState::NoAnswer && !force
+}
+
+/// The stage `twinstor status` shows while nothing answers on the client
+/// network and the peer answers over the switch: its text and its hint.
+/// With the gateway alone it is a router outage. With client probes set
+/// (`probes`, comma-separated) the gateway may never have answered, so the
+/// probe devices are named beside it and nothing is called a router outage.
+fn gateway_outage_stage_text(probes: &str, gateway: &str) -> (String, &'static str) {
+    if probes.is_empty() {
+        return (
+            "gateway unreachable but the peer answers over the switch: router outage, \
+             isolated stand-down suppressed"
+                .to_string(),
+            "restore the default gateway (router); nothing to do on the hosts",
+        );
+    }
+    let pinged = if gateway.is_empty() {
+        probes.replace(',', ", ")
+    } else {
+        format!("{}, gateway {gateway}", probes.replace(',', ", "))
+    };
+    (
+        format!(
+            "nothing answers on the client network ({pinged}) but the peer answers over the \
+             switch: isolated stand-down suppressed"
+        ),
+        "check the probe device and the gateway",
+    )
+}
+
+/// Whether the "this pool master is isolated from the client network" alert
+/// may be raised. In fate-shared mode the check only alerts, and a client
+/// network that has not answered since boot is a gateway that drops ICMP
+/// echo, reported as such: telling the operator to reconnect a cable would
+/// be false. Arbitrated mode alerts as before: there the alert announces a
+/// stand-down.
+fn master_isolated_alert_applies(arbitrated: bool, answered_since_boot: bool) -> bool {
+    arbitrated || answered_since_boot
+}
+
+/// The peer's client-network probe list when `twinstor status` must report
+/// that it is not this host's (empty: the peer serves none), from a fresh
+/// status file of the watch. `None` when the lists match or nothing is
+/// known.
+pub(crate) fn client_net_peer_list_differs(status: &str, now_unix: u64) -> Option<String> {
+    let value = |k: &str| crate::arbitration::status_value(status, k);
+    let fresh = value("updated_unix")
+        .and_then(|v| v.parse::<u64>().ok())
+        .is_some_and(|updated| now_unix.saturating_sub(updated) <= 60);
+    if fresh && value("peer_list").as_deref() == Some("differs") {
+        Some(value("peer_probes").unwrap_or_default())
+    } else {
+        None
+    }
+}
+
+/// Whether to raise the silent-gateway alert now: nothing has answered
+/// since boot, the daemon has watched past the alert window, and no alert
+/// was raised this boot. Once per boot and never repeated: an operator who
+/// can neither change the gateway nor name another device has no way to
+/// stop it, and `twinstor status` shows the condition for as long as it
+/// lasts. The record is kept in tmpfs, so a daemon restart does not raise
+/// it again.
 fn client_net_silent_alert_due(
     answered_since_boot: bool,
     watched_secs: u64,
-    last_alert_unix: Option<u64>,
-    now_unix: u64,
+    alerted_this_boot: bool,
 ) -> bool {
-    !answered_since_boot
-        && watched_secs >= CLIENT_NET_SILENT_ALERT_AFTER_SECS
-        && last_alert_unix
-            .is_none_or(|t| now_unix.saturating_sub(t) >= DEGRADED_REALERT_AFTER.as_secs())
+    !answered_since_boot && watched_secs >= CLIENT_NET_SILENT_ALERT_AFTER_SECS && !alerted_this_boot
 }
 
 /// Whether `addr` is one of this host's own addresses. Binding a UDP socket
@@ -3368,7 +3948,7 @@ fn whole_switch_guard_decision(
 fn isolated_slave_standdown_decision(
     standdown_enabled: bool,
     self_slave: bool,
-    gateway_ok: bool,
+    gateway: IsolationReading,
     peer_reachable_over_switch: bool,
     peer_gateway_up: bool,
     peer_uptodate: bool,
@@ -3377,6 +3957,7 @@ fn isolated_slave_standdown_decision(
     now: std::time::Instant,
     after: Duration,
 ) -> bool {
+    let gateway_ok = gateway.ok();
     if !(standdown_enabled
         && self_slave
         && !gateway_ok
@@ -3655,7 +4236,7 @@ fn current_boot_id() -> String {
 #[allow(clippy::too_many_arguments)]
 fn master_isolated_decision(
     i_am_master: bool,
-    gateway_ok: bool,
+    gateway: IsolationReading,
     peer_reachable_over_switch: bool,
     peer_replication_alive: bool,
     peer_uptodate: bool,
@@ -3681,6 +4262,7 @@ fn master_isolated_decision(
     alerted_at: Option<std::time::Instant>,
     now: std::time::Instant,
 ) -> IsolationAction {
+    let gateway_ok = gateway.ok();
     if !i_am_master || gateway_ok || peer_reachable_over_switch || !peer_replication_alive {
         return IsolationAction::None;
     }
@@ -13243,12 +13825,17 @@ impl StateMachine {
         // a readable direct-link peer it also keeps the beacon's gateway state
         // fresh; otherwise the beacon keeps serving "unknown".
         if !cfg!(test) {
-            let (beacon, every) = if self.arbitrated && read_first_direct_peer().await.is_some() {
+            let peer_dl = if self.arbitrated {
+                read_first_direct_peer().await
+            } else {
+                None
+            };
+            let (beacon, every) = if peer_dl.is_some() {
                 (Some(self.beacon.clone()), Duration::from_secs(3))
             } else {
                 (None, Duration::from_secs(10))
             };
-            spawn_client_net_watch(beacon, every);
+            spawn_client_net_watch(beacon, peer_dl, every);
         }
         // Direct-link gateway beacon (arbitrated only). Serve our own gateway_ok
         // over the direct link so an isolated peer can tell single-host isolation
@@ -13283,7 +13870,7 @@ impl StateMachine {
                         let peer_gw = if gateway_ok {
                             crate::peer_signal::PeerGateway::Up
                         } else {
-                            crate::peer_signal::peer_gateway(&guard_peer_dl).await
+                            peer_client_net(&guard_peer_dl).await
                         };
                         let peer_up_now = matches!(peer_gw, crate::peer_signal::PeerGateway::Up);
                         let peer_down_now =
@@ -19427,10 +20014,11 @@ impl StateMachine {
                         heal_event = "gateway_silent_peer_reachable",
                         peer = peer.as_str(),
                         dev = dev.as_str(),
-                        "the default gateway has not answered since this host booted, and the \
-                           peer answers over the switch on the gateway network: not a host \
-                           isolation, and not shown as a router outage (the gateway may drop \
-                           ICMP echo). No isolated stand-down while the peer answers"
+                        "the default gateway has not answered since boot (or since the daemon \
+                           started watching it), and the peer answers over the switch on the \
+                           gateway network: not a host isolation, and not shown as a router \
+                           outage (the gateway may drop ICMP echo). No isolated stand-down \
+                           while the peer answers"
                     );
                 }
                 self.gateway_outage_stage_show();
@@ -19493,16 +20081,15 @@ impl StateMachine {
         if crate::heal_state::read().is_some_and(|h| h.stage != GATEWAY_OUTAGE_STAGE) {
             return;
         }
-        crate::heal_state::write(
-            GATEWAY_OUTAGE_STAGE,
-            "gateway unreachable but the peer answers over the switch: router outage, \
-             isolated stand-down suppressed",
-            Some("restore the default gateway (router); nothing to do on the hosts"),
-            0,
-            0,
-            0,
-            started,
+        let gateway = std::fs::read_to_string(CLIENT_NET_STATUS_PATH.as_str())
+            .ok()
+            .and_then(|status| crate::arbitration::status_value(&status, "gateway"))
+            .unwrap_or_default();
+        let (detail, hint) = gateway_outage_stage_text(
+            &crate::client_probe::canonical(&crate::client_probe::in_force()),
+            &gateway,
         );
+        crate::heal_state::write(GATEWAY_OUTAGE_STAGE, &detail, Some(hint), 0, 0, 0, started);
     }
 
     /// Clear the router-outage stage if it is the one shown. Status only, like
@@ -22176,19 +22763,27 @@ impl StateMachine {
         self.last_tiebreaker_check = Some(now);
 
         let mut targets: Vec<String> = Vec::new();
+        let probes = crate::client_probe::local();
+        targets.extend(probes.iter().map(|p| p.to_string()));
         if let Some(gw) = crate::setup::detect_default_gateway().await {
             targets.push(gw);
         }
         if let Ok(text) = std::fs::read_to_string(crate::setup::PING_TARGETS_PATH) {
             targets.extend(crate::setup::parse_ping_targets(&text));
         }
+        let probe_dev = probe_ping_dev(&probes).await;
 
         let mut any_reachable = false;
-        for t in &targets {
+        for (i, t) in targets.iter().enumerate() {
+            let dev = if i < probes.len() {
+                probe_dev.as_deref()
+            } else {
+                None
+            };
             let ok = tokio::time::timeout(
                 Duration::from_secs(4),
                 tokio::process::Command::new("ping")
-                    .args(["-c", "1", "-W", "2", t])
+                    .args(fence_set_ping_args(&["-c", "1", "-W", "2"], t, dev))
                     .output(),
             )
             .await
@@ -22278,7 +22873,7 @@ impl StateMachine {
     /// Silent-gateway alert (checked once a minute): the default gateway has
     /// not answered since this host booted, so every check that reads the
     /// client network from it is impaired, and nothing else says so. Raised
-    /// once per boot, then daily (`client_net_silent_alert_due`).
+    /// once per boot (`client_net_silent_alert_due`).
     ///
     /// Alert-only, like the tiebreaker-health monitor: it never feeds a
     /// fencing or stand-down decision.
@@ -22299,32 +22894,42 @@ impl StateMachine {
             return;
         }
         let now_unix = crate::heal_state::unix_now();
-        let last_alert = std::fs::read_to_string(CLIENT_NET_ALERTED_PATH.as_str())
-            .ok()
-            .and_then(|t| t.trim().parse::<u64>().ok());
         if !client_net_silent_alert_due(
             client_net_answered_since_boot(),
             now_unix.saturating_sub(since),
-            last_alert,
-            now_unix,
+            std::path::Path::new(CLIENT_NET_ALERTED_PATH.as_str()).exists(),
         ) {
             return;
         }
-        // No default route at all is the tiebreaker monitor's case.
-        let Some(gw) = crate::setup::detect_default_gateway().await else {
+        let gw = crate::setup::detect_default_gateway().await;
+        let probes = crate::client_probe::canonical(&crate::client_probe::in_force());
+        // Nothing pinged at all (no default route, no client probe) is the
+        // tiebreaker monitor's case.
+        if gw.is_none() && probes.is_empty() {
             return;
-        };
+        }
         let extra_targets = std::fs::read_to_string(crate::setup::PING_TARGETS_PATH)
             .is_ok_and(|t| !crate::setup::parse_ping_targets(&t).is_empty());
         let body = format!(
             "TwinStor: {} {}",
-            crate::setup::gateway_silent_since_boot_text(&gw, self.arbitrated, !extra_targets),
-            crate::setup::GATEWAY_SILENT_REMEDY
+            crate::setup::gateway_silent_since_boot_text(
+                gw.as_deref(),
+                &probes.replace(',', ", "),
+                self.arbitrated,
+                !extra_targets
+            ),
+            if probes.is_empty() {
+                crate::setup::GATEWAY_SILENT_REMEDY
+            } else {
+                crate::setup::PROBE_SILENT_REMEDY
+            }
         );
         warn!(
             heal_event = "gateway_silent_since_boot",
-            gateway = gw.as_str(),
-            "the default gateway has not answered ping since this host booted; alerting"
+            gateway = gw.as_deref().unwrap_or(""),
+            probes = probes.as_str(),
+            "nothing on the client network has answered ping since boot (or since the daemon \
+             started watching it); alerting"
         );
         if xapi::send_gateway_silent_alert(&body).await {
             let _ = std::fs::write(CLIENT_NET_ALERTED_PATH.as_str(), now_unix.to_string());
@@ -23893,7 +24498,7 @@ impl StateMachine {
         let raw_peer_gw = if gateway_ok {
             crate::peer_signal::PeerGateway::Up
         } else {
-            crate::peer_signal::peer_gateway(&peer_dl).await
+            peer_client_net(&peer_dl).await
         };
         // Absorb a transient beacon probe miss. A single direct-link
         // `Unreachable` (a 3 s TCP probe that timed out under replication
@@ -24190,7 +24795,13 @@ impl StateMachine {
         let self_slave = std::fs::read_to_string("/etc/xensource/pool.conf")
             .map(|c| c.trim() != "master")
             .unwrap_or(false);
-        let gateway_ok = ping_default_gateway().await;
+        // With a client-network probe that has not answered since boot, "down"
+        // says nothing about this host: no clock, no stand-down.
+        let gateway = IsolationReading::gated(
+            ping_default_gateway().await,
+            own_client_net_reading_counts(),
+        );
+        let gateway_ok = gateway.ok();
         // A slave that lost its gateway but still reaches the master over the
         // switch is not cut off from the client network (the gateway or router
         // is). Probed only once the local signals line up.
@@ -24207,7 +24818,7 @@ impl StateMachine {
         let (peer_gateway_up, peer_uptodate, has_vms) =
             if self_slave && !gateway_ok && !peer_reachable_over_switch {
                 let pg = matches!(
-                    crate::peer_signal::peer_gateway(&peer_dl).await,
+                    peer_client_net(&peer_dl).await,
                     crate::peer_signal::PeerGateway::Up
                 );
                 let put = self
@@ -24241,7 +24852,7 @@ impl StateMachine {
         if isolated_slave_standdown_decision(
             self.config.ha.self_standdown_isolated_master,
             self_slave,
-            gateway_ok,
+            gateway,
             peer_reachable_over_switch,
             peer_gateway_up,
             peer_uptodate,
@@ -24392,6 +25003,11 @@ impl StateMachine {
             // None.
             self.isolated_master_since = None;
             self.isolated_master_recovered_since = None;
+            // With a client-network probe that has not answered since boot,
+            // "down" says nothing about this host: the decision returns None,
+            // which resets the clock, with VMs here or without.
+            let gateway = IsolationReading::gated(gateway_ok, own_client_net_reading_counts());
+            let gateway_ok = gateway.ok();
             // A master that lost its gateway but still reaches the peer over
             // the switch is not isolated from the client network: the gateway
             // or router is out. Probed only once the gateway is down; a hit
@@ -24438,7 +25054,7 @@ impl StateMachine {
             };
             match master_isolated_decision(
                 true,
-                gateway_ok,
+                gateway,
                 peer_reachable_over_switch,
                 peer_alive,
                 peer_uptodate,
@@ -24498,6 +25114,12 @@ impl StateMachine {
                         );
                     }
                 }
+                // Not raised, and decided again at the next pass.
+                IsolationAction::Alert
+                    if !master_isolated_alert_applies(
+                        arbitrated,
+                        client_net_answered_since_boot(),
+                    ) => {}
                 IsolationAction::Alert => {
                     self.master_isolated_alerted_at = Some(now);
                     let vms = crate::xapi::local_running_vm_count().await;
@@ -24539,7 +25161,7 @@ impl StateMachine {
         let master_client_isolated = if i_follow_peer {
             let peer_gw = if arbitrated {
                 match direct_peers.first() {
-                    Some(ip) => crate::peer_signal::peer_gateway(ip).await,
+                    Some(ip) => peer_client_net(ip).await,
                     None => crate::peer_signal::PeerGateway::Unknown,
                 }
             } else {
@@ -41551,7 +42173,7 @@ poll_interval_ms = 10
         assert_eq!(
             master_isolated_decision(
                 true,
-                false,
+                IsolationReading::gated(false, true),
                 false,
                 true,
                 true,
@@ -41567,7 +42189,7 @@ poll_interval_ms = 10
         assert_eq!(
             master_isolated_decision(
                 true,
-                true,
+                IsolationReading::gated(true, true),
                 false,
                 true,
                 true,
@@ -41583,7 +42205,7 @@ poll_interval_ms = 10
         assert_eq!(
             master_isolated_decision(
                 false,
-                false,
+                IsolationReading::gated(false, true),
                 false,
                 true,
                 true,
@@ -41599,7 +42221,7 @@ poll_interval_ms = 10
         assert_eq!(
             master_isolated_decision(
                 true,
-                false,
+                IsolationReading::gated(false, true),
                 false,
                 false,
                 true,
@@ -41616,7 +42238,7 @@ poll_interval_ms = 10
         assert_eq!(
             master_isolated_decision(
                 true,
-                false,
+                IsolationReading::gated(false, true),
                 false,
                 true,
                 true,
@@ -41635,7 +42257,7 @@ poll_interval_ms = 10
         assert_eq!(
             master_isolated_decision(
                 true,
-                false,
+                IsolationReading::gated(false, true),
                 false,
                 true,
                 true,
@@ -41653,7 +42275,7 @@ poll_interval_ms = 10
         assert_ne!(
             master_isolated_decision(
                 true,
-                false,
+                IsolationReading::gated(false, true),
                 false,
                 true,
                 true,
@@ -41674,7 +42296,7 @@ poll_interval_ms = 10
         assert_eq!(
             master_isolated_decision(
                 true,
-                false,
+                IsolationReading::gated(false, true),
                 false,
                 true,
                 true,
@@ -41690,7 +42312,7 @@ poll_interval_ms = 10
         assert_eq!(
             master_isolated_decision(
                 true,
-                false,
+                IsolationReading::gated(false, true),
                 false,
                 true,
                 true,
@@ -41728,7 +42350,7 @@ poll_interval_ms = 10
         assert_eq!(
             master_isolated_decision(
                 true,
-                false,
+                IsolationReading::gated(false, true),
                 false,
                 true,
                 true,
@@ -41747,7 +42369,7 @@ poll_interval_ms = 10
         assert_eq!(
             master_isolated_decision(
                 true,
-                false,
+                IsolationReading::gated(false, true),
                 false,
                 true,
                 true,
@@ -41764,7 +42386,7 @@ poll_interval_ms = 10
         assert_eq!(
             master_isolated_decision(
                 true,
-                false,
+                IsolationReading::gated(false, true),
                 false,
                 true,
                 false,
@@ -41781,7 +42403,7 @@ poll_interval_ms = 10
         assert_eq!(
             master_isolated_decision(
                 true,
-                false,
+                IsolationReading::gated(false, true),
                 false,
                 true,
                 true,
@@ -41799,7 +42421,7 @@ poll_interval_ms = 10
         assert_eq!(
             master_isolated_decision(
                 true,
-                true,
+                IsolationReading::gated(true, true),
                 false,
                 true,
                 true,
@@ -41815,7 +42437,7 @@ poll_interval_ms = 10
         assert_eq!(
             master_isolated_decision(
                 false,
-                false,
+                IsolationReading::gated(false, true),
                 false,
                 true,
                 true,
@@ -41831,7 +42453,7 @@ poll_interval_ms = 10
         assert_eq!(
             master_isolated_decision(
                 true,
-                false,
+                IsolationReading::gated(false, true),
                 false,
                 false,
                 true,
@@ -41857,7 +42479,7 @@ poll_interval_ms = 10
         assert_eq!(
             master_isolated_decision(
                 true,
-                false,
+                IsolationReading::gated(false, true),
                 false,
                 true,
                 true,
@@ -41876,7 +42498,7 @@ poll_interval_ms = 10
         assert_eq!(
             master_isolated_decision(
                 true,
-                false,
+                IsolationReading::gated(false, true),
                 false,
                 true,
                 true,
@@ -41894,7 +42516,7 @@ poll_interval_ms = 10
         assert_eq!(
             master_isolated_decision(
                 true,
-                false,
+                IsolationReading::gated(false, true),
                 false,
                 true,
                 true,
@@ -41911,7 +42533,7 @@ poll_interval_ms = 10
         assert_eq!(
             master_isolated_decision(
                 true,
-                false,
+                IsolationReading::gated(false, true),
                 false,
                 true,
                 true,
@@ -41929,7 +42551,7 @@ poll_interval_ms = 10
         assert_eq!(
             master_isolated_decision(
                 true,
-                false,
+                IsolationReading::gated(false, true),
                 false,
                 true,
                 false,
@@ -41948,7 +42570,7 @@ poll_interval_ms = 10
         assert_eq!(
             master_isolated_decision(
                 true,
-                false,
+                IsolationReading::gated(false, true),
                 false,
                 true,
                 true,
@@ -41964,7 +42586,7 @@ poll_interval_ms = 10
         assert_eq!(
             master_isolated_decision(
                 true,
-                false,
+                IsolationReading::gated(false, true),
                 false,
                 true,
                 true,
@@ -41981,7 +42603,7 @@ poll_interval_ms = 10
         assert_eq!(
             master_isolated_decision(
                 true,
-                false,
+                IsolationReading::gated(false, true),
                 false,
                 true,
                 true,
@@ -42335,7 +42957,7 @@ poll_interval_ms = 10
         assert!(isolated_slave_standdown_decision(
             true,
             true,
-            false,
+            IsolationReading::gated(false, true),
             false,
             true,
             true,
@@ -42348,7 +42970,7 @@ poll_interval_ms = 10
         assert!(!isolated_slave_standdown_decision(
             true,
             true,
-            false,
+            IsolationReading::gated(false, true),
             false,
             true,
             true,
@@ -42361,7 +42983,7 @@ poll_interval_ms = 10
         assert!(!isolated_slave_standdown_decision(
             true,
             true,
-            false,
+            IsolationReading::gated(false, true),
             false,
             true,
             true,
@@ -42374,7 +42996,7 @@ poll_interval_ms = 10
         assert!(!isolated_slave_standdown_decision(
             false,
             true,
-            false,
+            IsolationReading::gated(false, true),
             false,
             true,
             true,
@@ -42386,7 +43008,7 @@ poll_interval_ms = 10
         assert!(!isolated_slave_standdown_decision(
             true,
             false,
-            false,
+            IsolationReading::gated(false, true),
             false,
             true,
             true,
@@ -42398,7 +43020,7 @@ poll_interval_ms = 10
         assert!(!isolated_slave_standdown_decision(
             true,
             true,
-            true,
+            IsolationReading::gated(true, true),
             false,
             true,
             true,
@@ -42412,7 +43034,7 @@ poll_interval_ms = 10
         assert!(!isolated_slave_standdown_decision(
             true,
             true,
-            false,
+            IsolationReading::gated(false, true),
             false,
             false,
             true,
@@ -42424,7 +43046,7 @@ poll_interval_ms = 10
         assert!(!isolated_slave_standdown_decision(
             true,
             true,
-            false,
+            IsolationReading::gated(false, true),
             false,
             true,
             false,
@@ -42436,7 +43058,7 @@ poll_interval_ms = 10
         assert!(!isolated_slave_standdown_decision(
             true,
             true,
-            false,
+            IsolationReading::gated(false, true),
             false,
             true,
             true,
@@ -42658,79 +43280,493 @@ poll_interval_ms = 10
     }
 
     #[test]
-    fn client_net_status_reports_a_gateway_silent_since_boot() {
-        let file = |answered: &str, since: u64, updated: u64, gw: &str| {
+    fn client_net_status_reads_three_states_and_says_when_nothing_is_known() {
+        use ClientNetState::*;
+        let file = |answers: &str, answered: &str, since: u64, updated: u64, gw: &str, p: &str| {
             format!(
-                "gateway={gw}\nanswers=0\nanswered_since_boot={answered}\n\
+                "gateway={gw}\nprobes={p}\nanswers={answers}\nanswered_since_boot={answered}\n\
                  watching_since={since}\nupdated_unix={updated}\n"
             )
         };
         let now = 10_000;
-        // Silent since boot, watched for two minutes, fresh file.
+        let state = |text: &str| client_net_state(text, now);
+        // A fresh reading that answers.
         assert_eq!(
-            client_net_silent_since_boot(&file("0", now - 120, now - 3, "192.0.2.1"), now),
-            Some("192.0.2.1".to_string())
+            state(&file("1", "1", now - 120, now - 3, "192.0.2.1", "")),
+            Ok
         );
-        // It answered since boot: an outage, not a configuration problem.
+        // It answered earlier since boot and does not now: an outage.
         assert_eq!(
-            client_net_silent_since_boot(&file("1", now - 120, now - 3, "192.0.2.1"), now),
+            state(&file("0", "1", now - 120, now - 3, "192.0.2.1", "")),
+            NoAnswer
+        );
+        // Never answered, watched for two minutes: a configuration to fix.
+        assert_eq!(
+            state(&file("0", "0", now - 120, now - 3, "192.0.2.1", "")),
+            Silent
+        );
+        // The same with a probe, and with a probe on a host that lost its
+        // default route.
+        assert_eq!(
+            state(&file(
+                "0",
+                "0",
+                now - 120,
+                now - 3,
+                "192.0.2.1",
+                "192.0.2.10"
+            )),
+            Silent
+        );
+        assert_eq!(
+            state(&file("0", "0", now - 120, now - 3, "", "192.0.2.10")),
+            Silent
+        );
+        // The daemon has only just started watching: not `Ok`, and not yet
+        // `Silent` (the network may come up after the daemon).
+        assert_eq!(
+            state(&file("0", "0", now - 20, now - 3, "192.0.2.1", "")),
+            Waiting
+        );
+        // A stale file (daemon stopped), a host with nothing to ping, a file
+        // with a key missing or unreadable: nothing is known, never `Ok`.
+        assert_eq!(
+            state(&file("1", "1", now - 900, now - 300, "192.0.2.1", "")),
+            Unknown
+        );
+        assert_eq!(state(&file("0", "0", now - 120, now - 3, "", "")), Unknown);
+        assert_eq!(state(""), Unknown);
+        assert_eq!(state("gateway=192.0.2.1\n"), Unknown);
+        assert_eq!(
+            state(&file("", "", now - 120, now - 3, "192.0.2.1", "")),
+            Unknown
+        );
+        // What `--plain` prints, and what degrades the verdict. On a pool
+        // whose gateway never answers a daemon restart goes Silent, Waiting,
+        // Silent: degraded throughout, never healthy in between.
+        assert_eq!(
+            [Ok, NoAnswer, Silent, Waiting, Unknown].map(ClientNetState::key),
+            ["ok", "no-answer", "silent-since-boot", "unknown", "unknown"]
+        );
+        assert_eq!(
+            [Ok, NoAnswer, Silent, Waiting, Unknown].map(ClientNetState::degrades),
+            [false, true, true, true, false]
+        );
+        // The daemon publishes now, or does not.
+        assert!(client_net_watch_fresh(
+            &file("0", "0", now - 20, now - 3, "", ""),
+            now
+        ));
+        assert!(!client_net_watch_fresh(
+            &file("1", "1", now - 900, now - 300, "192.0.2.1", ""),
+            now
+        ));
+        assert!(!client_net_watch_fresh("", now));
+        // A change of the list is refused only during what looks like an
+        // outage, and `--force` overrides.
+        for s in [Ok, Silent, Waiting, Unknown] {
+            assert!(!client_probe_change_refused(s, false), "{s:?}");
+        }
+        assert!(client_probe_change_refused(NoAnswer, false));
+        assert!(!client_probe_change_refused(NoAnswer, true));
+        // The peer's list: reported only from a fresh file that says so.
+        let differs = |list: &str, updated: u64| {
+            client_net_peer_list_differs(
+                &format!("peer_list={list}\nupdated_unix={updated}\n"),
+                now,
+            )
+        };
+        assert_eq!(differs("differs", now - 3), Some(String::new()));
+        assert_eq!(
+            client_net_peer_list_differs(
+                &format!(
+                    "peer_list=differs\npeer_probes=192.0.2.11\nupdated_unix={}\n",
+                    now - 3
+                ),
+                now
+            ),
+            Some("192.0.2.11".to_string())
+        );
+        assert_eq!(differs("differs", now - 300), Option::None);
+        for other in ["same", "unreachable", ""] {
+            assert_eq!(differs(other, now - 3), Option::None, "{other}");
+        }
+        assert_eq!(client_net_peer_list_differs("", now), Option::None);
+    }
+
+    #[test]
+    fn a_client_probe_must_sit_on_the_gateway_network_and_belong_to_no_host() {
+        let default = "default via 192.0.2.1 dev xenbr0 proto static\n";
+        let on_link = "192.0.2.10 dev xenbr0 src 192.0.2.133 uid 0\n    cache\n";
+        let ok = |c: &str, excluded: &[&str], local: bool, route: &str, def: &str| {
+            let excluded: Vec<std::net::IpAddr> =
+                excluded.iter().map(|e| e.parse().unwrap()).collect();
+            client_probe_refusal(c.parse().unwrap(), &excluded, local, route, def)
+        };
+        assert_eq!(
+            ok("192.0.2.10", &["192.0.2.138"], false, on_link, default),
             Option::None
         );
-        // The daemon has only just started watching: the network may not be up.
+        // An address of this host, of the other host, or of the direct link
+        // answers whenever that host or the cable is up.
+        let own = ok("192.0.2.10", &[], true, on_link, default).unwrap();
+        assert!(own.contains("one of the two hosts"), "{own}");
+        let peer = ok("192.0.2.10", &["192.0.2.10"], false, on_link, default).unwrap();
+        assert!(peer.contains("one of the two hosts"), "{peer}");
+        // The gateway is already pinged.
+        let gw = ok("192.0.2.1", &[], false, on_link, default).unwrap();
+        assert!(gw.contains("default gateway"), "{gw}");
+        // Behind a router: it answers through the gateway, not beside it.
+        let routed = "198.51.100.7 via 192.0.2.1 dev xenbr0 src 192.0.2.133 uid 0\n";
+        let far = ok("198.51.100.7", &[], false, routed, default).unwrap();
+        assert!(far.contains("not directly connected"), "{far}");
+        // Directly connected, but on another network (a storage network, the cable).
+        let other = "10.99.99.7 dev xenbr1 src 10.99.99.1 uid 0\n";
+        let off = ok("10.99.99.7", &[], false, other, default).unwrap();
+        assert!(off.contains("xenbr1") && off.contains("xenbr0"), "{off}");
+        // No default route: no client network to compare with.
+        let none = ok("192.0.2.10", &[], false, on_link, "").unwrap();
+        assert!(none.contains("no default route"), "{none}");
+        // Not an address a device can hold.
+        for bad in ["127.0.0.1", "0.0.0.0", "224.0.0.1", "255.255.255.255"] {
+            assert!(ok(bad, &[], false, on_link, default).is_some(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_probe_is_pinged_through_the_default_route_device_beside_the_gateway() {
+        let probes: Vec<std::net::Ipv4Addr> = vec!["192.0.2.10".parse().unwrap()];
+        let pings = client_net_pings(&probes, Some("192.0.2.1"), Some("xenbr0"));
+        assert_eq!(pings.len(), 2);
         assert_eq!(
-            client_net_silent_since_boot(&file("0", now - 20, now - 3, "192.0.2.1"), now),
-            Option::None
+            pings[0][6..],
+            ["-I", "xenbr0", "192.0.2.10"].map(str::to_string)
         );
-        // A stale file (daemon stopped) and a host with no default route say nothing.
+        assert_eq!(pings[1].last().map(String::as_str), Some("192.0.2.1"));
+        assert!(!pings[1].contains(&"-I".to_string()));
+        // No probe: the gateway alone, the ping every version sends.
+        let pings = client_net_pings(&[], Some("192.0.2.1"), Some("xenbr0"));
         assert_eq!(
-            client_net_silent_since_boot(&file("0", now - 900, now - 300, "192.0.2.1"), now),
-            Option::None
+            pings,
+            vec![
+                ["-c", "3", "-i", "0.2", "-W", "1", "192.0.2.1"]
+                    .map(str::to_string)
+                    .to_vec()
+            ]
         );
+        // Neither: nothing to ping, which reads as down.
+        assert!(client_net_pings(&[], Option::None, Option::None).is_empty());
+        // A probe that is the gateway is pinged once.
+        let gw: Vec<std::net::Ipv4Addr> = vec!["192.0.2.1".parse().unwrap()];
         assert_eq!(
-            client_net_silent_since_boot(&file("0", now - 120, now - 3, ""), now),
-            Option::None
-        );
-        assert_eq!(client_net_silent_since_boot("", now), Option::None);
-        assert_eq!(
-            client_net_silent_since_boot("gateway=192.0.2.1\n", now),
-            Option::None
+            client_net_pings(&gw, Some("192.0.2.1"), Option::None).len(),
+            1
         );
     }
 
     #[test]
-    fn client_net_silent_alert_is_raised_once_per_boot_then_daily() {
-        let day = DEGRADED_REALERT_AFTER.as_secs();
-        let now = 1_000_000;
-        // Not before the window: a router that boots with the hosts.
-        assert!(!client_net_silent_alert_due(false, 599, Option::None, now));
-        assert!(client_net_silent_alert_due(false, 600, Option::None, now));
-        // It answered since boot: never.
-        assert!(!client_net_silent_alert_due(
+    fn a_host_whose_probe_is_unconfirmed_acts_on_no_peer_down() {
+        use crate::peer_signal::PeerGateway::*;
+        // The own reading counts (no probe, or a probe that answered since
+        // boot): every reading passes through.
+        for r in [Up, Down, Unknown, Unreachable] {
+            assert_eq!(crate::peer_signal::gated(r, true), r);
+        }
+        // A probe that has not answered since boot: this host serves
+        // "unknown", so the peer does not hold, and neither may this host.
+        assert_eq!(crate::peer_signal::gated(Down, false), Unknown);
+        assert_eq!(crate::peer_signal::gated(Up, false), Up);
+        assert_eq!(crate::peer_signal::gated(Unreachable, false), Unreachable);
+        // A gated `Down` is not a whole-switch outage and does not say the
+        // master is cut off from its clients.
+        assert!(!master_client_isolated_verdict(
             true,
-            86_400,
-            Option::None,
-            now
+            crate::peer_signal::gated(Down, false)
         ));
-        // Raised this boot (the record survives a daemon restart): not again
-        // until a day has passed.
-        assert!(!client_net_silent_alert_due(
-            false,
-            700,
-            Some(now - 60),
-            now
+        assert!(master_client_isolated_verdict(
+            true,
+            crate::peer_signal::gated(Down, true)
         ));
-        assert!(!client_net_silent_alert_due(
-            false,
-            700,
-            Some(now - day + 1),
-            now
+    }
+
+    #[test]
+    fn an_unconfirmed_probe_starts_no_isolation_clock_and_stops_no_host() {
+        let now = std::time::Instant::now();
+        let long_ago = now - Duration::from_secs(3600);
+        // The reading counts: "down" is "down".
+        assert!(!IsolationReading::gated(false, true).ok());
+        assert!(IsolationReading::gated(true, true).ok());
+        // It does not count: never evidence of isolation.
+        let unconfirmed = IsolationReading::gated(false, false);
+        assert!(unconfirmed.ok());
+        // The pool master, with VMs and without (the fast path), however
+        // long the condition has lasted: no action, and `None` is what
+        // resets the clock.
+        for vms in [Some(0), Some(3), Option::None] {
+            assert_eq!(
+                master_isolated_decision(
+                    true,
+                    unconfirmed,
+                    false,
+                    true,
+                    true,
+                    true,
+                    true,
+                    vms,
+                    Some(long_ago),
+                    Option::None,
+                    now,
+                ),
+                IsolationAction::None,
+                "{vms:?}"
+            );
+            // The same inputs with a reading that counts do stop it.
+            assert_eq!(
+                master_isolated_decision(
+                    true,
+                    IsolationReading::gated(false, true),
+                    false,
+                    true,
+                    true,
+                    true,
+                    true,
+                    vms,
+                    Some(long_ago),
+                    Option::None,
+                    now,
+                ),
+                IsolationAction::StandDown,
+                "{vms:?}"
+            );
+        }
+        // The pool member.
+        let slave = |gateway: IsolationReading| {
+            isolated_slave_standdown_decision(
+                true,
+                true,
+                gateway,
+                false,
+                true,
+                true,
+                true,
+                Some(long_ago),
+                now,
+                ISOLATED_SLAVE_STANDDOWN_AFTER,
+            )
+        };
+        assert!(!slave(unconfirmed));
+        assert!(slave(IsolationReading::gated(false, true)));
+    }
+
+    #[test]
+    fn the_watch_and_the_beacon_always_move_together() {
+        use crate::client_probe::{Served, gateway_byte, list_line, tag};
+        let ip = |s: &str| -> std::net::Ipv4Addr { s.parse().unwrap() };
+        let a = vec![ip("192.0.2.10")];
+        // A list that gets the same first byte as `a`.
+        let clash = (1..=254u8)
+            .map(|n| vec![std::net::Ipv4Addr::new(192, 0, 2, n)])
+            .find(|l| *l != a && tag(l) == tag(&a))
+            .unwrap();
+        let beacon = crate::peer_signal::PeerBeacon::new("node-a", "data");
+        // What the beacon serves is what the watch holds, at every step.
+        let check = |watch: &crate::client_probe::Watch, served: Served, step: &str| {
+            assert_eq!(beacon.confirmed(), watch.answered, "{step}");
+            let line = beacon.wire_line();
+            assert_eq!(
+                line.as_bytes()[0],
+                gateway_byte(served, tag(&watch.list)),
+                "{step}: {line}"
+            );
+            assert_eq!(
+                line.split_once('\n').map(|(_, rest)| rest),
+                Some(list_line(&watch.list).as_str()),
+                "{step}: {line}"
+            );
+        };
+        // Start with a list and no marker for it: unconfirmed, even with the
+        // gateway's marker present.
+        let mut w = client_net_watch_start(Some(&beacon), a.clone(), true, Option::None);
+        check(&w, Served::Unknown, "start");
+        let served = client_net_watch_observe(&mut w, Some(&beacon), false);
+        assert_eq!(served, Served::Unknown);
+        check(&w, served, "silent");
+        let served = client_net_watch_observe(&mut w, Some(&beacon), true);
+        check(&w, served, "answers");
+        let served = client_net_watch_observe(&mut w, Some(&beacon), false);
+        assert_eq!(served, Served::Down);
+        check(&w, served, "lost");
+        // Another list with the same first byte, read once: nothing moves.
+        assert!(!client_net_watch_read(
+            &mut w,
+            Some(&beacon),
+            Ok(clash.clone())
         ));
-        assert!(client_net_silent_alert_due(
-            false,
-            700,
-            Some(now - day),
-            now
+        check(&w, Served::Down, "read once");
+        // Read twice: in force, and both start again from unconfirmed. The
+        // "down" earned on the old list is not served for the new one.
+        assert!(client_net_watch_read(
+            &mut w,
+            Some(&beacon),
+            Ok(clash.clone())
         ));
+        check(&w, Served::Unknown, "changed");
+        let served = client_net_watch_observe(&mut w, Some(&beacon), false);
+        assert_eq!(served, Served::Unknown);
+        check(&w, served, "new list silent");
+        let served = client_net_watch_observe(&mut w, Some(&beacon), true);
+        check(&w, served, "new list answers");
+        // A failed read moves nothing.
+        assert!(!client_net_watch_read(
+            &mut w,
+            Some(&beacon),
+            Err(std::io::ErrorKind::PermissionDenied)
+        ));
+        check(&w, Served::Up, "failed read");
+        // The list removed: the gateway alone, unconfirmed, on one line.
+        assert!(!client_net_watch_read(&mut w, Some(&beacon), Ok(vec![])));
+        assert!(client_net_watch_read(&mut w, Some(&beacon), Ok(vec![])));
+        check(&w, Served::Unknown, "removed");
+        assert_eq!(beacon.wire_line().matches('\n').count(), 1);
+        // A restart restores a confirmation for its own list only.
+        let beacon = crate::peer_signal::PeerBeacon::new("node-a", "data");
+        let w = client_net_watch_start(Some(&beacon), a.clone(), false, Some("192.0.2.10"));
+        assert!(w.answered && beacon.confirmed());
+        let beacon = crate::peer_signal::PeerBeacon::new("node-a", "data");
+        let w = client_net_watch_start(Some(&beacon), clash, false, Some("192.0.2.10"));
+        assert!(!w.answered && !beacon.confirmed());
+        // No probe: the gateway's marker, as every version restores it.
+        let beacon = crate::peer_signal::PeerBeacon::new("node-a", "data");
+        let w = client_net_watch_start(Some(&beacon), vec![], true, Some("192.0.2.10"));
+        assert!(w.answered && beacon.confirmed());
+        assert_eq!(beacon.wire_line(), "? twinstor1 node-a data ?\n");
+        // Without a beacon (fate-shared) the steps are the watch's own.
+        let mut w = client_net_watch_start(Option::None, a, false, Option::None);
+        assert_eq!(
+            client_net_watch_observe(&mut w, Option::None, true),
+            Served::Up
+        );
+    }
+
+    #[test]
+    fn a_probe_that_is_a_vm_of_the_pool_is_refused() {
+        let vifs = vec![
+            "aa:bb:cc:00:00:01".to_string(),
+            "aa:bb:cc:00:00:02".to_string(),
+        ];
+        // A device outside the pool.
+        assert_eq!(
+            client_probe_inside_pool(
+                "192.0.2.10 dev xenbr0 lladdr 00:11:22:33:44:55 REACHABLE\n",
+                &vifs
+            ),
+            Option::None
+        );
+        // A VM of the pool, whatever the case its address is printed in.
+        let vm = client_probe_inside_pool(
+            "192.0.2.10 dev xenbr0 lladdr AA:BB:CC:00:00:02 REACHABLE\n",
+            &vifs,
+        )
+        .unwrap();
+        assert!(vm.contains("a VM of this pool"), "{vm}");
+        assert!(vm.contains("outside the pool"), "{vm}");
+        // No hardware address to compare: refused, never accepted unchecked.
+        for unreadable in ["", "192.0.2.10 dev xenbr0  FAILED\n"] {
+            let why = client_probe_inside_pool(unreadable, &vifs).unwrap();
+            assert!(why.contains("cannot be read"), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_probe_of_the_fence_set_is_pinged_through_the_default_device() {
+        // A probe, as the handler pings it.
+        assert_eq!(
+            fence_set_ping_args(&["-c", "1", "-W", "2"], "192.0.2.10", Some("xenbr0")),
+            ["-c", "1", "-W", "2", "-I", "xenbr0", "192.0.2.10"].map(str::to_string)
+        );
+        // The gateway and the ping targets: the ping every version sends.
+        assert_eq!(
+            fence_set_ping_args(
+                &["-c", "3", "-i", "0.2", "-W", "1"],
+                "192.0.2.1",
+                Option::None
+            ),
+            ["-c", "3", "-i", "0.2", "-W", "1", "192.0.2.1"].map(str::to_string)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_first_answer_ends_a_reading_and_a_silent_address_costs_one_timeout() {
+        let sh = |script: &str| vec!["-c".to_string(), script.to_string()];
+        // One answers at once: the reading does not wait for the others.
+        let started = std::time::Instant::now();
+        assert!(
+            any_call_succeeds(
+                "sh",
+                vec![sh("sleep 5"), sh("exit 0"), sh("sleep 5; exit 1")],
+                8
+            )
+            .await
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
+        // None answers: false, once the last has failed.
+        assert!(!any_call_succeeds("sh", vec![sh("exit 1"), sh("exit 2")], 8).await);
+        // One that hangs is cut at the bound, and counts as no answer.
+        let started = std::time::Instant::now();
+        assert!(!any_call_succeeds("sh", vec![sh("sleep 30"), sh("exit 1")], 1).await);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // Nothing to ping reads as no answer.
+        assert!(!any_call_succeeds("sh", vec![], 1).await);
+    }
+
+    #[test]
+    fn client_net_silent_alert_is_raised_once_per_boot() {
+        // Not before the window: a router that boots with the hosts.
+        assert!(!client_net_silent_alert_due(false, 299, false));
+        assert!(client_net_silent_alert_due(false, 300, false));
+        // It answered since boot: never.
+        assert!(!client_net_silent_alert_due(true, 86_400, false));
+        // Raised this boot (the record survives a daemon restart): never
+        // again, however long it lasts.
+        assert!(!client_net_silent_alert_due(false, 700, true));
+        assert!(!client_net_silent_alert_due(false, 30 * 86_400, true));
+    }
+
+    #[test]
+    fn a_gateway_that_never_answered_is_not_reported_as_an_isolated_master() {
+        // Fate-shared, where the check only alerts: no alert while the
+        // client network has not answered since boot.
+        assert!(!master_isolated_alert_applies(false, false));
+        assert!(master_isolated_alert_applies(false, true));
+        // Arbitrated: as before, the alert announces a stand-down.
+        assert!(master_isolated_alert_applies(true, false));
+        assert!(master_isolated_alert_applies(true, true));
+    }
+
+    #[test]
+    fn the_outage_stage_names_the_probes_when_some_are_set() {
+        // The gateway alone: the text and the hint every version shows.
+        let (detail, hint) = gateway_outage_stage_text("", "192.0.2.1");
+        assert_eq!(
+            detail,
+            "gateway unreachable but the peer answers over the switch: router outage, \
+             isolated stand-down suppressed"
+        );
+        assert_eq!(
+            hint,
+            "restore the default gateway (router); nothing to do on the hosts"
+        );
+        // With probes nothing is called a router outage: the gateway may
+        // never have answered, and the device to check is the probe.
+        let (detail, hint) = gateway_outage_stage_text("192.0.2.10,192.0.2.11", "192.0.2.1");
+        assert_eq!(
+            detail,
+            "nothing answers on the client network (192.0.2.10, 192.0.2.11, gateway \
+             192.0.2.1) but the peer answers over the switch: isolated stand-down suppressed"
+        );
+        assert_eq!(hint, "check the probe device and the gateway");
+        let (detail, _) = gateway_outage_stage_text("192.0.2.10", "");
+        assert!(detail.contains("(192.0.2.10)"), "{detail}");
     }
 
     #[test]
@@ -42748,6 +43784,15 @@ poll_interval_ms = 10
         assert_eq!(
             default_route_gateway("default dev tun0 scope link\n"),
             Option::None
+        );
+        // The first default route that has a next hop.
+        assert_eq!(
+            default_route_gateway(
+                "default dev tun0 scope link\ndefault via 192.0.2.1 dev xenbr0 metric 100\n\
+                 default via 192.0.2.2 dev xenbr0 metric 200\n"
+            )
+            .as_deref(),
+            Some("192.0.2.1")
         );
         assert_eq!(
             default_route_gateway("192.0.2.0/24 dev xenbr1\n"),
@@ -42826,7 +43871,7 @@ poll_interval_ms = 10
         assert!(!isolated_slave_standdown_decision(
             true,
             true,
-            false,
+            IsolationReading::gated(false, true),
             true,
             true,
             true,
@@ -42840,7 +43885,7 @@ poll_interval_ms = 10
         assert!(isolated_slave_standdown_decision(
             true,
             true,
-            false,
+            IsolationReading::gated(false, true),
             false,
             true,
             true,
@@ -42860,7 +43905,7 @@ poll_interval_ms = 10
         let d = |switch: bool, vms: Option<usize>, since| {
             master_isolated_decision(
                 true,
-                false,
+                IsolationReading::gated(false, true),
                 switch,
                 true,
                 true,
